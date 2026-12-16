@@ -1,0 +1,10 @@
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Checking the weather.","thought":true}]},"index":0}],"modelVersion":"gemini-2.5-pro","responseId":"resp-g2","usageMetadata":{"promptTokenCount":350,"cachedContentTokenCount":200,"totalTokenCount":350}}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"It's sunny"}]},"index":0}],"modelVersion":"gemini-2.5-pro","responseId":"resp-g2"}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":", 18°C."}]},"index":0}],"modelVersion":"gemini-2.5-pro","responseId":"resp-g2"}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_weather","args":{"city":"Lyon"}},"thoughtSignature":"CiQBVKhc7sig3"}]},"index":0}],"modelVersion":"gemini-2.5-pro","responseId":"resp-g2"}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"index":0,"finishReason":"STOP"}],"modelVersion":"gemini-2.5-pro","responseId":"resp-g2","usageMetadata":{"promptTokenCount":350,"cachedContentTokenCount":200,"candidatesTokenCount":42,"thoughtsTokenCount":10,"totalTokenCount":402}}
+

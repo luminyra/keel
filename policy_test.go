@@ -1,0 +1,187 @@
+package keel
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestParseRule(t *testing.T) {
+	for _, tc := range []struct {
+		in, tool, pattern string
+		ok                bool
+	}{
+		{"Bash", "Bash", "", true},
+		{"Bash(go test *)", "Bash", "go test *", true},
+		{" Edit(src/**) ", "Edit", "src/**", true},
+		{"mcp__github__*", "mcp__github__*", "", true},
+		{"Bash(go test", "", "", false},
+		{"(x)", "", "", false},
+	} {
+		r, err := ParseRule(Allow, tc.in)
+		if (err == nil) != tc.ok || (tc.ok && (r.Tool != tc.tool || r.Pattern != tc.pattern)) {
+			t.Errorf("ParseRule(%q) = %+v, %v", tc.in, r, err)
+		}
+		if tc.ok && r.String() != stringsTrim(tc.in) {
+			t.Errorf("String() = %q", r.String())
+		}
+	}
+	if _, err := ParseRule("maybe", "Bash"); err == nil {
+		t.Error("unknown effect accepted")
+	}
+}
+
+func stringsTrim(s string) string {
+	for len(s) > 0 && s[0] == ' ' {
+		s = s[1:]
+	}
+	for len(s) > 0 && s[len(s)-1] == ' ' {
+		s = s[:len(s)-1]
+	}
+	return s
+}
+
+func TestParseMode(t *testing.T) {
+	for _, m := range []string{"", "default", "acceptEdits", "plan", "dontAsk", "bypassPermissions"} {
+		if _, err := ParseMode(m); err != nil {
+			t.Error(m, err)
+		}
+	}
+	if _, err := ParseMode("yolo"); err == nil {
+		t.Error("unknown mode accepted")
+	}
+}
+
+func TestMatchCommand(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, cmd string
+		want         bool
+	}{
+		{"go test *", "go test ./...", true},
+		{"go test *", "go test", true},
+		{"go test *", "go   test  -v", true},
+		{"go test:*", "go test -run X", true},
+		{"go test *", "go testify", false},
+		{"npm run *", "npm install", false},
+		{"git * --dry-run", "git push --dry-run", true},
+		{"ls", "ls", true},
+		{"ls", "ls -la", false},
+		{"*", "anything", true},
+	} {
+		if got := matchCommand(tc.pattern, tc.cmd); got != tc.want {
+			t.Errorf("matchCommand(%q, %q) = %v", tc.pattern, tc.cmd, got)
+		}
+	}
+}
+
+func TestMatchPath(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	dir := "/work/proj"
+	for _, tc := range []struct {
+		pattern, path string
+		want          bool
+	}{
+		{"src/**", "/work/proj/src/a/b.go", true},
+		{"src/**", "/work/proj/srcx/a.go", false},
+		{"src/", "/work/proj/src/x.go", true},
+		{"*.env", "/work/proj/deep/dir/.env", true},
+		{"*.env", "/work/proj/deep/dir/env", false},
+		{".env", "/work/proj/deep/dir/.env", true},
+		{"*.go", "/work/proj/a/b/c.go", true},
+		{"/docs/*.md", "/work/proj/docs/a.md", true},
+		{"./docs/*.md", "/work/proj/docs/a.md", true},
+		{"//etc/**", "/etc/passwd", true},
+		{"~/.ssh/**", filepath.Join(home, ".ssh", "id_ed25519"), true},
+		{"a/*/c", "/work/proj/a/b/c", true},
+		{"a/*/c", "/work/proj/a/b/x/c", false},
+		{"a/**/c", "/work/proj/a/b/x/c", true},
+	} {
+		if got := matchPath(tc.pattern, tc.path, dir); got != tc.want {
+			t.Errorf("matchPath(%q, %q) = %v", tc.pattern, tc.path, got)
+		}
+	}
+	if !Glob("/a/**", "/a") || Glob("/a/b", "/a") || !Glob("/a/**/z", "/a/z") {
+		t.Error("Glob edge cases")
+	}
+}
+
+func TestPolicyCheck(t *testing.T) {
+	dir := "/work"
+	call := &Call{Dir: dir}
+	bash := ToolSpec{Name: "Bash"}
+	read := ToolSpec{Name: "Read", ReadOnly: true}
+	edit := ToolSpec{Name: "Edit", Edits: true}
+	fetch := ToolSpec{Name: "WebFetch", ReadOnly: true}
+	rules := func(effect Effect, rs ...string) []Rule {
+		var out []Rule
+		for _, s := range rs {
+			r, err := ParseRule(effect, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, r)
+		}
+		return out
+	}
+	for i, tc := range []struct {
+		mode  Mode
+		rules []Rule
+		spec  ToolSpec
+		sc    Scope
+		want  Effect
+	}{
+		{ModeDefault, nil, read, Scope{Paths: []string{"/work/a"}}, Allow},
+		{ModeDefault, nil, read, Scope{Paths: []string{"/etc/passwd"}}, Ask},
+		{ModeDefault, rules(Deny, "Read(.env)"), read, Scope{Paths: []string{"/work/x/.env"}}, Deny},
+		{ModeDefault, nil, bash, Scope{Commands: []string{"rm -rf x"}}, Ask},
+		{ModeDefault, nil, bash, Scope{Commands: []string{"ls"}, Safe: true}, Allow},
+		{ModeDefault, rules(Allow, "Bash(go test *)"), bash, Scope{Commands: []string{"go test ./...", "rm x"}}, Ask},
+		{ModeDefault, rules(Allow, "Bash(go test *)", "Bash(rm *)"), bash, Scope{Commands: []string{"go test ./...", "rm x"}}, Allow},
+		{ModeDefault, append(rules(Allow, "Bash"), rules(Deny, "Bash(rm *)")...), bash, Scope{Commands: []string{"ls", "rm x"}}, Deny},
+		{ModeDefault, rules(Ask, "Bash(git push *)"), bash, Scope{Commands: []string{"git push origin"}}, Ask},
+		{ModeBypass, rules(Ask, "Bash(git push *)"), bash, Scope{Commands: []string{"git push"}}, Ask},
+		{ModeBypass, nil, bash, Scope{Commands: []string{"rm -rf /"}}, Allow},
+		{ModePlan, nil, edit, Scope{Paths: []string{"/work/a"}}, Deny},
+		{ModePlan, nil, read, Scope{Paths: []string{"/etc/x"}}, Allow},
+		{ModeAcceptEdits, nil, edit, Scope{Paths: []string{"/work/a"}}, Allow},
+		{ModeAcceptEdits, nil, edit, Scope{Paths: []string{"/elsewhere/a"}}, Ask},
+		{ModeDontAsk, nil, edit, Scope{Paths: []string{"/work/a"}}, Deny},
+		{ModeDefault, nil, fetch, Scope{Domains: []string{"example.com"}}, Ask},
+		{ModeDefault, rules(Allow, "WebFetch(domain:*.example.com)"), fetch, Scope{Domains: []string{"docs.example.com"}}, Allow},
+		{ModeDefault, rules(Allow, "WebFetch(domain:example.com)"), fetch, Scope{Domains: []string{"evil.com"}}, Ask},
+		{ModeDefault, rules(Allow, "mcp__gh__*"), ToolSpec{Name: "mcp__gh__issue"}, Scope{}, Allow},
+		{ModeDefault, nil, ToolSpec{Name: "mcp__gh__list", ReadOnly: true}, Scope{}, Allow},
+		{ModeDefault, rules(Allow, "Edit(src/**)"), edit, Scope{}, Ask},
+		{"", nil, edit, Scope{Paths: []string{"/work/a"}}, Ask},
+	} {
+		p := Policy{Mode: tc.mode}
+		v := p.check(tc.spec, call, tc.sc, tc.rules)
+		if v.effect != tc.want {
+			t.Errorf("case %d: %s %+v = %v (%s), want %v", i, tc.spec.Name, tc.sc, v.effect, v.reason, tc.want)
+		}
+	}
+}
+
+func TestSuggest(t *testing.T) {
+	for _, tc := range []struct {
+		sc   Scope
+		want string
+	}{
+		{Scope{Commands: []string{"go test ./... -v"}}, "Bash(go test *)"},
+		{Scope{Commands: []string{"ls"}}, "Bash(ls *)"},
+		{Scope{Commands: []string{"touch a.txt"}}, "Bash(touch *)"},
+		{Scope{Commands: []string{"git -C x status"}}, "Bash(git *)"},
+		{Scope{Commands: []string{"  "}}, ""},
+		{Scope{Domains: []string{"go.dev"}}, "Bash(domain:go.dev)"},
+		{Scope{Paths: []string{"/a/b/c.txt"}}, "Bash(//a/b/**)"},
+		{Scope{}, "Bash"},
+		{Scope{Commands: []string{"a", "b"}}, ""},
+	} {
+		if got := suggest("Bash", tc.sc); got != tc.want {
+			t.Errorf("suggest(%+v) = %q, want %q", tc.sc, got, tc.want)
+		}
+	}
+	if allInside([]string{"/a"}, "") {
+		t.Error("empty dir")
+	}
+}

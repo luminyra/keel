@@ -1,0 +1,477 @@
+package keel
+
+import (
+	"context"
+	"encoding/json/jsontext"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+)
+
+// Mode is a permission mode: how much the agent may do without asking.
+type Mode string
+
+// The permission modes.
+const (
+	// ModeDefault asks before anything that is not read-only inside the
+	// working directory or allowed by a rule.
+	ModeDefault Mode = "default"
+	// ModeAcceptEdits also allows file edits inside the working directory.
+	ModeAcceptEdits Mode = "acceptEdits"
+	// ModePlan allows only read-only tools and denies the rest.
+	ModePlan Mode = "plan"
+	// ModeDontAsk denies whatever would need asking. For unattended runs.
+	ModeDontAsk Mode = "dontAsk"
+	// ModeBypass allows everything that no deny rule forbids. Use it only
+	// inside a sandbox, container or virtual machine.
+	ModeBypass Mode = "bypassPermissions"
+)
+
+// ParseMode checks a mode name.
+func ParseMode(s string) (Mode, error) {
+	switch m := Mode(s); m {
+	case ModeDefault, ModeAcceptEdits, ModePlan, ModeDontAsk, ModeBypass:
+		return m, nil
+	case "":
+		return ModeDefault, nil
+	}
+	return "", fmt.Errorf("keel: unknown permission mode %q", s)
+}
+
+// Effect is what a matching [Rule] does.
+type Effect string
+
+// The rule effects. When several rules match a call, deny beats ask and
+// ask beats allow, however specific the rules are.
+const (
+	Allow Effect = "allow"
+	Ask   Effect = "ask"
+	Deny  Effect = "deny"
+)
+
+// Rule is a permission rule in the notation of Claude Code settings:
+// a tool name, optionally with a pattern in parentheses.
+//
+//	Bash                every call of Bash
+//	Bash(go test *)     shell commands starting with "go test"
+//	Edit(src/**)        files under src/ in the working directory
+//	Read(~/.ssh/**)     files under the home directory's .ssh
+//	Read(//etc/**)      files under the absolute path /etc
+//	WebFetch(domain:example.com)
+//	mcp__github__*      every tool of the MCP server "github"
+//
+// A command pattern matches a simple command; "*" matches any text and a
+// trailing " *" also matches the bare command. A shell line made of several
+// commands is allowed only when each of them is, and denied when any is.
+// A path pattern is a gitignore-style glob: relative to the working
+// directory, "~/" for the home directory, "//" for the file system root.
+type Rule struct {
+	Effect  Effect
+	Tool    string
+	Pattern string
+}
+
+// ParseRule parses a rule such as "Bash(go test *)" with the given effect.
+func ParseRule(effect Effect, s string) (Rule, error) {
+	s = strings.TrimSpace(s)
+	r := Rule{Effect: effect, Tool: s}
+	if i := strings.IndexByte(s, '('); i >= 0 {
+		if !strings.HasSuffix(s, ")") {
+			return Rule{}, fmt.Errorf("keel: rule %q: missing closing parenthesis", s)
+		}
+		r.Tool, r.Pattern = s[:i], s[i+1:len(s)-1]
+	}
+	if r.Tool == "" {
+		return Rule{}, fmt.Errorf("keel: rule %q: no tool name", s)
+	}
+	switch effect {
+	case Allow, Ask, Deny:
+	default:
+		return Rule{}, fmt.Errorf("keel: rule %q: unknown effect %q", s, effect)
+	}
+	return r, nil
+}
+
+// String returns the rule in the notation [ParseRule] reads.
+func (r Rule) String() string {
+	if r.Pattern == "" {
+		return r.Tool
+	}
+	return r.Tool + "(" + r.Pattern + ")"
+}
+
+func (r Rule) matchTool(name string) bool {
+	if r.Tool == name {
+		return true
+	}
+	if prefix, ok := strings.CutSuffix(r.Tool, "*"); ok {
+		return strings.HasPrefix(name, prefix)
+	}
+	return false
+}
+
+// match reports whether the rule covers the call. For a call with several
+// commands it reports whether the rule covers any (any=true) or all of them.
+func (r Rule) match(name string, sc Scope, dir string, any bool) bool {
+	if !r.matchTool(name) {
+		return false
+	}
+	if r.Pattern == "" {
+		return true
+	}
+	if domain, ok := strings.CutPrefix(r.Pattern, "domain:"); ok {
+		return matchEach(sc.Domains, any, func(d string) bool { return matchDomain(domain, d) })
+	}
+	switch {
+	case len(sc.Commands) > 0:
+		return matchEach(sc.Commands, any, func(c string) bool { return matchCommand(r.Pattern, c) })
+	case len(sc.Paths) > 0:
+		return matchEach(sc.Paths, any, func(p string) bool { return matchPath(r.Pattern, p, dir) })
+	}
+	return false
+}
+
+func matchEach(items []string, any bool, f func(string) bool) bool {
+	if len(items) == 0 {
+		return false
+	}
+	for _, it := range items {
+		if f(it) == any {
+			return any
+		}
+	}
+	return !any
+}
+
+func matchDomain(pattern, host string) bool {
+	host = strings.ToLower(host)
+	pattern = strings.ToLower(pattern)
+	if rest, ok := strings.CutPrefix(pattern, "*."); ok {
+		return host == rest || strings.HasSuffix(host, "."+rest)
+	}
+	return host == pattern
+}
+
+// matchCommand matches a command against a pattern where "*" matches any
+// text. "go test *" (or the legacy "go test:*") also matches "go test".
+func matchCommand(pattern, cmd string) bool {
+	cmd = strings.Join(strings.Fields(cmd), " ")
+	if p, ok := strings.CutSuffix(pattern, ":*"); ok {
+		pattern = p + " *"
+	}
+	if p, ok := strings.CutSuffix(pattern, " *"); ok && cmd == strings.TrimSpace(p) {
+		return true
+	}
+	return wildcard(pattern, cmd)
+}
+
+// wildcard matches s against a pattern in which "*" matches any text,
+// including none.
+func wildcard(pattern, s string) bool {
+	parts := strings.Split(pattern, "*")
+	if len(parts) == 1 {
+		return pattern == s
+	}
+	if !strings.HasPrefix(s, parts[0]) {
+		return false
+	}
+	s = s[len(parts[0]):]
+	for _, p := range parts[1 : len(parts)-1] {
+		i := strings.Index(s, p)
+		if i < 0 {
+			return false
+		}
+		s = s[i+len(p):]
+	}
+	return strings.HasSuffix(s, parts[len(parts)-1])
+}
+
+// matchPath matches an absolute path against a gitignore-style pattern.
+func matchPath(pattern, p, dir string) bool {
+	switch {
+	case strings.HasPrefix(pattern, "//"):
+		pattern = pattern[1:]
+	case strings.HasPrefix(pattern, "~/"):
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return false
+		}
+		pattern = filepath.ToSlash(home) + pattern[1:]
+	case strings.HasPrefix(pattern, "/"), strings.HasPrefix(pattern, "./"):
+		pattern = filepath.ToSlash(dir) + "/" + strings.TrimLeft(pattern, "./")
+	default:
+		if strings.HasSuffix(pattern, "/") {
+			pattern += "**"
+		}
+		if !strings.Contains(strings.TrimSuffix(strings.TrimSuffix(pattern, "**"), "/"), "/") {
+			// A bare name matches at any depth, as in gitignore.
+			pattern = filepath.ToSlash(dir) + "/**/" + pattern
+		} else {
+			pattern = filepath.ToSlash(dir) + "/" + pattern
+		}
+	}
+	return Glob(pattern, filepath.ToSlash(p))
+}
+
+// Glob reports whether name matches a slash-separated pattern where "*"
+// matches within one segment, "**" matches any number of segments, and a
+// trailing "/" or "/**" also matches everything beneath a directory.
+func Glob(pattern, name string) bool {
+	pattern = strings.TrimSuffix(pattern, "/")
+	if before, ok := strings.CutSuffix(pattern, "/**"); ok {
+		base := before
+		if globSegs(strings.Split(base, "/"), strings.Split(name, "/"), true) {
+			return true
+		}
+	}
+	return globSegs(strings.Split(pattern, "/"), strings.Split(name, "/"), false)
+}
+
+// globSegs matches path segments; prefix reports a match when the pattern
+// is used up before the name, so that a directory covers its contents.
+func globSegs(pat, name []string, prefix bool) bool {
+	for len(pat) > 0 {
+		if pat[0] == "**" {
+			pat = pat[1:]
+			if len(pat) == 0 {
+				return true
+			}
+			for i := 0; i <= len(name); i++ {
+				if globSegs(pat, name[i:], prefix) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(name) == 0 {
+			return false
+		}
+		if ok, _ := path.Match(pat[0], name[0]); !ok {
+			return false
+		}
+		pat, name = pat[1:], name[1:]
+	}
+	return len(name) == 0 || prefix
+}
+
+// Policy decides which tool calls run, which are denied and which need a
+// person's approval.
+type Policy struct {
+	Mode  Mode
+	Rules []Rule
+	// Approver is asked about calls that need approval. Nil denies them.
+	Approver Approver
+}
+
+// Approver decides tool calls that need a person's approval.
+type Approver interface {
+	// Approve returns the decision about req. An interactive approver
+	// asks and waits. A service that cannot wait returns [ErrPending]:
+	// the run then stops with status waiting, the request stays in the
+	// session, and [Session.Resolve] answers it later, even in another
+	// process.
+	Approve(ctx context.Context, req ApprovalRequest) (Decision, error)
+}
+
+// ApproverFunc adapts a function to [Approver].
+type ApproverFunc func(ctx context.Context, req ApprovalRequest) (Decision, error)
+
+// Approve calls f.
+func (f ApproverFunc) Approve(ctx context.Context, req ApprovalRequest) (Decision, error) {
+	return f(ctx, req)
+}
+
+// ErrPending is returned by an [Approver] that will decide later.
+var ErrPending = errors.New("keel: approval pending")
+
+// ApprovalRequest asks for a decision about one tool call.
+type ApprovalRequest struct {
+	Session string
+	Call    *Call
+	Spec    ToolSpec
+	Scope   Scope
+	// Reason says why approval is needed, such as the rule that matched.
+	Reason string
+	// Suggest is a rule that would allow calls like this one, offered as
+	// "always allow".
+	Suggest string
+}
+
+// Approval is a tool call waiting for a decision, as stored in the session.
+type Approval struct {
+	ID      string         `json:"id"`
+	CallID  string         `json:"call_id"`
+	Tool    string         `json:"tool"`
+	Args    jsontext.Value `json:"args,omitzero"`
+	Reason  string         `json:"reason,omitzero"`
+	Suggest string         `json:"suggest,omitzero"`
+}
+
+// Decision answers an approval request.
+type Decision struct {
+	// ID is the approval this answers, when stored in a session.
+	ID    string `json:"id,omitzero"`
+	Allow bool   `json:"allow"`
+	// Reason is shown to the model when the call is denied, so it can do
+	// something else.
+	Reason string `json:"reason,omitzero"`
+	// Always adds the request's suggested rule as an allow rule for the
+	// rest of the session.
+	Always bool `json:"always,omitzero"`
+	// By names who decided, for the log.
+	By string `json:"by,omitzero"`
+}
+
+// verdict is the outcome of the policy before asking anyone.
+type verdict struct {
+	effect Effect
+	reason string
+}
+
+// check applies rules and mode to a call. Hooks ran before it.
+func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdict {
+	rules := append(p.Rules[:len(p.Rules):len(p.Rules)], extra...)
+	for _, r := range rules {
+		if r.Effect == Deny && r.match(spec.Name, sc, call.Dir, true) {
+			return verdict{Deny, "denied by rule " + r.String()}
+		}
+	}
+	for _, r := range rules {
+		if r.Effect == Ask && r.match(spec.Name, sc, call.Dir, true) {
+			return verdict{Ask, "rule " + r.String() + " asks for approval"}
+		}
+	}
+	mode := p.Mode
+	if mode == "" {
+		mode = ModeDefault
+	}
+	inside := len(sc.Paths) > 0 && allInside(sc.Paths, call.Dir)
+	switch mode {
+	case ModeBypass:
+		return verdict{Allow, ""}
+	case ModePlan:
+		if spec.ReadOnly || sc.Safe {
+			return verdict{Allow, ""}
+		}
+		return verdict{Deny, "plan mode allows only read-only tools; present the plan instead"}
+	case ModeAcceptEdits:
+		if spec.Edits && inside {
+			return verdict{Allow, ""}
+		}
+	}
+	if allowed(rules, spec.Name, sc, call.Dir) {
+		return verdict{Allow, ""}
+	}
+	if sc.Safe || (spec.ReadOnly && (inside || len(sc.Paths) == 0 && len(sc.Domains) == 0)) {
+		return verdict{Allow, ""}
+	}
+	if mode == ModeDontAsk {
+		return verdict{Deny, "this call needs approval and the agent runs without asking"}
+	}
+	return verdict{Ask, "needs approval"}
+}
+
+// allowed reports whether allow rules cover the call: the tool as a whole,
+// or each of its commands, paths and domains by some rule.
+func allowed(rules []Rule, name string, sc Scope, dir string) bool {
+	var allows []Rule
+	for _, r := range rules {
+		if r.Effect == Allow && r.matchTool(name) {
+			if r.Pattern == "" {
+				return true
+			}
+			allows = append(allows, r)
+		}
+	}
+	if len(allows) == 0 {
+		return false
+	}
+	covered := func(one Scope) bool {
+		for _, r := range allows {
+			if r.match(name, one, dir, true) {
+				return true
+			}
+		}
+		return false
+	}
+	items := 0
+	for _, c := range sc.Commands {
+		items++
+		if !covered(Scope{Commands: []string{c}}) {
+			return false
+		}
+	}
+	if len(sc.Commands) == 0 {
+		for _, p := range sc.Paths {
+			items++
+			if !covered(Scope{Paths: []string{p}}) {
+				return false
+			}
+		}
+	}
+	for _, d := range sc.Domains {
+		items++
+		if !covered(Scope{Domains: []string{d}}) {
+			return false
+		}
+	}
+	return items > 0
+}
+
+func allInside(paths []string, dir string) bool {
+	if dir == "" {
+		return false
+	}
+	for _, p := range paths {
+		rel, err := filepath.Rel(dir, p)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return false
+		}
+	}
+	return true
+}
+
+// subcommands are commands whose second word is a subcommand that rules
+// should keep, such as "git status" or "npm run".
+var subcommands = map[string]bool{
+	"git": true, "go": true, "npm": true, "pnpm": true, "yarn": true, "bun": true, "npx": true, "cargo": true,
+	"docker": true, "kubectl": true, "make": true, "pip": true, "uv": true, "gh": true, "mise": true, "brew": true,
+	"dotnet": true, "mvn": true, "gradle": true, "terraform": true, "helm": true, "deno": true, "poetry": true,
+}
+
+func isWord(s string) bool {
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == ':') || s[0] == '-' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// suggest proposes a rule that would allow calls like this one.
+func suggest(name string, sc Scope) string {
+	switch {
+	case len(sc.Commands) == 1:
+		f := strings.Fields(sc.Commands[0])
+		if len(f) == 0 {
+			return ""
+		}
+		// "go test ./..." suggests "go test *"; "touch a.txt" suggests
+		// "touch *".
+		n := 1
+		if len(f) > 1 && subcommands[f[0]] && isWord(f[1]) {
+			n = 2
+		}
+		return name + "(" + strings.Join(f[:n], " ") + " *)"
+	case len(sc.Domains) == 1:
+		return name + "(domain:" + sc.Domains[0] + ")"
+	case len(sc.Paths) == 1:
+		return name + "(//" + strings.TrimPrefix(filepath.ToSlash(filepath.Dir(sc.Paths[0])), "/") + "/**)"
+	case len(sc.Commands) == 0 && len(sc.Paths) == 0 && len(sc.Domains) == 0:
+		return name
+	}
+	return ""
+}

@@ -1,0 +1,283 @@
+// Package sandbox runs commands under the operating system's sandbox, so
+// that a command an agent runs can read the machine but write only to its
+// workspace, and reach the network only when allowed.
+//
+// On macOS it uses Seatbelt through /usr/bin/sandbox-exec with a
+// deny-by-default profile modeled on the one Codex ships. On Linux it uses
+// bubblewrap (bwrap), which must be on PATH. Elsewhere, and where neither is
+// installed, [Command] fails with [ErrUnavailable] unless the policy grants
+// full access.
+//
+// A sandbox limits what a command can do to the machine; it does not make a
+// command's output trustworthy. Reads are not restricted: keep secrets out of
+// reach some other way, for example by running the agent as its own user or
+// in a container.
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+)
+
+// Mode is how much a sandboxed command may write.
+type Mode string
+
+// The sandbox modes.
+const (
+	// ReadOnly allows reading everywhere and writing nowhere except to
+	// /dev/null and terminals. It is the zero Policy's mode.
+	ReadOnly Mode = "read-only"
+	// WorkspaceWrite also allows writing beneath the working directory,
+	// the extra writable roots and the temporary directories. A .git
+	// directory directly beneath a writable root stays read-only.
+	WorkspaceWrite Mode = "workspace-write"
+	// FullAccess runs the command without a sandbox.
+	FullAccess Mode = "full-access"
+)
+
+// ParseMode checks a mode name. The empty string is [ReadOnly].
+func ParseMode(s string) (Mode, error) {
+	switch m := Mode(s); m {
+	case ReadOnly, WorkspaceWrite, FullAccess:
+		return m, nil
+	case "":
+		return ReadOnly, nil
+	}
+	return "", fmt.Errorf("sandbox: unknown mode %q", s)
+}
+
+// Policy says what a sandboxed command may do.
+type Policy struct {
+	// Mode is how much the command may write. Empty is [ReadOnly].
+	Mode Mode
+	// Writable lists further directories the command may write to in
+	// [WorkspaceWrite] mode.
+	Writable []string
+	// Network allows network access.
+	Network bool
+}
+
+// ErrUnavailable is returned by [Command] when the system has no sandbox
+// mechanism keel supports.
+var ErrUnavailable = errors.New("sandbox: no sandbox mechanism on this system (needs macOS sandbox-exec or Linux bwrap)")
+
+// Hooks for tests.
+var (
+	goos         = runtime.GOOS
+	lookPath     = exec.LookPath
+	seatbeltPath = "/usr/bin/sandbox-exec"
+	tempDir      = os.TempDir
+	probe        = probeBwrap
+)
+
+var (
+	probeMu   sync.Mutex
+	probeSeen = map[string]bool{}
+)
+
+// probeBwrap reports whether bwrap at path can create a sandbox here; it
+// cannot where unprivileged user namespaces are disabled. The answer is
+// cached per path.
+func probeBwrap(path string) bool {
+	probeMu.Lock()
+	defer probeMu.Unlock()
+	ok, seen := probeSeen[path]
+	if !seen {
+		ok = exec.Command(path, "--ro-bind", "/", "/", "--dev", "/dev", "--", "true").Run() == nil
+		probeSeen[path] = ok
+	}
+	return ok
+}
+
+// Available reports the sandbox mechanism of this system: "seatbelt" on
+// macOS, "bubblewrap" on Linux with a bwrap that works, which needs
+// unprivileged user namespaces or a setuid bwrap.
+func Available() (name string, ok bool) {
+	switch goos {
+	case "darwin":
+		if _, err := os.Stat(seatbeltPath); err == nil {
+			return "seatbelt", true
+		}
+	case "linux":
+		if path, err := lookPath("bwrap"); err == nil && probe(path) {
+			return "bubblewrap", true
+		}
+	}
+	return "", false
+}
+
+// Command returns a command that runs argv in dir under policy p. Like
+// [exec.CommandContext], the command is killed when ctx is done; callers may
+// replace its Cancel function, for example to kill a process group.
+func Command(ctx context.Context, p Policy, dir string, argv []string) (*exec.Cmd, error) {
+	if len(argv) == 0 {
+		return nil, errors.New("sandbox: empty command")
+	}
+	mode, err := ParseMode(string(p.Mode))
+	if err != nil {
+		return nil, err
+	}
+	p.Mode = mode
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("sandbox: working directory: %w", err)
+	}
+	full := argv
+	if mode != FullAccess {
+		name, ok := Available()
+		if !ok {
+			return nil, ErrUnavailable
+		}
+		switch name {
+		case "seatbelt":
+			full = seatbeltArgv(p, abs, argv)
+		default:
+			bwrap, _ := lookPath("bwrap")
+			full = bwrapArgv(bwrap, p, abs, argv)
+		}
+	}
+	cmd := exec.CommandContext(ctx, full[0], full[1:]...)
+	cmd.Dir = abs
+	return cmd, nil
+}
+
+// resolve returns the absolute, symlink-free form of a path, or its cleaned
+// absolute form when it does not exist.
+func resolve(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	return abs
+}
+
+// roots returns the writable roots of p: the workspace roots, whose .git
+// stays read-only, and the temporary directories.
+func roots(p Policy, dir string) (workspace, temp []string) {
+	if p.Mode != WorkspaceWrite {
+		return nil, nil
+	}
+	add := func(list []string, d string) []string {
+		d = resolve(d)
+		if d == "" || slices.Contains(workspace, d) || slices.Contains(temp, d) {
+			return list
+		}
+		return append(list, d)
+	}
+	workspace = add(workspace, dir)
+	for _, w := range p.Writable {
+		workspace = add(workspace, w)
+	}
+	temp = add(temp, tempDir())
+	temp = add(temp, "/tmp")
+	return workspace, temp
+}
+
+// seatbeltBase is the start of every Seatbelt profile: deny by default,
+// allow processes, reading and the devices shells need.
+const seatbeltBase = `(version 1)
+(deny default)
+(allow process-exec)
+(allow process-fork)
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
+(allow sysctl-read)
+(allow file-read*)
+(allow file-write-data file-ioctl
+  (require-all (literal "/dev/null") (vnode-type CHARACTER-DEVICE)))
+(allow file-read* file-write* file-ioctl (literal "/dev/ptmx") (literal "/dev/tty"))
+(allow pseudo-tty)
+(allow file-ioctl (regex #"^/dev/ttys[0-9]+"))
+(allow mach-lookup
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.PowerManagement.control"))
+(allow ipc-posix-sem)
+(allow user-preference-read)
+`
+
+// seatbeltNetwork is added when the policy allows the network.
+const seatbeltNetwork = `(allow network-outbound)
+(allow network-inbound)
+(allow system-socket)
+(allow mach-lookup
+  (global-name "com.apple.bsd.dirhelper")
+  (global-name "com.apple.system.opendirectoryd.membership")
+  (global-name "com.apple.SecurityServer")
+  (global-name "com.apple.networkd")
+  (global-name "com.apple.ocspd")
+  (global-name "com.apple.trustd.agent")
+  (global-name "com.apple.dnssd.service")
+  (global-name "com.apple.SystemConfiguration.DNSConfiguration")
+  (global-name "com.apple.SystemConfiguration.configd"))
+`
+
+// seatbeltProfile returns the profile for p and the -D parameters that
+// carry its paths.
+func seatbeltProfile(p Policy, dir string) (profile string, params []string) {
+	var b strings.Builder
+	b.WriteString(seatbeltBase)
+	workspace, temp := roots(p, dir)
+	for i, root := range workspace {
+		key := fmt.Sprintf("WRITABLE_ROOT_%d", i)
+		params = append(params, key+"="+root)
+		fmt.Fprintf(&b, "(allow file-write* (subpath (param %q)))\n", key)
+	}
+	for i, root := range temp {
+		key := fmt.Sprintf("TEMP_ROOT_%d", i)
+		params = append(params, key+"="+root)
+		fmt.Fprintf(&b, "(allow file-write* (subpath (param %q)))\n", key)
+	}
+	if p.Network {
+		b.WriteString(seatbeltNetwork)
+	}
+	// The last matching rule wins, so these denials hold even when a
+	// workspace lies inside a temporary directory.
+	for i, root := range workspace {
+		key := fmt.Sprintf("WRITABLE_ROOT_%d_GIT", i)
+		params = append(params, key+"="+filepath.Join(root, ".git"))
+		fmt.Fprintf(&b, "(deny file-write* (subpath (param %q)))\n", key)
+	}
+	return b.String(), params
+}
+
+func seatbeltArgv(p Policy, dir string, argv []string) []string {
+	profile, params := seatbeltProfile(p, dir)
+	out := []string{seatbeltPath, "-p", profile}
+	for _, d := range params {
+		out = append(out, "-D", d)
+	}
+	return append(append(out, "--"), argv...)
+}
+
+func bwrapArgv(bwrap string, p Policy, dir string, argv []string) []string {
+	out := []string{bwrap, "--new-session", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"}
+	workspace, temp := roots(p, dir)
+	if len(temp) == 0 {
+		out = append(out, "--tmpfs", "/tmp")
+	}
+	for _, root := range append(slices.Clone(temp), workspace...) {
+		out = append(out, "--bind", root, root)
+	}
+	for _, root := range workspace {
+		git := filepath.Join(root, ".git")
+		if _, err := os.Stat(git); err == nil {
+			out = append(out, "--ro-bind", git, git)
+		}
+	}
+	if !p.Network {
+		out = append(out, "--unshare-net")
+	}
+	out = append(out, "--chdir", dir, "--")
+	return append(out, argv...)
+}

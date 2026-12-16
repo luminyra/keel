@@ -1,0 +1,549 @@
+package project
+
+import (
+	"context"
+	"encoding/json/jsontext"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/luminyra/keel"
+)
+
+func write(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setup returns a fresh home and a project tree root/a/b with .git at root.
+func setup(t *testing.T) (home, root, leaf string) {
+	t.Helper()
+	tmp := t.TempDir()
+	if real, err := filepath.EvalSymlinks(tmp); err == nil {
+		tmp = real
+	}
+	home = filepath.Join(tmp, "home")
+	root = filepath.Join(tmp, "proj")
+	leaf = filepath.Join(root, "a", "b")
+	if err := os.MkdirAll(leaf, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	return home, root, leaf
+}
+
+func paths(docs []Doc) []string {
+	var out []string
+	for _, d := range docs {
+		out = append(out, d.Path)
+	}
+	return out
+}
+
+func TestInstructionsOrderAndPrecedence(t *testing.T) {
+	home, root, leaf := setup(t)
+	write(t, filepath.Join(home, ".claude", "CLAUDE.md"), "claude global")
+	write(t, filepath.Join(root, "AGENTS.md"), "root agents")
+	write(t, filepath.Join(root, "CLAUDE.md"), "root claude (ignored)")
+	write(t, filepath.Join(root, "AGENTS.local.md"), "root local")
+	write(t, filepath.Join(root, "a", "CLAUDE.md"), "a claude")
+	write(t, filepath.Join(leaf, "AGENTS.override.md"), "b override")
+	write(t, filepath.Join(leaf, "AGENTS.md"), "b agents (ignored)")
+	write(t, filepath.Join(leaf, "CLAUDE.local.md"), "   \n") // blank: skipped
+
+	docs, err := Instructions(leaf, InstructionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		filepath.Join(home, ".claude", "CLAUDE.md"),
+		filepath.Join(root, "AGENTS.md"),
+		filepath.Join(root, "AGENTS.local.md"),
+		filepath.Join(root, "a", "CLAUDE.md"),
+		filepath.Join(leaf, "AGENTS.override.md"),
+	}
+	if got := paths(docs); !slices.Equal(got, want) {
+		t.Fatalf("paths:\n got %q\nwant %q", got, want)
+	}
+	if docs[1].Content != "root agents" {
+		t.Errorf("content = %q", docs[1].Content)
+	}
+
+	// The keel global file replaces the Claude one.
+	write(t, filepath.Join(home, ".keel", "AGENTS.md"), "keel global")
+	docs, _ = Instructions(leaf, InstructionOptions{})
+	if docs[0].Path != filepath.Join(home, ".keel", "AGENTS.md") {
+		t.Errorf("global = %s", docs[0].Path)
+	}
+	for _, d := range docs {
+		if strings.Contains(d.Content, "claude global") {
+			t.Error("claude global read despite keel global")
+		}
+	}
+
+	// Explicit options.
+	docs, _ = Instructions(leaf, InstructionOptions{Global: []string{}, Names: []string{"CLAUDE.md"}, Local: []string{}})
+	want = []string{filepath.Join(root, "CLAUDE.md"), filepath.Join(root, "a", "CLAUDE.md")}
+	if got := paths(docs); !slices.Equal(got, want) {
+		t.Fatalf("explicit names: got %q want %q", got, want)
+	}
+}
+
+func TestInstructionsRootWithoutMarker(t *testing.T) {
+	_, root, leaf := setup(t)
+	write(t, filepath.Join(root, "AGENTS.md"), "root")
+	write(t, filepath.Join(leaf, "AGENTS.md"), "leaf")
+	docs, err := Instructions(leaf, InstructionOptions{Global: []string{}, Markers: []string{"go.mod"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := paths(docs); len(got) != 1 || got[0] != filepath.Join(leaf, "AGENTS.md") {
+		t.Fatalf("got %q", got)
+	}
+	if Root(leaf, []string{"nope"}) != leaf {
+		t.Error("Root without marker")
+	}
+	if Root(leaf, DefaultMarkers) != root {
+		t.Error("Root with .git")
+	}
+}
+
+func TestInstructionsImports(t *testing.T) {
+	home, root, _ := setup(t)
+	write(t, filepath.Join(root, "AGENTS.md"), strings.Join([]string{
+		"See @docs/style.md and @~/personal.md.",
+		"Mail me at someone@example.com, ignore `@inline.md`.",
+		"```",
+		"@fenced.md",
+		"```",
+		"~~~go",
+		"@tilde.md",
+		"~~~",
+		"Missing: @nope.md",
+		"Self: @AGENTS.md",
+	}, "\n"))
+	write(t, filepath.Join(root, "docs", "style.md"), "style @../deep/one.md")
+	write(t, filepath.Join(root, "deep", "one.md"), "one @two.md")
+	write(t, filepath.Join(root, "deep", "two.md"), "two @three.md")
+	write(t, filepath.Join(root, "deep", "three.md"), "three @four.md")
+	write(t, filepath.Join(root, "deep", "four.md"), "four @five.md") // depth 4 from AGENTS.md is style=1 ... four=4
+	write(t, filepath.Join(root, "deep", "five.md"), "five")
+	write(t, filepath.Join(home, "personal.md"), "personal @"+filepath.Join(root, "docs", "style.md"))
+	write(t, filepath.Join(root, "fenced.md"), "fenced")
+	write(t, filepath.Join(root, "tilde.md"), "tilde")
+	write(t, filepath.Join(root, "inline.md"), "inline")
+
+	docs, err := Instructions(root, InstructionOptions{Global: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := paths(docs)
+	want := []string{
+		filepath.Join(root, "AGENTS.md"),
+		filepath.Join(root, "docs", "style.md"),
+		filepath.Join(root, "deep", "one.md"),
+		filepath.Join(root, "deep", "two.md"),
+		filepath.Join(root, "deep", "three.md"),
+		filepath.Join(home, "personal.md"),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("imports:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestInstructionsBudget(t *testing.T) {
+	_, root, leaf := setup(t)
+	write(t, filepath.Join(root, "AGENTS.md"), strings.Repeat("a", 60))
+	write(t, filepath.Join(root, "a", "AGENTS.md"), "ééééééééééé") // 2-byte runes
+	write(t, filepath.Join(leaf, "AGENTS.md"), "never read")
+	docs, err := Instructions(leaf, InstructionOptions{Global: []string{}, Budget: 65})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(docs) != 2 {
+		t.Fatalf("docs = %d", len(docs))
+	}
+	c := docs[1].Content
+	if !strings.HasPrefix(c, "éé") || !strings.Contains(c, "65-byte budget") {
+		t.Fatalf("truncated content = %q", c)
+	}
+	if strings.Contains(c, "\xc3\n") {
+		t.Error("cut inside a rune")
+	}
+}
+
+func TestInstructionsErrors(t *testing.T) {
+	_, root, _ := setup(t)
+	// A directory named like an instruction file is not read.
+	if err := os.MkdirAll(filepath.Join(root, "AGENTS.local.md"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Instructions(root, InstructionOptions{Global: []string{}}); err != nil {
+		t.Fatal(err)
+	}
+	// An unreadable global file is skipped.
+	if runtime.GOOS != "windows" && os.Getuid() != 0 {
+		p := filepath.Join(root, "secret.md")
+		write(t, p, "secret")
+		if err := os.Chmod(p, 0); err != nil {
+			t.Fatal(err)
+		}
+		docs, err := Instructions(root, InstructionOptions{Global: []string{p}})
+		if err != nil || len(docs) != 0 {
+			t.Fatalf("docs %v err %v", docs, err)
+		}
+	}
+}
+
+func TestChain(t *testing.T) {
+	if got := chain("/", "/"); !slices.Equal(got, []string{"/"}) {
+		t.Errorf("chain / = %q", got)
+	}
+	// A root that is not an ancestor stops at the file system root.
+	if got := chain("/x", "/a/b"); !slices.Equal(got, []string{"/", "/a", "/a/b"}) {
+		t.Errorf("chain = %q", got)
+	}
+}
+
+func TestFrontmatter(t *testing.T) {
+	fm := strings.Join([]string{
+		"# comment",
+		"name: pdf",
+		`description: "Fill PDF forms: \"quoted\" and colons"`,
+		"when_to_use: 'when it''s a PDF'",
+		"allowed-tools: Bash(git add:*) Bash(git status:*) Read",
+		"disable-model-invocation: false",
+		"tags: [a, 'b, c', \"d\"]",
+		"steps:",
+		"  - one",
+		"  - 'two: x'",
+		"empty:",
+		"literal: |",
+		"  line one",
+		"",
+		"  line two",
+		"folded: >",
+		"  a",
+		"  b",
+		"plain: value # comment",
+		"metadata:",
+		"  author: someone",
+		"  nested:",
+		"    emoji: \"x\"",
+		"url: http://x.test/a",
+	}, "\n")
+	f, err := parseFrontmatter(fm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(k, want string) {
+		t.Helper()
+		if got := f[k].scalar(); got != want {
+			t.Errorf("%s = %q, want %q", k, got, want)
+		}
+	}
+	check("name", "pdf")
+	check("description", `Fill PDF forms: "quoted" and colons`)
+	check("when_to_use", "when it's a PDF")
+	check("tags", "a, b, c, d")
+	check("steps", "one, two: x")
+	check("empty", "")
+	check("literal", "line one\n\nline two")
+	check("folded", "a b")
+	check("plain", "value")
+	check("url", "http://x.test/a")
+	check("metadata", "")
+	if _, ok := f["author"]; ok {
+		t.Error("nested key read as a top-level key")
+	}
+	if got := splitTools(f["allowed-tools"].value); !slices.Equal(got, []string{"Bash(git add:*)", "Bash(git status:*)", "Read"}) {
+		t.Errorf("allowed-tools = %q", got)
+	}
+	if got := splitTools("Read, Bash(a, b) ,Grep"); !slices.Equal(got, []string{"Read", "Bash(a, b)", "Grep"}) {
+		t.Errorf("comma tools = %q", got)
+	}
+	if f, err := parseFrontmatter("  indented: x"); err != nil || len(f) != 0 {
+		t.Errorf("stray indented line: %v %v", f, err)
+	}
+	for _, bad := range []string{"no colon here"} {
+		if _, err := parseFrontmatter(bad); err == nil {
+			t.Errorf("parse %q: no error", bad)
+		}
+	}
+	if fm, body, err := splitFrontmatter("no frontmatter\n"); err != nil || fm != "" || body != "no frontmatter\n" {
+		t.Errorf("no frontmatter: %q %q %v", fm, body, err)
+	}
+	if _, _, err := splitFrontmatter("---\nname: x\n"); err == nil {
+		t.Error("unclosed frontmatter accepted")
+	}
+	if fm, body, err := splitFrontmatter("\ufeff---\r\nname: x\r\n...\r\n\r\nbody"); err != nil || !strings.Contains(fm, "name: x") || body != "body" {
+		t.Errorf("bom/crlf: %q %q %v", fm, body, err)
+	}
+	if unquote(`"`) != `"` || unquote("x") != "x" {
+		t.Error("unquote short")
+	}
+	if stripComment(`"a #b"`) != `"a #b"` || stripComment("") != "" {
+		t.Error("stripComment quoted")
+	}
+}
+
+func TestSkills(t *testing.T) {
+	home, root, leaf := setup(t)
+	write(t, filepath.Join(root, ".keel", "skills", "pdf", "SKILL.md"), "---\nname: pdf\ndescription: Project PDF skill.\nallowed-tools:\n  - Read\n  - Bash(pdftotext *)\nlicense: MIT\n---\nUse pdftotext on $ARGUMENTS.\n")
+	write(t, filepath.Join(root, ".claude", "skills", "pdf", "SKILL.md"), "---\nname: pdf\ndescription: Shadowed.\n---\nshadowed\n")
+	write(t, filepath.Join(root, ".claude", "skills", "nofm", "SKILL.md"), "Just a body.\n")
+	write(t, filepath.Join(root, ".claude", "skills", "broken", "SKILL.md"), "---\nname: broken\n")
+	write(t, filepath.Join(root, ".claude", "skills", "notes.txt"), "not a skill")
+	write(t, filepath.Join(home, ".claude", "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy.\ndisable-model-invocation: true\n---\nDeploy now.\n")
+
+	dirs := DefaultSkillDirs(leaf)
+	wantDirs := []string{
+		filepath.Join(root, ".keel", "skills"), filepath.Join(root, ".claude", "skills"),
+		filepath.Join(home, ".keel", "skills"), filepath.Join(home, ".claude", "skills"),
+	}
+	if !slices.Equal(dirs, wantDirs) {
+		t.Fatalf("dirs = %q", dirs)
+	}
+	skills, err := Skills(dirs...)
+	if err == nil || !strings.Contains(err.Error(), "not closed") {
+		t.Fatalf("err = %v", err)
+	}
+	var names []string
+	for _, s := range skills {
+		names = append(names, s.Name)
+	}
+	if !slices.Equal(names, []string{"pdf", "nofm", "deploy"}) {
+		t.Fatalf("names = %q", names)
+	}
+	pdf := skills[0]
+	if pdf.Description != "Project PDF skill." || !slices.Equal(pdf.AllowedTools, []string{"Read", "Bash(pdftotext *)"}) || pdf.Extra["license"] != "MIT" {
+		t.Errorf("pdf = %+v", pdf)
+	}
+	if pdf.Dir != filepath.Join(root, ".keel", "skills", "pdf") || pdf.Body != "Use pdftotext on $ARGUMENTS.\n" {
+		t.Errorf("pdf dir/body = %q %q", pdf.Dir, pdf.Body)
+	}
+	if skills[1].Body != "Just a body.\n" || !skills[2].DisableModelInvocation {
+		t.Errorf("skills = %+v", skills)
+	}
+
+	// A directory that cannot be listed is reported.
+	file := filepath.Join(root, "file")
+	write(t, file, "x")
+	if _, err := Skills(file); err == nil {
+		t.Error("listing a file: no error")
+	}
+	if _, err := ReadSkill(filepath.Join(root, "missing", "SKILL.md")); err == nil {
+		t.Error("missing skill: no error")
+	}
+	write(t, filepath.Join(root, "bad", "SKILL.md"), "---\nno colon\n---\n")
+	if _, err := ReadSkill(filepath.Join(root, "bad", "SKILL.md")); err == nil {
+		t.Error("bad frontmatter: no error")
+	}
+}
+
+func runSkill(t *testing.T, tool keel.Tool, args string) keel.Result {
+	t.Helper()
+	res, err := tool.Run(context.Background(), &keel.Call{Args: jsontext.Value(args)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func text(r keel.Result) string {
+	var s string
+	for _, p := range r.Content {
+		s += p.Text
+	}
+	return s
+}
+
+func TestSkillTool(t *testing.T) {
+	skills := []Skill{
+		{Name: "pdf", Dir: "/s/pdf", Path: "/s/pdf/SKILL.md", Body: "Convert $ARGUMENTS now."},
+		{Name: "plain", Dir: "/s/plain", Body: "Plain body.\n"},
+		{Name: "deploy", Body: "secret", DisableModelInvocation: true},
+	}
+	tool := SkillTool(skills)
+	spec := tool.Spec()
+	if spec.Name != "Skill" || !spec.ReadOnly || !strings.Contains(spec.Description, "pdf, plain") || strings.Contains(spec.Description, "deploy") {
+		t.Fatalf("spec = %+v", spec)
+	}
+	if !jsontext.Value(spec.Schema).IsValid() {
+		t.Fatal("invalid schema")
+	}
+	r := runSkill(t, tool, `{"skill":"/pdf","args":"a.pdf"}`)
+	if r.IsError || !strings.Contains(text(r), "Convert a.pdf now.") || !strings.Contains(text(r), "/s/pdf") {
+		t.Errorf("pdf = %q", text(r))
+	}
+	if d, ok := r.Details.(map[string]string); !ok || d["path"] != "/s/pdf/SKILL.md" {
+		t.Errorf("details = %v", r.Details)
+	}
+	r = runSkill(t, tool, `{"skill":"plain","args":"x y"}`)
+	if !strings.HasSuffix(text(r), "Plain body.\n\nARGUMENTS: x y\n") {
+		t.Errorf("plain = %q", text(r))
+	}
+	r = runSkill(t, tool, `{"skill":"plain"}`)
+	if !strings.HasSuffix(text(r), "Plain body.\n") {
+		t.Errorf("plain no args = %q", text(r))
+	}
+	if r := runSkill(t, tool, `{"skill":"deploy"}`); !r.IsError || !strings.Contains(text(r), "only be invoked by the user") {
+		t.Errorf("deploy = %q", text(r))
+	}
+	if r := runSkill(t, tool, `{"skill":"nope"}`); !r.IsError || !strings.Contains(text(r), "pdf, plain") {
+		t.Errorf("unknown = %q", text(r))
+	}
+	if _, err := tool.Run(context.Background(), &keel.Call{Args: jsontext.Value(`{"skill":"pdf","x":1}`)}); err == nil {
+		t.Error("unknown member accepted")
+	}
+	if d := SkillTool(nil).Spec().Description; strings.Contains(d, "Available skills") {
+		t.Errorf("empty description = %q", d)
+	}
+}
+
+func fixedNow() time.Time { return time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC) }
+
+func TestSystemPrompt(t *testing.T) {
+	_, root, leaf := setup(t)
+	write(t, filepath.Join(root, ".git", "HEAD"), "ref: refs/heads/main\n")
+	docs := []Doc{{Path: "/p/AGENTS.md", Content: "  Use tabs.  \n"}}
+	skills := []Skill{
+		{Name: "pdf", Description: "PDF  forms.", WhenToUse: "When a PDF is attached."},
+		{Name: "bare"},
+		{Name: "hidden", Description: "x", DisableModelInvocation: true},
+	}
+	p := SystemPrompt(PromptOptions{Dir: leaf, Append: "Extra rule.", Docs: docs, Skills: skills, Now: fixedNow})
+	for _, want := range []string{
+		"Use Read to view files", "Use Edit for changes to existing files and Write only", "Grep to search file contents and Glob",
+		"Use Bash", "Use Task", "load it with Skill",
+		"Extra rule.", "Working directory: " + leaf, "Date: 2026-12-16", "Git repository: yes", "Branch: main",
+		"<instructions path=\"/p/AGENTS.md\">\nUse tabs.\n</instructions>",
+		"- pdf: PDF forms. When a PDF is attached.", "- bare\n",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("prompt lacks %q", want)
+		}
+	}
+	if strings.Contains(p, "hidden") {
+		t.Error("hidden skill listed")
+	}
+	if i, j := strings.Index(p, "Extra rule."), strings.Index(p, "<env>"); i > j {
+		t.Error("Append after env")
+	}
+	if p != SystemPrompt(PromptOptions{Dir: leaf, Append: "Extra rule.", Docs: docs, Skills: skills, Now: fixedNow}) {
+		t.Error("prompt not deterministic")
+	}
+
+	// Only named tools; no Skill tool means no skills list.
+	p = SystemPrompt(PromptOptions{Dir: leaf, Skills: skills, Now: fixedNow, ToolNames: []string{"Edit", "Glob"}})
+	for _, bad := range []string{"Use Read", "Write only", "Grep to search", "Use Bash", "<skills>"} {
+		if strings.Contains(p, bad) {
+			t.Errorf("prompt mentions %q", bad)
+		}
+	}
+	if !strings.Contains(p, "Use Glob to find files by name") {
+		t.Error("Glob tip missing")
+	}
+	p = SystemPrompt(PromptOptions{Dir: leaf, Now: fixedNow, ToolNames: []string{}})
+	if strings.Contains(p, "# Tools") {
+		t.Error("tools section without tools")
+	}
+
+	// Base replaces the base prompt.
+	p = SystemPrompt(PromptOptions{Dir: leaf, Base: "  Custom base. ", Now: fixedNow})
+	if !strings.HasPrefix(p, "Custom base.\n\n<env>") {
+		t.Errorf("base = %q", p[:40])
+	}
+	if SystemPrompt(PromptOptions{Dir: leaf}) == "" {
+		t.Error("default Now")
+	}
+}
+
+func TestSkillsBudget(t *testing.T) {
+	var skills []Skill
+	for i := range 10 {
+		skills = append(skills, Skill{Name: "s" + string(rune('a'+i)), Description: strings.Repeat("é", 200)})
+	}
+	b := skillsBlock(skills, true)
+	if len(b) > skillsBudget+600 || !strings.Contains(b, "…") {
+		t.Errorf("block %d bytes", len(b))
+	}
+	if skillsBlock(skills[:0], true) != "" || skillsBlock(skills, false) != "" {
+		t.Error("empty block")
+	}
+	if clipRunes("abcdef", 2) != "a…" || clipRunes("ab", 5) != "ab" {
+		t.Errorf("clipRunes = %q", clipRunes("abcdef", 2))
+	}
+}
+
+func TestGitInfo(t *testing.T) {
+	tmp := t.TempDir()
+	if repo, _ := gitInfo(tmp); repo {
+		t.Skip("temp dir inside a git repository")
+	}
+	// Detached HEAD.
+	write(t, filepath.Join(tmp, "r", ".git", "HEAD"), "0123456789abcdef0123\n")
+	if repo, b := gitInfo(filepath.Join(tmp, "r")); !repo || b != "(detached at 0123456789ab)" {
+		t.Errorf("detached = %v %q", repo, b)
+	}
+	// Worktree: .git is a file.
+	write(t, filepath.Join(tmp, "real", "HEAD"), "ref: refs/heads/feature/x\n")
+	write(t, filepath.Join(tmp, "wt", ".git"), "gitdir: ../real\n")
+	if repo, b := gitInfo(filepath.Join(tmp, "wt")); !repo || b != "feature/x" {
+		t.Errorf("worktree = %v %q", repo, b)
+	}
+	write(t, filepath.Join(tmp, "wt2", ".git"), "garbage\n")
+	if repo, b := gitInfo(filepath.Join(tmp, "wt2")); !repo || b != "" {
+		t.Errorf("bad .git file = %v %q", repo, b)
+	}
+	write(t, filepath.Join(tmp, "wt3", ".git"), "gitdir: "+filepath.Join(tmp, "missing")+"\n")
+	if repo, b := gitInfo(filepath.Join(tmp, "wt3")); !repo || b != "" {
+		t.Errorf("missing gitdir = %v %q", repo, b)
+	}
+	if err := os.MkdirAll(filepath.Join(tmp, "nohead", ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if repo, b := gitInfo(filepath.Join(tmp, "nohead")); !repo || b != "" {
+		t.Errorf("no HEAD = %v %q", repo, b)
+	}
+	p := SystemPrompt(PromptOptions{Dir: tmp, Now: fixedNow, ToolNames: []string{}})
+	if !strings.Contains(p, "Git repository: no") {
+		t.Error("non-repo env")
+	}
+}
+
+func TestPlist(t *testing.T) {
+	plist := "<dict><key>ProductName</key>\n<string>macOS</string><key>ProductVersion</key><string>26.5</string></dict>"
+	if plistValue(plist, "ProductVersion") != "26.5" || plistValue(plist, "Nope") != "" || plistValue("<key>X</key>", "X") != "" {
+		t.Error("plistValue")
+	}
+	_ = osVersion()
+}
+
+func TestLoad(t *testing.T) {
+	_, root, leaf := setup(t)
+	write(t, filepath.Join(root, "AGENTS.md"), "Project rule.")
+	write(t, filepath.Join(root, ".claude", "skills", "pdf", "SKILL.md"), "---\ndescription: PDFs.\n---\nbody")
+	prompt, skills, err := Load(leaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(skills) != 1 || skills[0].Name != "pdf" || !strings.Contains(prompt, "Project rule.") || !strings.Contains(prompt, "- pdf: PDFs.") {
+		t.Fatalf("Load: %q %+v", prompt, skills)
+	}
+}

@@ -1,0 +1,238 @@
+package tools
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/luminyra/keel"
+)
+
+const webPage = `<!DOCTYPE html>
+<html><head><title>Ignored</title><style>body{color:red}</style>
+<script>var x = "<p>not text</p>";</script></head>
+<body>
+<nav><a href="/home">Home</a><nav>inner</nav> menu</nav>
+<!-- a comment -->
+<h1>Main   Title</h1>
+<p>Hello, <b>world</b> &amp; friends.<br>Second line with <a href="/docs?a=1&amp;b=2">the docs</a> and <a href="#top">top</a>.</p>
+<ul><li>one</li><li>two<ol><li>first</li><li>second</li></ol></li></ul>
+<pre>
+func main() {
+	fmt.Println("&lt;hi&gt;")
+}
+</pre>
+<p>Inline <code>x := 1</code> code and an <img src="a.png" alt="diagram"> image.</p>
+<blockquote><p>Quoted</p></blockquote>
+<table><tr><th>Name</th><th>Value</th></tr><tr><td>a</td><td>1</td></tr></table>
+<hr>
+<form><input name=q><button>Go</button></form>
+<p>a < b and 3<4</p>
+<textarea>raw <b>text</b></textarea>
+<h2>End</h2>
+</body></html>`
+
+func TestWebHTMLToText(t *testing.T) {
+	base, _ := url.Parse("https://example.com/guide/")
+	got := webHTMLToText(webPage, base)
+	for _, want := range []string{
+		"# Main Title",
+		"Hello, world & friends.\nSecond line with [the docs](https://example.com/docs?a=1&b=2) and top.",
+		"- one\n- two\n\n  1. first\n  2. second",
+		"```\nfunc main() {\n\tfmt.Println(\"<hi>\")\n}\n```",
+		"Inline `x := 1` code and an [image: diagram] image.",
+		"> Quoted",
+		"Name | Value\na | 1",
+		"---",
+		"a < b and 3<4",
+		"raw <b>text</b>",
+		"## End",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+	for _, bad := range []string{"Ignored", "color:red", "not text", "Home", "menu", "inner", "comment", "Go", "\n\n\n"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("unexpected %q in:\n%s", bad, got)
+		}
+	}
+	// Broken markup does not panic and keeps the text.
+	for _, doc := range []string{"<p>unclosed <a href='x", "text <!-- open", "<!doctype", "<script>never closed", "<a href=javascript:x>js</a>", "<a href=':bad'>b</a>", "<pre>x</pre></pre>", "</ul></ol></blockquote><li>x"} {
+		_ = webHTMLToText(doc, nil)
+	}
+	if got := webHTMLToText(`<a href="http://x">http://x</a>`, nil); got != "http://x" {
+		t.Errorf("self link = %q", got)
+	}
+	if got := webHTMLToText(`<p>a<code>b</code></p>`, nil); got != "a`b`" {
+		t.Errorf("code = %q", got)
+	}
+}
+
+func webServer(t *testing.T) *httptest.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/page", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") == "" {
+			t.Error("no user agent")
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write([]byte(webPage))
+	})
+	mux.HandleFunc("/json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"a":1}`))
+	})
+	mux.HandleFunc("/sniff", func(w http.ResponseWriter, r *http.Request) {
+		w.Header()["Content-Type"] = nil
+		w.Write([]byte("plain words"))
+	})
+	mux.HandleFunc("/long", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Write([]byte(strings.Repeat("é", 250)))
+	})
+	mux.HandleFunc("/big", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Write(make([]byte, 2000))
+	})
+	mux.HandleFunc("/binary", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write([]byte{0x89, 'P', 'N', 'G'})
+	})
+	mux.HandleFunc("/missing", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(404)
+		w.Write([]byte("<h1>Not here</h1>"))
+	})
+	mux.HandleFunc("/hop", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/json", http.StatusFound) })
+	mux.HandleFunc("/loop", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/loop", http.StatusFound) })
+	mux.HandleFunc("/away", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://elsewhere.example/x", http.StatusMovedPermanently)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func webFetch(t *testing.T, tool keel.Tool, args shArgs) (keel.Result, string, error) {
+	t.Helper()
+	c, _ := shCall(t, "", nil, args)
+	res, err := tool.Run(context.Background(), c)
+	var b strings.Builder
+	for _, p := range res.Content {
+		b.WriteString(p.Text)
+	}
+	return res, b.String(), err
+}
+
+func TestWebFetch(t *testing.T) {
+	srv := webServer(t)
+	tool := WebFetch(WebOptions{MaxBytes: 100, MaxChars: 100})
+	res, text, err := webFetch(t, tool, shArgs{"url": srv.URL + "/page"})
+	if err == nil {
+		t.Fatalf("page over MaxBytes fetched: %s", text)
+	}
+	tool = WebFetch(WebOptions{MaxChars: 100, UserAgent: "test"})
+	res, text, err = webFetch(t, tool, shArgs{"url": srv.URL + "/page"})
+	if err != nil || !strings.Contains(text, "# Main Title") || !strings.Contains(text, "offset=100") {
+		t.Fatalf("page: %v\n%s", err, text)
+	}
+	if d := res.Details.(WebFetchDetails); d.Status != 200 || d.ContentType != "text/html" || !d.Truncated {
+		t.Errorf("details %+v", d)
+	}
+	_, text, _ = webFetch(t, tool, shArgs{"url": srv.URL + "/long", "offset": 200})
+	if !strings.HasSuffix(text, "[Showing characters 200 to 250 of 250.]") || !strings.Contains(text, strings.Repeat("é", 50)) {
+		t.Errorf("offset:\n%s", text)
+	}
+	if _, _, err := webFetch(t, tool, shArgs{"url": srv.URL + "/long", "offset": 251}); err == nil {
+		t.Error("offset past the end accepted")
+	}
+	_, text, _ = webFetch(t, tool, shArgs{"url": srv.URL + "/hop"})
+	if !strings.Contains(text, `{"a":1}`) || !strings.Contains(text, "/json") {
+		t.Errorf("same-host redirect:\n%s", text)
+	}
+	_, text, _ = webFetch(t, tool, shArgs{"url": srv.URL + "/sniff"})
+	if !strings.Contains(text, "plain words") || !strings.Contains(text, "text/plain") {
+		t.Errorf("sniffed:\n%s", text)
+	}
+	_, text, err = webFetch(t, tool, shArgs{"url": srv.URL + "/away"})
+	if err != nil || !strings.Contains(text, "https://elsewhere.example/x") {
+		t.Errorf("cross-host redirect: %v %s", err, text)
+	}
+	if _, _, err := webFetch(t, tool, shArgs{"url": srv.URL + "/loop"}); err == nil || !strings.Contains(err.Error(), "redirects") {
+		t.Errorf("redirect loop: %v", err)
+	}
+	if _, _, err := webFetch(t, tool, shArgs{"url": srv.URL + "/binary"}); err == nil || !strings.Contains(err.Error(), "image/png") {
+		t.Errorf("binary: %v", err)
+	}
+	res, text, err = webFetch(t, tool, shArgs{"url": srv.URL + "/missing"})
+	if err != nil || !res.IsError || !strings.Contains(text, "HTTP 404") || !strings.Contains(text, "# Not here") {
+		t.Errorf("404: %v %s", err, text)
+	}
+	if _, _, err := webFetch(t, WebFetch(WebOptions{}), shArgs{"url": "http://127.0.0.1:1/x"}); err == nil {
+		t.Error("unreachable host fetched")
+	}
+}
+
+func TestWebFetchSummarize(t *testing.T) {
+	srv := webServer(t)
+	var gotPrompt string
+	tool := WebFetch(WebOptions{Client: &http.Client{}, Summarize: func(_ context.Context, text, prompt string) (string, error) {
+		gotPrompt = prompt
+		if strings.Contains(text, "Main Title") {
+			return "The title is Main Title.", nil
+		}
+		return "", errors.New("no title")
+	}})
+	_, text, err := webFetch(t, tool, shArgs{"url": srv.URL + "/page", "prompt": "What is the title?"})
+	if err != nil || gotPrompt != "What is the title?" || !strings.Contains(text, "The title is Main Title.") {
+		t.Errorf("summary: %v %s", err, text)
+	}
+	if _, _, err := webFetch(t, tool, shArgs{"url": srv.URL + "/json", "prompt": "x"}); err == nil {
+		t.Error("summarizer error ignored")
+	}
+	// Without a prompt the page itself is returned.
+	if _, text, _ := webFetch(t, tool, shArgs{"url": srv.URL + "/json"}); !strings.Contains(text, `{"a":1}`) {
+		t.Errorf("no prompt: %s", text)
+	}
+}
+
+func TestWebFetchArgsAndScope(t *testing.T) {
+	tool := WebFetch(WebOptions{})
+	for _, args := range []shArgs{
+		{"url": "ftp://example.com/x"},
+		{"url": "https:///nohost"},
+		{"url": "::bad"},
+		{"url": "https://example.com", "offset": -1},
+		{"url": "https://example.com", "extra": 1},
+	} {
+		if _, _, err := webFetch(t, tool, args); err == nil {
+			t.Errorf("%v accepted", args)
+		}
+		c, _ := shCall(t, "", nil, args)
+		if _, err := tool.(keel.Scoper).Scope(c); err == nil {
+			t.Errorf("scope of %v accepted", args)
+		}
+	}
+	c, _ := shCall(t, "", nil, shArgs{"url": "https://Docs.Example.com:8443/a"})
+	sc, err := tool.(keel.Scoper).Scope(c)
+	if err != nil || len(sc.Domains) != 1 || sc.Domains[0] != "docs.example.com" {
+		t.Errorf("scope = %+v, %v", sc, err)
+	}
+	if s := tool.Spec(); s.Name != "WebFetch" || !s.ReadOnly {
+		t.Errorf("spec %+v", s)
+	}
+	if webClip("abcdef", 3) != "abc…" || webClip("ab", 3) != "ab" {
+		t.Error("webClip")
+	}
+	if (&webRedirect{to: "x"}).Error() != "redirect to x" {
+		t.Error("redirect error")
+	}
+	// A request that cannot be built.
+	if _, _, err := webFetch(t, tool, shArgs{"url": "http://exa mple.com/"}); err == nil {
+		t.Error("bad host accepted")
+	}
+}

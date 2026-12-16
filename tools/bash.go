@@ -1,0 +1,358 @@
+package tools
+
+import (
+	"context"
+	"encoding/json/jsontext"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/sandbox"
+)
+
+// BashOptions configure the shell tools.
+type BashOptions struct {
+	// Dir is the working directory when the call has none. Empty uses the
+	// process's working directory.
+	Dir string
+	// Sandbox, when not nil, runs every command under this sandbox policy;
+	// see the sandbox package. A sandbox the system lacks fails each call.
+	Sandbox *sandbox.Policy
+	// Env is added to the process environment, as KEY=value.
+	Env []string
+	// Shell is the shell that runs the command line with -c. Empty uses
+	// bash, or sh when bash is not installed.
+	Shell string
+}
+
+// Limits of the shell tools.
+const (
+	bashDefaultTimeout = 2 * time.Minute
+	bashMaxTimeout     = 10 * time.Minute
+	// bashMaxChars is how much output the model sees: the end of it.
+	bashMaxChars = 30000
+	// bashSpillLimit caps the file that keeps the full output.
+	bashSpillLimit = 64 << 20
+	// bashProgressEvery throttles progress reports.
+	bashProgressEvery = 500 * time.Millisecond
+)
+
+const bashDescription = `Runs a shell command line and returns its combined standard output and error, its exit code and how long it took.
+
+- The command runs with -c in the working directory; each call starts a fresh shell, so cd and variables do not carry over to the next call.
+- timeout is in milliseconds, 120000 (2 minutes) by default, at most 600000. The whole process group is killed when it expires.
+- Output longer than 30000 characters is cut to its end; the full output is saved to a file whose path the result names, so you can Read or grep it.
+- Set run_in_background for servers, watchers and long builds: the call returns a shell ID at once. Read new output with BashOutput and stop it with KillShell.
+- Prefer the Read, Edit, Write, Grep and Glob tools over cat, sed, echo > and find for files.`
+
+type bashArgs struct {
+	Command         string `json:"command"`
+	Timeout         int    `json:"timeout,omitzero"`
+	Description     string `json:"description,omitzero"`
+	RunInBackground bool   `json:"run_in_background,omitzero"`
+}
+
+func (a bashArgs) Validate() error {
+	switch {
+	case strings.TrimSpace(a.Command) == "":
+		return errors.New("command is empty")
+	case a.Timeout < 0:
+		return errors.New("timeout must not be negative")
+	case time.Duration(a.Timeout)*time.Millisecond > bashMaxTimeout:
+		return fmt.Errorf("timeout must be at most %d milliseconds", bashMaxTimeout.Milliseconds())
+	}
+	return nil
+}
+
+var bashSchema = jsontext.Value(`{
+  "type": "object",
+  "properties": {
+    "command": {"type": "string", "description": "The command line to run."},
+    "timeout": {"type": "integer", "minimum": 0, "maximum": 600000, "description": "Timeout in milliseconds; 120000 by default."},
+    "description": {"type": "string", "description": "What the command does, in five to ten words, for the user."},
+    "run_in_background": {"type": "boolean", "description": "Run in the background and return a shell ID at once."}
+  },
+  "required": ["command"],
+  "additionalProperties": false
+}`)
+
+// BashDetails are the details of a Bash result.
+type BashDetails struct {
+	ExitCode   int    `json:"exit_code"`
+	DurationMS int64  `json:"duration_ms"`
+	TimedOut   bool   `json:"timed_out,omitzero"`
+	Truncated  bool   `json:"truncated,omitzero"`
+	OutputFile string `json:"output_file,omitzero"`
+	// ShellID names a background shell.
+	ShellID string `json:"shell_id,omitzero"`
+}
+
+type bashTool struct{ o BashOptions }
+
+// Bash returns the Bash tool, which runs shell command lines. Its scope
+// lists the line's simple commands for permission rules such as
+// Bash(go test *), and marks lines made only of read-only commands as safe.
+func Bash(o BashOptions) keel.Tool { return &bashTool{o} }
+
+// Shell returns Bash, BashOutput and KillShell.
+func Shell(o BashOptions) []keel.Tool { return []keel.Tool{Bash(o), BashOutput(o), KillShell(o)} }
+
+func (t *bashTool) Spec() keel.ToolSpec {
+	return keel.ToolSpec{Name: "Bash", Description: bashDescription, Schema: bashSchema}
+}
+
+func (t *bashTool) Scope(call *keel.Call) (keel.Scope, error) {
+	var a bashArgs
+	if err := call.Decode(&a); err != nil {
+		return keel.Scope{}, err
+	}
+	cmds, err := shSplit(a.Command)
+	if err != nil {
+		return keel.Scope{}, err
+	}
+	sc := keel.Scope{Safe: shSafe(cmds)}
+	for _, c := range cmds {
+		sc.Commands = append(sc.Commands, c.text)
+	}
+	if len(sc.Commands) == 0 {
+		sc.Commands = []string{strings.TrimSpace(a.Command)}
+	}
+	return sc, nil
+}
+
+func (o BashOptions) dir(call *keel.Call) string {
+	switch {
+	case call.Dir != "":
+		return call.Dir
+	case o.Dir != "":
+		return o.Dir
+	}
+	wd, _ := os.Getwd()
+	return wd
+}
+
+func (o BashOptions) shell() string {
+	if o.Shell != "" {
+		return o.Shell
+	}
+	if p, err := exec.LookPath("bash"); err == nil {
+		return p
+	}
+	return "sh"
+}
+
+// command prepares the process for a command line.
+func (o BashOptions) command(ctx context.Context, call *keel.Call, line string) (*exec.Cmd, error) {
+	argv := []string{o.shell(), "-c", line}
+	dir := o.dir(call)
+	var cmd *exec.Cmd
+	if o.Sandbox != nil {
+		var err error
+		if cmd, err = sandbox.Command(ctx, *o.Sandbox, dir, argv); err != nil {
+			return nil, err
+		}
+	} else {
+		cmd = exec.CommandContext(ctx, argv[0], argv[1:]...)
+		cmd.Dir = dir
+	}
+	cmd.Env = append(os.Environ(), "PAGER=cat", "GIT_PAGER=cat", "GIT_TERMINAL_PROMPT=0", "TERM=dumb")
+	cmd.Env = append(cmd.Env, o.Env...)
+	bashGroup(cmd)
+	cmd.Cancel = func() error { return bashKill(cmd) }
+	// Children that keep the output pipe open must not hang the call.
+	cmd.WaitDelay = 2 * time.Second
+	return cmd, nil
+}
+
+func (t *bashTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error) {
+	var a bashArgs
+	if err := call.Decode(&a); err != nil {
+		return keel.Result{}, err
+	}
+	if a.RunInBackground {
+		return jobStart(ctx, t.o, call, a.Command)
+	}
+	timeout := bashDefaultTimeout
+	if a.Timeout > 0 {
+		timeout = time.Duration(a.Timeout) * time.Millisecond
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd, err := t.o.command(runCtx, call, a.Command)
+	if err != nil {
+		return keel.Result{}, err
+	}
+	out := &bashOutput{progress: call.Progress}
+	defer out.close()
+	cmd.Stdout, cmd.Stderr = out, out
+	start := time.Now()
+	err = cmd.Run()
+	out.flushProgress()
+	d := BashDetails{ExitCode: bashExitCode(cmd, err), DurationMS: time.Since(start).Milliseconds()}
+	var note string
+	switch {
+	case ctx.Err() != nil:
+		note = "The command was aborted."
+	case errors.Is(runCtx.Err(), context.DeadlineExceeded):
+		d.TimedOut = true
+		note = fmt.Sprintf("The command timed out after %s and was killed.", timeout)
+	case err != nil && d.ExitCode < 0:
+		return keel.Result{}, fmt.Errorf("run command: %w", err)
+	}
+	text, truncated, file := out.result()
+	d.Truncated, d.OutputFile = truncated, file
+	var b strings.Builder
+	fmt.Fprintf(&b, "Exit code: %d\nWall time: %s\n", d.ExitCode, bashDuration(time.Since(start)))
+	if note != "" {
+		b.WriteString(note + "\n")
+	}
+	if truncated {
+		fmt.Fprintf(&b, "Output: (cut to the last %d characters; the full output is in %s)\n", bashMaxChars, file)
+	} else {
+		b.WriteString("Output:\n")
+	}
+	if text == "" {
+		text = "(no output)"
+	}
+	b.WriteString(text)
+	return keel.Result{Content: keel.Text(b.String()).Content, IsError: d.ExitCode != 0 || note != "", Details: d}, nil
+}
+
+func bashDuration(d time.Duration) string {
+	if d < time.Second {
+		return d.Round(time.Millisecond).String()
+	}
+	return d.Round(10 * time.Millisecond).String()
+}
+
+// bashExitCode returns the exit code, -1 when the process did not start,
+// and 128+signal when a signal killed it.
+func bashExitCode(cmd *exec.Cmd, err error) int {
+	if cmd.ProcessState == nil {
+		return -1
+	}
+	if code := cmd.ProcessState.ExitCode(); code >= 0 {
+		return code
+	}
+	if sig, ok := bashSignal(cmd.ProcessState); ok {
+		return 128 + sig
+	}
+	if err != nil {
+		return 1
+	}
+	return 0
+}
+
+// bashOutput collects command output. It keeps the first bashMaxChars bytes
+// in memory; beyond that it writes everything to a spill file and keeps the
+// last bashMaxChars bytes.
+type bashOutput struct {
+	mu       sync.Mutex
+	head     []byte
+	tail     []byte // ring contents in order, at most bashMaxChars
+	total    int64
+	spill    *os.File
+	spilled  int64
+	progress func(string)
+	pending  []byte // complete lines not yet reported
+	partial  []byte
+	last     time.Time
+}
+
+func (o *bashOutput) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.total += int64(len(p))
+	if o.spill == nil && len(o.head)+len(p) <= bashMaxChars {
+		o.head = append(o.head, p...)
+	} else {
+		if o.spill == nil {
+			f, err := os.CreateTemp("", "keel-bash-*.log")
+			if err == nil {
+				o.spill = f
+				n, _ := f.Write(o.head)
+				o.spilled = int64(n)
+			}
+			o.tail = append(o.tail, o.head...)
+			o.head = nil
+		}
+		if o.spill != nil && o.spilled < bashSpillLimit {
+			n, _ := o.spill.Write(p[:min(len(p), int(bashSpillLimit-o.spilled))])
+			o.spilled += int64(n)
+		}
+		o.tail = append(o.tail, p...)
+		if len(o.tail) > 2*bashMaxChars {
+			o.tail = append(o.tail[:0], o.tail[len(o.tail)-bashMaxChars:]...)
+		}
+	}
+	if o.progress != nil {
+		o.partial = append(o.partial, p...)
+		if i := strings.LastIndexByte(string(o.partial), '\n'); i >= 0 {
+			o.pending = append(o.pending, o.partial[:i+1]...)
+			o.partial = append(o.partial[:0], o.partial[i+1:]...)
+		}
+		if len(o.pending) > 0 && time.Since(o.last) >= bashProgressEvery {
+			o.report()
+		}
+	}
+	return len(p), nil
+}
+
+// report sends pending lines, at most 4 KiB of their end. o.mu is held.
+func (o *bashOutput) report() {
+	text := o.pending
+	if len(text) > 4096 {
+		text = text[len(text)-4096:]
+	}
+	o.progress(string(text))
+	o.pending = o.pending[:0]
+	o.last = time.Now()
+}
+
+func (o *bashOutput) flushProgress() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.progress == nil {
+		return
+	}
+	o.pending = append(o.pending, o.partial...)
+	o.partial = nil
+	if len(o.pending) > 0 {
+		o.report()
+	}
+}
+
+// result returns the text for the model, whether it was cut, and the spill
+// file's path.
+func (o *bashOutput) result() (text string, truncated bool, file string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.spill == nil && o.tail == nil {
+		return strings.ToValidUTF8(string(o.head), "�"), false, ""
+	}
+	tail := o.tail
+	if len(tail) > bashMaxChars {
+		tail = tail[len(tail)-bashMaxChars:]
+	}
+	// Do not start in the middle of a character.
+	for len(tail) > 0 && tail[0]&0xC0 == 0x80 {
+		tail = tail[1:]
+	}
+	if o.spill != nil {
+		file = o.spill.Name()
+	}
+	return string(tail), true, file
+}
+
+func (o *bashOutput) close() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.spill != nil {
+		_ = o.spill.Close()
+	}
+}

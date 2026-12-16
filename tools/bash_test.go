@@ -1,0 +1,278 @@
+package tools
+
+import (
+	"context"
+	"encoding/json/v2"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/sandbox"
+)
+
+// shCall builds a call with JSON arguments; progress lines are collected
+// into the returned function's result.
+func shCall(t *testing.T, dir string, state *keel.State, args any) (*keel.Call, func() []string) {
+	t.Helper()
+	b, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var progress []string
+	c := &keel.Call{ID: "c1", Args: b, Dir: dir, State: state, Progress: func(s string) {
+		mu.Lock()
+		progress = append(progress, s)
+		mu.Unlock()
+	}}
+	return c, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(progress)
+	}
+}
+
+func shRun(t *testing.T, tool keel.Tool, dir string, state *keel.State, args any) (keel.Result, string) {
+	t.Helper()
+	c, _ := shCall(t, dir, state, args)
+	res, err := tool.Run(context.Background(), c)
+	if err != nil {
+		t.Fatalf("%s: %v", tool.Spec().Name, err)
+	}
+	var b strings.Builder
+	for _, p := range res.Content {
+		b.WriteString(p.Text)
+	}
+	return res, b.String()
+}
+
+type shArgs = map[string]any
+
+func TestBashRun(t *testing.T) {
+	dir := t.TempDir()
+	tool := Bash(BashOptions{Env: []string{"KEEL_TEST=yes"}})
+	res, text := shRun(t, tool, dir, nil, shArgs{"command": "echo out; echo err >&2; echo $KEEL_TEST; pwd"})
+	d := res.Details.(BashDetails)
+	if res.IsError || d.ExitCode != 0 || !strings.Contains(text, "Exit code: 0") || !strings.Contains(text, "out\nerr\nyes\n") {
+		t.Errorf("result %v %+v:\n%s", res.IsError, d, text)
+	}
+	real, _ := filepath.EvalSymlinks(dir)
+	if !strings.Contains(text, real) && !strings.Contains(text, dir) {
+		t.Errorf("not run in the call's directory:\n%s", text)
+	}
+	res, text = shRun(t, tool, dir, nil, shArgs{"command": "exit 3"})
+	if !res.IsError || res.Details.(BashDetails).ExitCode != 3 || !strings.Contains(text, "(no output)") {
+		t.Errorf("exit 3: %v\n%s", res.IsError, text)
+	}
+	// The options' directory is used when the call has none.
+	res, text = shRun(t, Bash(BashOptions{Dir: dir, Shell: "/bin/sh"}), "", nil, shArgs{"command": "pwd"})
+	if res.IsError || !strings.Contains(text, filepath.Base(dir)) {
+		t.Errorf("options dir:\n%s", text)
+	}
+	// No directory at all uses the process's.
+	if res, _ := shRun(t, tool, "", nil, shArgs{"command": "true"}); res.IsError {
+		t.Error("no directory failed")
+	}
+}
+
+func TestBashArgs(t *testing.T) {
+	tool := Bash(BashOptions{})
+	for _, args := range []shArgs{
+		{"command": " "},
+		{"command": "ls", "timeout": -1},
+		{"command": "ls", "timeout": 600001},
+		{"command": "ls", "bogus": 1},
+	} {
+		c, _ := shCall(t, "", nil, args)
+		if _, err := tool.Run(context.Background(), c); err == nil {
+			t.Errorf("%v accepted", args)
+		}
+		if _, err := tool.(keel.Scoper).Scope(c); err == nil {
+			t.Errorf("scope of %v accepted", args)
+		}
+	}
+	c, _ := shCall(t, "", nil, shArgs{"command": "echo 'x"})
+	if _, err := tool.(keel.Scoper).Scope(c); err == nil {
+		t.Error("unterminated quote scoped")
+	}
+	if _, err := Bash(BashOptions{Shell: "/nonexistent/shell"}).Run(context.Background(), c); err == nil {
+		t.Error("missing shell ran")
+	}
+}
+
+func TestBashScope(t *testing.T) {
+	tool := Bash(BashOptions{}).(keel.Scoper)
+	c, _ := shCall(t, "", nil, shArgs{"command": "git status && go test ./..."})
+	sc, err := tool.Scope(c)
+	if err != nil || sc.Safe || !slices.Equal(sc.Commands, []string{"git status", "go test ./..."}) {
+		t.Errorf("scope = %+v, %v", sc, err)
+	}
+	c, _ = shCall(t, "", nil, shArgs{"command": "ls | wc -l"})
+	if sc, _ := tool.Scope(c); !sc.Safe {
+		t.Error("ls | wc is not safe")
+	}
+	c, _ = shCall(t, "", nil, shArgs{"command": "X=1"})
+	if sc, _ := tool.Scope(c); len(sc.Commands) != 1 || sc.Safe {
+		t.Errorf("assignment-only scope = %+v", sc)
+	}
+}
+
+func TestBashTimeoutKillsGroup(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "marker")
+	start := time.Now()
+	res, text := shRun(t, Bash(BashOptions{}), dir, nil, shArgs{
+		"command": "(sleep 2; touch " + marker + ") & echo started; sleep 30",
+		"timeout": 300,
+	})
+	if time.Since(start) > 10*time.Second {
+		t.Fatalf("took %s", time.Since(start))
+	}
+	d := res.Details.(BashDetails)
+	if !res.IsError || !d.TimedOut || !strings.Contains(text, "timed out") || !strings.Contains(text, "started") {
+		t.Errorf("timeout: %+v\n%s", d, text)
+	}
+	time.Sleep(2500 * time.Millisecond)
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("a child survived the timeout")
+	}
+}
+
+func TestBashAbort(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	c, _ := shCall(t, t.TempDir(), nil, shArgs{"command": "echo begun; sleep 30"})
+	go func() { time.Sleep(300 * time.Millisecond); cancel() }()
+	res, err := Bash(BashOptions{}).Run(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || !strings.Contains(res.Content[0].Text, "aborted") {
+		t.Errorf("abort: %q", res.Content[0].Text)
+	}
+}
+
+func TestBashTruncation(t *testing.T) {
+	dir := t.TempDir()
+	// 100000 numbered lines: far more than the limit.
+	res, text := shRun(t, Bash(BashOptions{}), dir, nil, shArgs{"command": "seq 1 100000; printf 'é%.0s' 1 2 3"})
+	d := res.Details.(BashDetails)
+	if !d.Truncated || d.OutputFile == "" {
+		t.Fatalf("not truncated: %+v", d)
+	}
+	t.Cleanup(func() { os.Remove(d.OutputFile) })
+	if !strings.Contains(text, d.OutputFile) || !strings.Contains(text, "99999\n100000\n") || strings.Contains(text, "\n5\n") {
+		t.Errorf("tail not kept:\n%.300s", text)
+	}
+	if len(text) > bashMaxChars+500 {
+		t.Errorf("result has %d bytes", len(text))
+	}
+	full, err := os.ReadFile(d.OutputFile)
+	if err != nil || !strings.HasPrefix(string(full), "1\n2\n3\n") || !strings.HasSuffix(string(full), "100000\néé\xc3\xa9") {
+		t.Errorf("spill file: %v %q…", err, full[:min(20, len(full))])
+	}
+}
+
+func TestBashOutputBuffer(t *testing.T) {
+	var reports []string
+	o := &bashOutput{progress: func(s string) { reports = append(reports, s) }}
+	o.Write([]byte("one\ntw"))
+	o.Write([]byte("o\n"))
+	o.last = time.Time{}
+	o.Write(append([]byte(strings.Repeat("x", 5000)), '\n'))
+	o.Write([]byte("partial"))
+	o.flushProgress()
+	if len(reports) < 2 || reports[0] != "one\n" || len(reports[len(reports)-2]) != 4096 || reports[len(reports)-1] != "partial" {
+		t.Errorf("reports = %d %q", len(reports), reports)
+	}
+	(&bashOutput{}).flushProgress() // no progress function
+	// A tail that starts inside a character is cut to the next one.
+	o = &bashOutput{}
+	o.Write([]byte(strings.Repeat("a", bashMaxChars)))
+	o.Write([]byte("é" + strings.Repeat("b", bashMaxChars-1)))
+	text, truncated, file := o.result()
+	o.close()
+	defer os.Remove(file)
+	if !truncated || !strings.HasPrefix(text, "b") || len(text) != bashMaxChars-1 {
+		t.Errorf("tail starts with %q, %d bytes", text[:3], len(text))
+	}
+	// Large writes keep the tail bounded.
+	o = &bashOutput{}
+	for range 10 {
+		o.Write(make([]byte, bashMaxChars))
+	}
+	if len(o.tail) > 2*bashMaxChars {
+		t.Errorf("tail grew to %d", len(o.tail))
+	}
+	o.close()
+	os.Remove(o.spill.Name())
+}
+
+func TestBashProgress(t *testing.T) {
+	c, progress := shCall(t, t.TempDir(), nil, shArgs{"command": "echo first; sleep 0.7; echo second"})
+	if _, err := Bash(BashOptions{}).Run(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(progress(), "")
+	if got != "first\nsecond\n" {
+		t.Errorf("progress = %q", got)
+	}
+}
+
+func TestBashSandbox(t *testing.T) {
+	if _, ok := sandbox.Available(); !ok {
+		c, _ := shCall(t, t.TempDir(), nil, shArgs{"command": "true"})
+		if _, err := Bash(BashOptions{Sandbox: &sandbox.Policy{}}).Run(context.Background(), c); err == nil {
+			t.Error("sandboxed run without a sandbox succeeded")
+		}
+		return
+	}
+	dir := t.TempDir()
+	tool := Bash(BashOptions{Sandbox: &sandbox.Policy{Mode: sandbox.WorkspaceWrite}})
+	if res, text := shRun(t, tool, dir, nil, shArgs{"command": "echo ok > f && cat f"}); res.IsError || !strings.Contains(text, "ok") {
+		t.Errorf("sandboxed write inside:\n%s", text)
+	}
+	home, _ := os.UserHomeDir()
+	target := filepath.Join(home, ".keel-bash-sandbox-test")
+	t.Cleanup(func() { os.Remove(target) })
+	if res, text := shRun(t, tool, dir, nil, shArgs{"command": "echo bad > " + target}); !res.IsError {
+		t.Errorf("sandboxed write outside succeeded:\n%s", text)
+	}
+}
+
+func TestBashExitCode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("signals")
+	}
+	res, text := shRun(t, Bash(BashOptions{}), t.TempDir(), nil, shArgs{"command": "kill -9 $$"})
+	if d := res.Details.(BashDetails); d.ExitCode != 137 {
+		t.Errorf("killed shell: %+v\n%s", d, text)
+	}
+	if bashDuration(1500*time.Millisecond) != "1.5s" || bashDuration(1234567*time.Nanosecond) != "1ms" {
+		t.Error("durations")
+	}
+}
+
+func TestShellSpecs(t *testing.T) {
+	tools := Shell(BashOptions{})
+	var names []string
+	for _, tool := range tools {
+		s := tool.Spec()
+		names = append(names, s.Name)
+		var schema map[string]any
+		if err := json.Unmarshal(s.Schema, &schema); err != nil || s.Description == "" {
+			t.Errorf("%s: schema %v", s.Name, err)
+		}
+	}
+	if !slices.Equal(names, []string{"Bash", "BashOutput", "KillShell"}) {
+		t.Errorf("names = %q", names)
+	}
+	if tools[0].Spec().ReadOnly || !tools[1].Spec().ReadOnly || tools[2].Spec().ReadOnly {
+		t.Error("read-only flags")
+	}
+}

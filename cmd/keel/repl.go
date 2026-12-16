@@ -1,0 +1,315 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+
+	"github.com/luminyra/keel"
+)
+
+// approvalAsk is an approval the run goroutine waits for the user to answer.
+type approvalAsk struct {
+	req    keel.ApprovalRequest
+	answer chan keel.Decision
+}
+
+// repl talks with the user line by line. Lines typed while the agent works
+// are sent as steering input; approvals are asked inline.
+func (a *app) repl(first string) int {
+	asks := make(chan approvalAsk)
+	a.agent.Policy.Approver = keel.ApproverFunc(func(ctx context.Context, req keel.ApprovalRequest) (keel.Decision, error) {
+		ask := approvalAsk{req: req, answer: make(chan keel.Decision, 1)}
+		select {
+		case asks <- ask:
+		case <-ctx.Done():
+			return keel.Decision{}, ctx.Err()
+		}
+		select {
+		case d := <-ask.answer:
+			return d, nil
+		case <-ctx.Done():
+			return keel.Decision{}, ctx.Err()
+		}
+	})
+	sess, err := a.openSession()
+	if err != nil {
+		a.warn("%v", err)
+		return exitFailed
+	}
+	var mu sync.Mutex
+	r := &renderer{out: a.stdout, info: a.stdout}
+	sess.Subscribe(func(e keel.Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		r.event(e)
+	})
+
+	lines := make(chan string)
+	go func() {
+		sc := bufio.NewScanner(a.stdin)
+		sc.Buffer(make([]byte, 64<<10), 4<<20)
+		var buf []string
+		for sc.Scan() {
+			l := sc.Text()
+			if strings.HasSuffix(l, "\\") {
+				buf = append(buf, strings.TrimSuffix(l, "\\"))
+				continue
+			}
+			buf = append(buf, l)
+			lines <- strings.Join(buf, "\n")
+			buf = nil
+		}
+		close(lines)
+	}()
+	interrupt := make(chan os.Signal, 1)
+	signal.Notify(interrupt, os.Interrupt)
+	defer signal.Stop(interrupt)
+
+	fmt.Fprintf(a.stdout, "keel %s · %s · session %s\n%s\nType /help for commands, Ctrl-C to interrupt, Ctrl-D to quit.\n",
+		version(), sess.Model().Info().Name, sess.ID(), a.dir)
+	if p := sess.Pending(); len(p) > 0 {
+		fmt.Fprintf(a.stdout, "This session waits for %d approval(s).\n", len(p))
+		for _, ap := range p {
+			if !a.answerPending(sess, ap, lines) {
+				return exitOK
+			}
+		}
+	}
+
+	// On a terminal, lines typed during a run steer it. Piped input is a
+	// script: its lines wait for the run to end, except approval answers.
+	steer := isTerminal(a.stdin)
+	// runUntilDone waits for a run, relaying approvals and steering.
+	runUntilDone := func(run *keel.Run) bool {
+		for {
+			typed := lines
+			if !steer {
+				typed = nil
+			}
+			select {
+			case <-run.Done():
+				mu.Lock()
+				r.finish()
+				mu.Unlock()
+				out, _ := run.Wait(context.Background())
+				switch out.Status {
+				case keel.StatusFailed:
+					fmt.Fprintf(a.stdout, "! %s\n", out.Error)
+				case keel.StatusLimit:
+					fmt.Fprintln(a.stdout, "· stopped at the turn limit; say \"go on\" to continue")
+				case keel.StatusAborted:
+					fmt.Fprintln(a.stdout, "· interrupted")
+				}
+				return true
+			case ask := <-asks:
+				mu.Lock()
+				r.newline()
+				mu.Unlock()
+				fmt.Fprintf(a.stdout, "? Allow %s? %s\n  [y]es  [a]lways (%s)  [n]o, or say what to do instead: ",
+					callSummary(&keel.CallInfo{Name: ask.req.Call.Name, Args: ask.req.Call.Args}), ask.req.Reason, ask.req.Suggest)
+				select {
+				case l, ok := <-lines:
+					if !ok {
+						ask.answer <- keel.Decision{Allow: false, Reason: "the user left"}
+						sess.Abort()
+						continue
+					}
+					ask.answer <- parseAnswer(l)
+				case <-interrupt:
+					ask.answer <- keel.Decision{Allow: false, Reason: "interrupted"}
+					sess.Abort()
+				}
+			case l, ok := <-typed:
+				if !ok {
+					sess.Abort()
+					<-run.Done()
+					return false
+				}
+				if strings.TrimSpace(l) != "" {
+					_, _ = sess.Submit(a.ctx, keel.Input{Text: l})
+					fmt.Fprintln(a.stdout, "· queued")
+				}
+			case <-interrupt:
+				sess.Abort()
+			case <-a.ctx.Done():
+				sess.Abort()
+			}
+		}
+	}
+
+	if first != "" {
+		run, err := sess.Submit(a.ctx, keel.Input{Text: first})
+		if err != nil {
+			fmt.Fprintf(a.stdout, "! %v\n", err)
+		} else if !runUntilDone(run) {
+			return exitOK
+		}
+	}
+	for {
+		fmt.Fprint(a.stdout, "\n› ")
+		var l string
+		var ok bool
+		select {
+		case l, ok = <-lines:
+		case <-interrupt:
+			fmt.Fprintln(a.stdout)
+			return exitOK
+		case <-a.ctx.Done():
+			return exitOK
+		}
+		if !ok {
+			fmt.Fprintln(a.stdout)
+			return exitOK
+		}
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
+		}
+		if strings.HasPrefix(l, "/") {
+			next, quit := a.command(sess, l)
+			if quit {
+				return exitOK
+			}
+			if next != nil {
+				sess = next
+				sess.Subscribe(func(e keel.Event) {
+					mu.Lock()
+					defer mu.Unlock()
+					r.event(e)
+				})
+			}
+			continue
+		}
+		run, err := sess.Submit(a.ctx, keel.Input{Text: l})
+		if err != nil {
+			fmt.Fprintf(a.stdout, "! %v\n", err)
+			continue
+		}
+		if !runUntilDone(run) {
+			return exitOK
+		}
+	}
+}
+
+// answerPending asks about an approval left from an earlier run and, when
+// it was the last one, waits for the run it continues.
+func (a *app) answerPending(sess *keel.Session, ap keel.Approval, lines <-chan string) bool {
+	fmt.Fprintf(a.stdout, "? Allow %s? %s\n  [y]es  [a]lways (%s)  [n]o: ",
+		callSummary(&keel.CallInfo{Name: ap.Tool, Args: ap.Args}), ap.Reason, ap.Suggest)
+	l, ok := <-lines
+	if !ok {
+		return false
+	}
+	d := parseAnswer(l)
+	d.ID = ap.ID
+	run, err := sess.Resolve(a.ctx, d)
+	if err != nil {
+		fmt.Fprintf(a.stdout, "! %v\n", err)
+		return true
+	}
+	if run != nil {
+		<-run.Done()
+	}
+	return true
+}
+
+func parseAnswer(l string) keel.Decision {
+	switch strings.ToLower(strings.TrimSpace(l)) {
+	case "y", "yes":
+		return keel.Decision{Allow: true, By: "user"}
+	case "a", "always":
+		return keel.Decision{Allow: true, Always: true, By: "user"}
+	case "", "n", "no":
+		return keel.Decision{Allow: false, By: "user"}
+	}
+	return keel.Decision{Allow: false, Reason: "the user said: " + strings.TrimSpace(l), By: "user"}
+}
+
+const replHelp = `Commands:
+  /help                 this help
+  /model [name]         show or switch the model
+  /mode [mode]          show or set the permission mode
+  /compact [focus]      summarize the conversation now
+  /new                  start a new session
+  /sessions             list this project's sessions
+  /resume <id>          switch to another session
+  /session              show the session ID
+  /exit                 quit
+End a line with \ to continue it on the next line.`
+
+// command runs a slash command. It returns a session to switch to, or
+// quit.
+func (a *app) command(sess *keel.Session, line string) (next *keel.Session, quit bool) {
+	name, arg, _ := strings.Cut(strings.TrimPrefix(line, "/"), " ")
+	arg = strings.TrimSpace(arg)
+	switch name {
+	case "exit", "quit":
+		return nil, true
+	case "help":
+		fmt.Fprintln(a.stdout, replHelp)
+	case "session":
+		fmt.Fprintln(a.stdout, sess.ID())
+	case "model":
+		if arg == "" {
+			fmt.Fprintln(a.stdout, sess.Model().Info().Name)
+			return nil, false
+		}
+		m, err := a.newModel(arg)
+		if err == nil {
+			err = sess.SetModel(a.ctx, m)
+		}
+		if err != nil {
+			fmt.Fprintf(a.stdout, "! %v\n", err)
+		} else {
+			fmt.Fprintf(a.stdout, "· model %s\n", m.Info().Name)
+		}
+	case "mode":
+		if arg == "" {
+			fmt.Fprintln(a.stdout, orDefault(string(a.agent.Policy.Mode), string(keel.ModeDefault)))
+			return nil, false
+		}
+		m, err := keel.ParseMode(arg)
+		if err != nil {
+			fmt.Fprintf(a.stdout, "! %v\n", err)
+			return nil, false
+		}
+		// Commands run between runs, so no session reads the policy now.
+		a.agent.Policy.Mode = m
+		fmt.Fprintf(a.stdout, "· mode %s\n", m)
+	case "compact":
+		fmt.Fprintln(a.stdout, "· compacting…")
+		if err := sess.Compact(a.ctx, arg); err != nil {
+			fmt.Fprintf(a.stdout, "! %v\n", err)
+		}
+	case "new", "clear":
+		s, err := a.agent.Open(a.ctx, newSessionID())
+		if err != nil {
+			fmt.Fprintf(a.stdout, "! %v\n", err)
+			return nil, false
+		}
+		fmt.Fprintf(a.stdout, "· session %s\n", s.ID())
+		return s, false
+	case "sessions":
+		a.listSessions()
+	case "resume":
+		if arg == "" {
+			fmt.Fprintln(a.stdout, "! usage: /resume <id>")
+			return nil, false
+		}
+		s, err := a.agent.Open(a.ctx, arg)
+		if err != nil {
+			fmt.Fprintf(a.stdout, "! %v\n", err)
+			return nil, false
+		}
+		fmt.Fprintf(a.stdout, "· session %s (%d entries)\n", s.ID(), len(s.Entries()))
+		return s, false
+	default:
+		fmt.Fprintf(a.stdout, "! unknown command /%s; try /help\n", name)
+	}
+	return nil, false
+}

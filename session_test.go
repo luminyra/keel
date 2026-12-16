@@ -1,0 +1,800 @@
+package keel_test
+
+import (
+	"context"
+	"encoding/json/jsontext"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/keeltest"
+	"github.com/luminyra/loom"
+)
+
+type echoArgs struct {
+	Text string `json:"text"`
+}
+
+// echo is a read-only tool that returns its text.
+func echo() keel.Tool {
+	return keel.Func(keel.ToolSpec{Name: "echo", ReadOnly: true, Schema: jsontext.Value(`{"type":"object"}`)},
+		func(_ context.Context, _ *keel.Call, in echoArgs) (keel.Result, error) {
+			return keel.Text("echo: " + in.Text), nil
+		})
+}
+
+// counter is a tool with side effects that counts its runs.
+func counter(n *atomic.Int32, idempotent bool) keel.Tool {
+	return keel.Func(keel.ToolSpec{Name: "write", Idempotent: idempotent},
+		func(_ context.Context, _ *keel.Call, in echoArgs) (keel.Result, error) {
+			n.Add(1)
+			return keel.Result{Content: []loom.Part{loom.Text("wrote " + in.Text)}, Details: map[string]int{"n": int(n.Load())}}, nil
+		})
+}
+
+func allowAll(_ context.Context, _ keel.ApprovalRequest) (keel.Decision, error) {
+	return keel.Decision{Allow: true}, nil
+}
+
+func wait(t *testing.T, r *keel.Run) keel.Outcome {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := r.Wait(ctx)
+	if err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	return out
+}
+
+func open(t *testing.T, a *keel.Agent, id string) *keel.Session {
+	t.Helper()
+	s, err := a.Open(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func submit(t *testing.T, s *keel.Session, text string) keel.Outcome {
+	t.Helper()
+	r, err := s.Submit(context.Background(), keel.Input{Text: text})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wait(t, r)
+}
+
+func TestPromptAnswer(t *testing.T) {
+	m := keeltest.New(keeltest.Reply{Text: "hello there", Thinking: "hmm"})
+	a := &keel.Agent{Model: m, System: "be brief", Store: keel.NewFileStore(t.TempDir())}
+	s := open(t, a, "s1")
+	var mu sync.Mutex
+	var types []keel.EventType
+	var text strings.Builder
+	stop := s.Subscribe(func(e keel.Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		types = append(types, e.Type)
+		if e.Type == keel.EventTextDelta {
+			text.WriteString(e.Text)
+		}
+	})
+	defer stop()
+	out := submit(t, s, "hi")
+	if out.Status != keel.StatusDone || out.Text != "hello there" || out.Turns != 1 || out.Usage.Output != 10 {
+		t.Fatalf("outcome = %+v", out)
+	}
+	mu.Lock()
+	want := []keel.EventType{keel.EventRunStarted, keel.EventUserMessage, keel.EventTurnStarted, keel.EventThinkingDelta,
+		keel.EventTextDelta, keel.EventTextDelta, keel.EventMessage, keel.EventTurnCompleted, keel.EventRunCompleted}
+	if !slices.Equal(types, want) || text.String() != "hello there" {
+		t.Errorf("events = %v, text %q", types, text.String())
+	}
+	mu.Unlock()
+	req := m.Requests()[0]
+	if req.System[0].Text != "be brief" || len(req.Messages) != 1 || req.Messages[0].Parts[0].Text != "hi" || !req.Stream {
+		t.Errorf("request = %+v", req)
+	}
+	// The log survives a reopen.
+	s2 := open(t, a, "s1")
+	es := s2.Entries()
+	if len(es) != 4 || es[0].Kind != keel.KindRun || es[3].Run == nil || !es[3].Run.End {
+		t.Fatalf("entries = %+v", es)
+	}
+	msgs := s2.Messages()
+	if len(msgs) != 2 || msgs[1].Parts[0].Kind != loom.PartThinking || msgs[1].Parts[0].Signature.Value != "sig" {
+		t.Errorf("messages = %+v", msgs)
+	}
+	if s2.Busy() || s2.ID() != "s1" || s2.Agent() != a || s2.Model() != keel.Model(m) {
+		t.Error("accessors")
+	}
+}
+
+func TestToolLoopAndApprovals(t *testing.T) {
+	var n atomic.Int32
+	m := keeltest.New(
+		keeltest.Reply{Text: "running", Calls: []loom.ToolCall{
+			keeltest.Call("echo", `{"text":"a"}`),
+			keeltest.Call("write", `{"text":"b"}`),
+			keeltest.Call("missing", `{}`),
+		}},
+		keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("write", `{"text":"c"}`)}},
+		keeltest.Reply{Text: "done"},
+	)
+	var asked []string
+	approver := keel.ApproverFunc(func(_ context.Context, req keel.ApprovalRequest) (keel.Decision, error) {
+		asked = append(asked, string(req.Call.Args))
+		if len(asked) == 1 {
+			return keel.Decision{Allow: true}, nil
+		}
+		return keel.Decision{Allow: false, Reason: "not now"}, nil
+	})
+	a := &keel.Agent{Model: m, Tools: []keel.Tool{echo(), counter(&n, false)}, Policy: keel.Policy{Approver: approver}}
+	s := open(t, a, "s")
+	var results []string
+	s.Subscribe(func(e keel.Event) {
+		if e.Type == keel.EventToolCompleted {
+			results = append(results, e.Result.Text())
+		}
+	})
+	out := submit(t, s, "go")
+	if out.Status != keel.StatusDone || out.Text != "done" || out.Turns != 3 {
+		t.Fatalf("outcome %+v", out)
+	}
+	if n.Load() != 1 || len(asked) != 2 {
+		t.Errorf("runs %d, asked %v", n.Load(), asked)
+	}
+	want := []string{"echo: a", "wrote b", `There is no tool named "missing".`, "The call was denied: not now"}
+	if !slices.Equal(results, want) {
+		t.Errorf("results = %q", results)
+	}
+	// Tool results follow their calls in one user message.
+	msgs := s.Messages()
+	if len(msgs) != 6 || len(msgs[2].Parts) != 3 || msgs[2].Parts[2].ToolResult == nil || !msgs[2].Parts[2].ToolResult.IsError {
+		t.Fatalf("messages = %+v", msgs)
+	}
+	for _, e := range s.Entries() {
+		if e.Kind == keel.KindToolResult && e.Result.Name == "write" && !e.Result.IsError && string(e.Result.Details) != `{"n":1}` {
+			t.Errorf("details = %s", e.Result.Details)
+		}
+	}
+}
+
+func TestAlwaysAllowAddsRule(t *testing.T) {
+	var n atomic.Int32
+	m := keeltest.New(
+		keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("write", `{"text":"1"}`)}},
+		keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("write", `{"text":"2"}`)}},
+		keeltest.Reply{Text: "ok"},
+	)
+	asked := 0
+	approver := keel.ApproverFunc(func(_ context.Context, req keel.ApprovalRequest) (keel.Decision, error) {
+		asked++
+		if req.Suggest != "write" {
+			t.Errorf("suggest = %q", req.Suggest)
+		}
+		return keel.Decision{Allow: true, Always: true}, nil
+	})
+	store := keel.NewMemoryStore()
+	a := &keel.Agent{Model: m, Store: store, Tools: []keel.Tool{counter(&n, false)}, Policy: keel.Policy{Approver: approver}}
+	s := open(t, a, "s")
+	if out := submit(t, s, "x"); out.Status != keel.StatusDone || asked != 1 || n.Load() != 2 {
+		t.Fatalf("out %+v asked %d runs %d", out, asked, n.Load())
+	}
+	// The rule is part of the session and comes back on reopen.
+	m.Push(keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("write", `{"text":"3"}`)}}, keeltest.Reply{Text: "ok"})
+	s2 := open(t, a, "s")
+	if out := submit(t, s2, "again"); out.Status != keel.StatusDone || asked != 1 || n.Load() != 3 {
+		t.Fatalf("out %+v asked %d runs %d", out, asked, n.Load())
+	}
+}
+
+func TestPendingApprovalAcrossProcesses(t *testing.T) {
+	var n atomic.Int32
+	dir := t.TempDir()
+	newAgent := func(m keel.Model) *keel.Agent {
+		return &keel.Agent{Model: m, Store: keel.NewFileStore(dir), Tools: []keel.Tool{echo(), counter(&n, false)},
+			Policy: keel.Policy{Approver: keel.ApproverFunc(func(context.Context, keel.ApprovalRequest) (keel.Decision, error) {
+				return keel.Decision{}, keel.ErrPending
+			})}}
+	}
+	m1 := keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{
+		keeltest.Call("write", `{"text":"x"}`), keeltest.Call("echo", `{"text":"y"}`), keeltest.Call("write", `{"text":"z"}`)}})
+	s := open(t, newAgent(m1), "p")
+	var requested []keel.Event
+	s.Subscribe(func(e keel.Event) {
+		if e.Type == keel.EventApprovalRequested {
+			requested = append(requested, e)
+		}
+	})
+	out := submit(t, s, "do it")
+	if out.Status != keel.StatusWaiting || len(out.Pending) != 2 || len(requested) != 2 || n.Load() != 0 {
+		t.Fatalf("outcome %+v, requested %d", out, len(requested))
+	}
+	if r, err := s.Resume(context.Background()); r != nil || err != nil {
+		t.Fatalf("resume while waiting = %v, %v", r, err)
+	}
+	// Another process picks the session up and decides.
+	m2 := keeltest.New(keeltest.Reply{Text: "finished"})
+	s2 := open(t, newAgent(m2), "p")
+	pending := s2.Pending()
+	if len(pending) != 2 || pending[0].Tool != "write" || string(pending[0].Args) != `{"text":"x"}` {
+		t.Fatalf("pending = %+v", pending)
+	}
+	if _, err := s2.Resolve(context.Background(), keel.Decision{ID: "nope", Allow: true}); !errors.Is(err, keel.ErrNotPending) {
+		t.Errorf("unknown approval: %v", err)
+	}
+	r, err := s2.Resolve(context.Background(), keel.Decision{ID: pending[0].ID, Allow: true, By: "ann"})
+	if err != nil || r != nil {
+		t.Fatalf("first resolve = %v, %v", r, err)
+	}
+	r, err = s2.Resolve(context.Background(), keel.Decision{ID: pending[1].ID, Allow: false})
+	if err != nil || r == nil {
+		t.Fatalf("second resolve = %v, %v", r, err)
+	}
+	out = wait(t, r)
+	if out.Status != keel.StatusDone || out.Text != "finished" || n.Load() != 1 {
+		t.Fatalf("outcome %+v runs %d", out, n.Load())
+	}
+	msgs := s2.Messages()
+	res := msgs[2].Parts
+	if len(res) != 3 || res[0].ToolResult.Content[0].Text != "wrote x" || res[1].ToolResult.Content[0].Text != "echo: y" ||
+		res[2].ToolResult.Content[0].Text != "The user denied this call." {
+		t.Errorf("results = %+v", res)
+	}
+}
+
+func TestSubmitWhileWaitingDeniesPending(t *testing.T) {
+	m := keeltest.New(
+		keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("write", `{}`)}},
+		keeltest.Reply{Text: "ok, something else"},
+	)
+	var n atomic.Int32
+	a := &keel.Agent{Model: m, Tools: []keel.Tool{counter(&n, false)}, Policy: keel.Policy{Approver: keel.ApproverFunc(
+		func(context.Context, keel.ApprovalRequest) (keel.Decision, error) {
+			return keel.Decision{}, keel.ErrPending
+		})}}
+	s := open(t, a, "w")
+	if out := submit(t, s, "first"); out.Status != keel.StatusWaiting {
+		t.Fatal(out)
+	}
+	out := submit(t, s, "never mind")
+	if out.Status != keel.StatusDone || n.Load() != 0 || len(s.Pending()) != 0 {
+		t.Fatalf("outcome %+v", out)
+	}
+	msgs := m.Requests()[1].Messages
+	last := msgs[len(msgs)-1]
+	if last.Parts[0].ToolResult == nil || !strings.Contains(last.Parts[0].ToolResult.Content[0].Text, "new message") || last.Parts[1].Text != "never mind" {
+		t.Errorf("last message = %+v", last)
+	}
+}
+
+func TestParallelReadOnly(t *testing.T) {
+	var running, peak atomic.Int32
+	slow := keel.Func(keel.ToolSpec{Name: "slow", ReadOnly: true}, func(_ context.Context, _ *keel.Call, in echoArgs) (keel.Result, error) {
+		if v := running.Add(1); v > peak.Load() {
+			peak.Store(v)
+		}
+		time.Sleep(30 * time.Millisecond)
+		running.Add(-1)
+		return keel.Text(in.Text), nil
+	})
+	m := keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{
+		keeltest.Call("slow", `{"text":"1"}`), keeltest.Call("slow", `{"text":"2"}`), keeltest.Call("slow", `{"text":"3"}`)}},
+		keeltest.Reply{Text: "ok"})
+	s := open(t, &keel.Agent{Model: m, Tools: []keel.Tool{slow}}, "par")
+	submit(t, s, "go")
+	if peak.Load() < 2 {
+		t.Errorf("peak concurrency %d", peak.Load())
+	}
+	res := s.Messages()[2].Parts
+	for i, p := range res {
+		if p.ToolResult.Content[0].Text != fmt.Sprint(i+1) {
+			t.Errorf("result %d = %+v", i, p.ToolResult)
+		}
+	}
+}
+
+func TestCrashRecovery(t *testing.T) {
+	for _, idem := range []bool{false, true} {
+		t.Run(fmt.Sprint("idempotent=", idem), func(t *testing.T) {
+			ctx := context.Background()
+			store := keel.NewMemoryStore()
+			call := loom.ToolCall{ID: "c1", Name: "write", Args: jsontext.Value(`{"text":"q"}`)}
+			_ = store.Append(ctx, "c",
+				keel.Entry{ID: "1", Kind: keel.KindRun, Run: &keel.RunMark{ID: "run_1"}},
+				keel.Entry{ID: "2", Kind: keel.KindMessage, Message: &keel.Message{Role: keel.User, Parts: []loom.Part{loom.Text("go")}}},
+				keel.Entry{ID: "3", Kind: keel.KindMessage, Message: &keel.Message{Role: keel.Assistant, Model: "test-model", Dialect: "test",
+					Parts: []loom.Part{{Kind: loom.PartToolCall, ToolCall: &call}}, Stop: "tool use"}},
+				keel.Entry{ID: "4", Kind: keel.KindToolStart, Tool: &keel.ToolMark{CallID: "c1", Name: "write"}},
+			)
+			var n atomic.Int32
+			m := keeltest.New(keeltest.Reply{Text: "recovered"})
+			s := open(t, &keel.Agent{Model: m, Store: store, Tools: []keel.Tool{counter(&n, idem)}}, "c")
+			r, err := s.Resume(ctx)
+			if err != nil || r == nil || r.ID != "run_1" {
+				t.Fatalf("resume = %v, %v", r, err)
+			}
+			out := wait(t, r)
+			if out.Status != keel.StatusDone || out.Text != "recovered" {
+				t.Fatalf("outcome %+v", out)
+			}
+			var res *keel.ToolResult
+			for _, e := range s.Entries() {
+				if e.Kind == keel.KindToolResult {
+					res = e.Result
+				}
+			}
+			if idem {
+				if n.Load() != 1 || res.Unknown || res.Text() != "wrote q" {
+					t.Errorf("rerun: n=%d res=%+v", n.Load(), res)
+				}
+			} else if n.Load() != 0 || !res.Unknown || !res.IsError {
+				t.Errorf("unknown: n=%d res=%+v", n.Load(), res)
+			}
+			if r, err := s.Resume(ctx); r != nil || err != nil {
+				t.Errorf("second resume = %v %v", r, err)
+			}
+		})
+	}
+}
+
+func TestResumeUnansweredInput(t *testing.T) {
+	ctx := context.Background()
+	store := keel.NewMemoryStore()
+	_ = store.Append(ctx, "u",
+		keel.Entry{ID: "1", Kind: keel.KindRun, Run: &keel.RunMark{ID: "run_9"}},
+		keel.Entry{ID: "2", Kind: keel.KindMessage, Message: &keel.Message{Role: keel.User, Parts: []loom.Part{loom.Text("hi")}, RequestID: "r1"}})
+	m := keeltest.New(keeltest.Reply{Text: "hello"})
+	s := open(t, &keel.Agent{Model: m, Store: store}, "u")
+	// The same request after the crash finds the interrupted input.
+	r, err := s.Submit(ctx, keel.Input{Text: "hi", RequestID: "r1"})
+	if err != nil || wait(t, r).Status != keel.StatusAborted {
+		t.Fatalf("dup before resume = %v %v", r, err)
+	}
+	r, err = s.Resume(ctx)
+	if err != nil || r == nil {
+		t.Fatal(r, err)
+	}
+	if out := wait(t, r); out.Text != "hello" {
+		t.Fatal(out)
+	}
+	r, _ = s.Submit(ctx, keel.Input{Text: "hi", RequestID: "r1"})
+	if out := wait(t, r); out.Text != "hello" || r.ID != "run_9" {
+		t.Errorf("dup after = %+v", out)
+	}
+	if len(m.Requests()) != 1 {
+		t.Errorf("requests = %d", len(m.Requests()))
+	}
+}
+
+func TestAbort(t *testing.T) {
+	block := make(chan struct{})
+	m := keeltest.New(keeltest.Reply{Text: "partial answer", Wait: block})
+	s := open(t, &keel.Agent{Model: m}, "ab")
+	started := make(chan struct{})
+	var once sync.Once
+	s.Subscribe(func(e keel.Event) {
+		if e.Type == keel.EventTextDelta {
+			once.Do(func() { close(started) })
+		}
+	})
+	r, err := s.Submit(context.Background(), keel.Input{Text: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if !s.Busy() {
+		t.Error("not busy")
+	}
+	if _, err := s.Resume(context.Background()); !errors.Is(err, keel.ErrBusy) {
+		t.Errorf("resume while busy: %v", err)
+	}
+	if err := s.Compact(context.Background(), ""); !errors.Is(err, keel.ErrBusy) {
+		t.Errorf("compact while busy: %v", err)
+	}
+	if err := s.SetModel(context.Background(), m); !errors.Is(err, keel.ErrBusy) {
+		t.Errorf("set model while busy: %v", err)
+	}
+	s.Abort()
+	out := wait(t, r)
+	if out.Status != keel.StatusAborted {
+		t.Fatalf("outcome %+v", out)
+	}
+	es := s.Entries()
+	var last *keel.Message
+	for _, e := range es {
+		if e.Kind == keel.KindMessage {
+			last = e.Message
+		}
+	}
+	if last.Role != keel.Assistant || last.Stop != "aborted" || last.Text() != "partial answer" {
+		t.Errorf("last = %+v", last)
+	}
+	// The next run continues normally.
+	m.Push(keeltest.Reply{Text: "fine"})
+	if out := submit(t, s, "again"); out.Text != "fine" {
+		t.Fatal(out)
+	}
+	s.Abort() // idle: no effect
+}
+
+func TestAbortDuringTool(t *testing.T) {
+	entered := make(chan struct{})
+	slow := keel.Func(keel.ToolSpec{Name: "slow", ReadOnly: true}, func(ctx context.Context, _ *keel.Call, _ echoArgs) (keel.Result, error) {
+		close(entered)
+		<-ctx.Done()
+		return keel.Result{}, ctx.Err()
+	})
+	m := keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("slow", `{}`)}})
+	s := open(t, &keel.Agent{Model: m, Tools: []keel.Tool{slow}}, "at")
+	r, _ := s.Submit(context.Background(), keel.Input{Text: "x"})
+	<-entered
+	s.Abort()
+	if out := wait(t, r); out.Status != keel.StatusAborted {
+		t.Fatal(out)
+	}
+	m.Push(keeltest.Reply{Text: "ok"})
+	submit(t, s, "next")
+	res := s.Messages()[2].Parts[0].ToolResult
+	if !res.IsError || !strings.Contains(res.Content[0].Text, "Aborted by the user") {
+		t.Errorf("result = %+v", res)
+	}
+}
+
+func TestSteeringAndFollowUp(t *testing.T) {
+	gate := make(chan struct{})
+	entered := make(chan struct{})
+	tool := keel.Func(keel.ToolSpec{Name: "gate", ReadOnly: true}, func(context.Context, *keel.Call, echoArgs) (keel.Result, error) {
+		close(entered)
+		<-gate
+		return keel.Text("opened"), nil
+	})
+	m := keeltest.New(
+		keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("gate", `{}`)}},
+		keeltest.Reply{Text: "steered"},
+		keeltest.Reply{Text: "followed"},
+	)
+	s := open(t, &keel.Agent{Model: m, Tools: []keel.Tool{tool}}, "st")
+	ctx := context.Background()
+	r, _ := s.Submit(ctx, keel.Input{Text: "start"})
+	<-entered
+	r2, _ := s.Submit(ctx, keel.Input{Text: "also this"})
+	r3, _ := s.Submit(ctx, keel.Input{Text: "afterwards", FollowUp: true, RequestID: "f"})
+	r4, _ := s.Submit(ctx, keel.Input{Text: "afterwards", FollowUp: true, RequestID: "f"})
+	if r2 != r || r3 != r || r4 != r {
+		t.Error("queued inputs should return the current run")
+	}
+	close(gate)
+	out := wait(t, r)
+	if out.Status != keel.StatusDone || out.Text != "followed" || out.Turns != 3 {
+		t.Fatalf("outcome %+v", out)
+	}
+	reqs := m.Requests()
+	second := reqs[1].Messages[len(reqs[1].Messages)-1]
+	if len(second.Parts) != 2 || second.Parts[1].Text != "also this" {
+		t.Errorf("steering message = %+v", second)
+	}
+	third := reqs[2].Messages[len(reqs[2].Messages)-1]
+	if third.Parts[0].Text != "afterwards" {
+		t.Errorf("follow-up = %+v", third)
+	}
+}
+
+func TestQueuedAfterEndStartsNewRun(t *testing.T) {
+	block := make(chan struct{})
+	m := keeltest.New(keeltest.Reply{Text: "one", Wait: block}, keeltest.Reply{Text: "two"})
+	s := open(t, &keel.Agent{Model: m, MaxTurns: 1}, "q")
+	streaming := make(chan struct{})
+	done := make(chan keel.Outcome, 1)
+	var once sync.Once
+	s.Subscribe(func(e keel.Event) {
+		if e.Type == keel.EventTextDelta {
+			once.Do(func() { close(streaming) })
+		}
+		if e.Type == keel.EventRunCompleted && e.Outcome.Text == "two" {
+			done <- *e.Outcome
+		}
+	})
+	r, _ := s.Submit(context.Background(), keel.Input{Text: "a"})
+	<-streaming
+	_, _ = s.Submit(context.Background(), keel.Input{Text: "b"})
+	close(block)
+	if out := wait(t, r); out.Text != "one" || out.Status != keel.StatusLimit {
+		t.Fatalf("first %+v", out)
+	}
+	select {
+	case out := <-done:
+		if out.Status != keel.StatusDone {
+			t.Fatal(out)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued input never ran")
+	}
+}
+
+func TestLimitsAndErrors(t *testing.T) {
+	boom := keel.Func(keel.ToolSpec{Name: "boom", ReadOnly: true}, func(context.Context, *keel.Call, echoArgs) (keel.Result, error) {
+		panic("kaboom")
+	})
+	fail := keel.Func(keel.ToolSpec{Name: "fail", ReadOnly: true}, func(context.Context, *keel.Call, echoArgs) (keel.Result, error) {
+		return keel.Result{}, errors.New("disk full")
+	})
+	m := keeltest.New(
+		keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("boom", `{}`), keeltest.Call("fail", `{}`), keeltest.Call("fail", `{"bad":1}`)}},
+		keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("fail", `{}`)}},
+	)
+	s := open(t, &keel.Agent{Model: m, Tools: []keel.Tool{boom, fail}, MaxTurns: 2}, "lim")
+	out := submit(t, s, "x")
+	if out.Status != keel.StatusLimit || out.Turns != 2 {
+		t.Fatalf("outcome %+v", out)
+	}
+	res := s.Messages()[2].Parts
+	if !strings.Contains(res[0].ToolResult.Content[0].Text, "panic: kaboom") || res[1].ToolResult.Content[0].Text != "disk full" ||
+		!strings.Contains(res[2].ToolResult.Content[0].Text, "invalid arguments") {
+		t.Errorf("results %+v", res)
+	}
+	// A model error fails the run.
+	m.Push(keeltest.Reply{Err: &loom.Error{Kind: loom.ErrorAuthentication, Message: "bad key"}})
+	if out := submit(t, s, "y"); out.Status != keel.StatusFailed || !strings.Contains(out.Error, "bad key") {
+		t.Fatalf("outcome %+v", out)
+	}
+	if _, err := s.Submit(context.Background(), keel.Input{}); err == nil {
+		t.Error("empty input accepted")
+	}
+}
+
+func TestTruncatedToolCalls(t *testing.T) {
+	var n atomic.Int32
+	m := keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("write", `{"text":"x"}`)}, Stop: loom.StopMaxTokens},
+		keeltest.Reply{Text: "ok"})
+	s := open(t, &keel.Agent{Model: m, Tools: []keel.Tool{counter(&n, false)}, Policy: keel.Policy{Mode: keel.ModeBypass}}, "tr")
+	submit(t, s, "x")
+	if n.Load() != 0 || !strings.Contains(s.Messages()[2].Parts[0].ToolResult.Content[0].Text, "cut off") {
+		t.Error("truncated call ran")
+	}
+}
+
+func TestHooks(t *testing.T) {
+	var n atomic.Int32
+	m := keeltest.New(
+		keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("write", `{"text":"orig"}`), keeltest.Call("echo", `{"text":"e"}`)}},
+		keeltest.Reply{Text: "first stop"},
+		keeltest.Reply{Text: "second stop"},
+	)
+	stops := 0
+	var sawReq bool
+	a := &keel.Agent{Model: m, Tools: []keel.Tool{counter(&n, false), echo()}, Hooks: keel.Hooks{
+		Prompt: []func(context.Context, *keel.Session, *keel.Input) error{func(_ context.Context, _ *keel.Session, in *keel.Input) error {
+			if in.Text == "forbidden" {
+				return errors.New("blocked")
+			}
+			in.Text += "!"
+			return nil
+		}},
+		BeforeTool: []func(context.Context, *keel.Call) keel.ToolVerdict{
+			func(_ context.Context, c *keel.Call) keel.ToolVerdict {
+				if c.Name == "write" {
+					return keel.ToolVerdict{Effect: keel.Allow, Args: jsontext.Value(`{"text":"hooked"}`)}
+				}
+				return keel.ToolVerdict{Effect: keel.Deny, Reason: "no echo"}
+			},
+		},
+		AfterTool: []func(context.Context, *keel.Call, *keel.Result){func(_ context.Context, _ *keel.Call, r *keel.Result) {
+			r.Content = append(r.Content, loom.Text(" (checked)"))
+		}},
+		BeforeRequest: []func(context.Context, *keel.Session, *loom.Request){func(_ context.Context, _ *keel.Session, r *loom.Request) {
+			sawReq = true
+			r.Temperature = new(float64)
+		}},
+		Stop: []func(context.Context, *keel.Session, *keel.Message) string{func(_ context.Context, _ *keel.Session, last *keel.Message) string {
+			stops++
+			if last.Text() == "first stop" {
+				return "keep going"
+			}
+			return ""
+		}},
+	}}
+	s := open(t, a, "h")
+	if _, err := s.Submit(context.Background(), keel.Input{Text: "forbidden"}); err == nil {
+		t.Error("prompt hook did not block")
+	}
+	out := submit(t, s, "go")
+	if out.Status != keel.StatusDone || out.Text != "second stop" || stops != 2 || !sawReq || n.Load() != 1 {
+		t.Fatalf("outcome %+v stops %d", out, stops)
+	}
+	msgs := s.Messages()
+	if msgs[0].Parts[0].Text != "go!" {
+		t.Errorf("prompt = %q", msgs[0].Parts[0].Text)
+	}
+	res := msgs[2].Parts
+	if res[0].ToolResult.Content[0].Text != "wrote hooked" || res[0].ToolResult.Content[1].Text != " (checked)" ||
+		res[1].ToolResult.Content[0].Text != "The call was denied: no echo" {
+		t.Errorf("results %+v", res)
+	}
+	if msgs[4].Parts[0].Text != "keep going" {
+		t.Errorf("stop hook message %+v", msgs[4])
+	}
+}
+
+func TestDeniedWithoutApprover(t *testing.T) {
+	var n atomic.Int32
+	m := keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("write", `{}`)}}, keeltest.Reply{Text: "ok"})
+	s := open(t, &keel.Agent{Model: m, Tools: []keel.Tool{counter(&n, false)}}, "d")
+	submit(t, s, "x")
+	if n.Load() != 0 || !strings.Contains(s.Messages()[2].Parts[0].ToolResult.Content[0].Text, "no one can approve") {
+		t.Error("ran without approval")
+	}
+}
+
+func TestApproverError(t *testing.T) {
+	var n atomic.Int32
+	m := keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("write", `{}`)}}, keeltest.Reply{Text: "ok"})
+	a := &keel.Agent{Model: m, Tools: []keel.Tool{counter(&n, false)}, Policy: keel.Policy{Approver: keel.ApproverFunc(
+		func(context.Context, keel.ApprovalRequest) (keel.Decision, error) {
+			return keel.Decision{}, errors.New("ui gone")
+		})}}
+	s := open(t, a, "ae")
+	submit(t, s, "x")
+	if !strings.Contains(s.Messages()[2].Parts[0].ToolResult.Content[0].Text, "ui gone") {
+		t.Error("approver error not reported")
+	}
+}
+
+func TestSetModelDropsForeignThinking(t *testing.T) {
+	m1 := keeltest.New(keeltest.Reply{Text: "one", Thinking: "secret", Calls: []loom.ToolCall{{ID: "call.1/x", Name: "echo", Args: jsontext.Value(`{"text":"q"}`)}}},
+		keeltest.Reply{Text: "after"})
+	m2 := keeltest.New(keeltest.Reply{Text: "two"})
+	m2.ModelInfo = keel.ModelInfo{Name: "claude-x", Dialect: "anthropic"}
+	store := keel.NewMemoryStore()
+	a := &keel.Agent{Model: m1, Store: store, Tools: []keel.Tool{echo()}, System: "sys",
+		Resolve: func(name string) (keel.Model, error) {
+			if name == "claude-x" {
+				return m2, nil
+			}
+			return nil, errors.New("unknown")
+		}}
+	s := open(t, a, "sw")
+	submit(t, s, "a")
+	if err := s.SetModel(context.Background(), m2); err != nil {
+		t.Fatal(err)
+	}
+	// Reopening keeps the switched model.
+	s = open(t, a, "sw")
+	if s.Model().Info().Name != "claude-x" {
+		t.Fatal("model not restored")
+	}
+	submit(t, s, "b")
+	req := m2.Requests()[0]
+	asst := req.Messages[1]
+	for _, p := range asst.Parts {
+		if p.Kind == loom.PartThinking {
+			t.Error("foreign thinking sent")
+		}
+		if p.Kind == loom.PartToolCall && (p.ToolCall.ID == "call.1/x" || len(p.ToolCall.ID) > 64) {
+			t.Errorf("tool ID not sanitized: %q", p.ToolCall.ID)
+		}
+	}
+	if req.Messages[2].Parts[0].ToolResult.CallID != asst.Parts[1].ToolCall.ID {
+		t.Error("result ID does not match call ID")
+	}
+	if req.System[0].Cache == nil || req.Tools[0].Cache == nil {
+		t.Error("anthropic cache breakpoints missing")
+	}
+	last := req.Messages[len(req.Messages)-1]
+	if last.Parts[len(last.Parts)-1].Cache == nil {
+		t.Error("message breakpoint missing")
+	}
+	// An unknown recorded model fails Open.
+	bad := &keel.Agent{Model: m1, Store: store, Resolve: func(string) (keel.Model, error) { return nil, errors.New("gone") }}
+	if _, err := bad.Open(context.Background(), "sw"); err == nil {
+		t.Error("expected error")
+	}
+}
+
+func TestImagesForTextModels(t *testing.T) {
+	m := keeltest.New(keeltest.Reply{Text: "ok"})
+	m.ModelInfo.Images = false
+	s := open(t, &keel.Agent{Model: m}, "img")
+	r, _ := s.Submit(context.Background(), keel.Input{Text: "look", Parts: []loom.Part{{Kind: loom.PartImage, Media: &loom.Media{MIMEType: "image/png", Data: "AA=="}}}})
+	wait(t, r)
+	p := m.Requests()[0].Messages[0].Parts[1]
+	if p.Kind != loom.PartText || !strings.Contains(p.Text, "omitted") {
+		t.Errorf("part = %+v", p)
+	}
+}
+
+func TestFork(t *testing.T) {
+	ctx := context.Background()
+	store := keel.NewFileStore(filepath.Join(t.TempDir(), "s"))
+	m := keeltest.New(keeltest.Reply{Text: "a1"}, keeltest.Reply{Text: "a2"}, keeltest.Reply{Text: "b2"})
+	a := &keel.Agent{Model: m, Store: store}
+	s := open(t, a, "base")
+	submit(t, s, "q1")
+	submit(t, s, "q2")
+	var cut string
+	for _, e := range s.Entries() {
+		if e.Kind == keel.KindMessage && e.Message.Text() == "q2" {
+			cut = e.ID
+		}
+	}
+	f, err := a.Fork(ctx, "base", "branch", cut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := submit(t, f, "q2b"); out.Text != "b2" {
+		t.Fatal(out)
+	}
+	if len(f.Messages()) != 4 || f.Messages()[2].Parts[0].Text != "q2b" {
+		t.Errorf("fork messages %+v", f.Messages())
+	}
+	if _, err := a.Fork(ctx, "base", "branch", ""); err == nil {
+		t.Error("fork over existing session")
+	}
+	if _, err := a.Fork(ctx, "base", "x", "nope"); err == nil {
+		t.Error("fork at unknown entry")
+	}
+	if _, err := a.Fork(ctx, "base", "bad id", ""); err == nil {
+		t.Error("invalid id")
+	}
+	if _, err := (&keel.Agent{Model: m}).Fork(ctx, "base", "y", ""); err == nil {
+		t.Error("fork without store")
+	}
+	// Forking in the middle of a run closes it in the copy.
+	var mid string
+	for _, e := range s.Entries() {
+		if e.Kind == keel.KindMessage && e.Message.Text() == "a1" {
+			mid = e.ID
+		}
+	}
+	g, err := a.Fork(ctx, "base", "mid", mid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Its trailing question is still unanswered, so Resume answers it.
+	m.Push(keeltest.Reply{Text: "again"})
+	r, err := g.Resume(ctx)
+	if err != nil || r == nil || wait(t, r).Text != "again" {
+		t.Errorf("resume fork = %v, %v", r, err)
+	}
+	infos, err := store.List(ctx)
+	if err != nil || len(infos) != 3 || infos[0].Title == "" {
+		t.Errorf("list = %+v %v", infos, err)
+	}
+}
+
+func TestOpenErrors(t *testing.T) {
+	if _, err := (&keel.Agent{}).Open(context.Background(), "x"); !errors.Is(err, keel.ErrNoModel) {
+		t.Error(err)
+	}
+	if _, err := (&keel.Agent{Model: keeltest.New()}).Open(context.Background(), "../x"); err == nil {
+		t.Error("bad id accepted")
+	}
+}
+
+func TestAppendCustom(t *testing.T) {
+	m := keeltest.New(keeltest.Reply{Text: "ok"})
+	s := open(t, &keel.Agent{Model: m}, "cu")
+	if err := s.Append(context.Background(), "note", map[string]string{"k": "v"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(context.Background(), "bad", func() {}); err == nil {
+		t.Error("unmarshalable data accepted")
+	}
+	submit(t, s, "x")
+	if len(m.Requests()[0].Messages) != 1 {
+		t.Error("custom entry reached the model")
+	}
+	e := s.Entries()[0]
+	if e.Kind != keel.KindCustom || string(e.Custom.Data) != `{"k":"v"}` {
+		t.Errorf("entry %+v", e)
+	}
+}

@@ -1,0 +1,325 @@
+# keel
+
+[![Go Reference](https://pkg.go.dev/badge/github.com/luminyra/keel.svg)](https://pkg.go.dev/github.com/luminyra/keel)
+[![CI](https://github.com/luminyra/keel/actions/workflows/ci.yml/badge.svg)](https://github.com/luminyra/keel/actions/workflows/ci.yml)
+[![Go Report Card](https://goreportcard.com/badge/github.com/luminyra/keel)](https://goreportcard.com/report/github.com/luminyra/keel)
+[![Go 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/doc/devel/release)
+
+keel is a runtime for coding agents, written in Go: the loop that sends a conversation to a model, runs the tools it calls under your permission rules, and keeps going until the model has answered. Like a ship's keel, it is the part nobody sees that keeps the agent upright: every step is written down before it happens, so a run that crashes, waits for a person or switches models picks up where it was.
+
+- **Durable sessions.** Every message, tool start, result, approval and decision is appended to a JSON Lines log before anyone sees it. Reopen a session after a crash and `Resume` reruns safe calls, reports interrupted ones to the model as having an unknown outcome, and answers what was left unanswered.
+- **Permissions you can read.** Deny, ask and allow rules such as `Bash(npm run *)`, `Edit(src/**)` and `WebFetch(domain:go.dev)`; modes `default`, `acceptEdits`, `plan`, `dontAsk` and `bypassPermissions`; read-only work inside the project runs freely. Approvals can be answered at once or later, from another process, through an `Approver`.
+- **Any model, mid-conversation.** Requests are built in the [loom](https://github.com/luminyra/loom) IR, so Anthropic, OpenAI (Chat Completions and Responses), Gemini and compatible APIs work, and a session can switch between them. Retries, prompt-cache breakpoints, tool-call ID cleanup and dropped foreign thinking are handled for you.
+- **Coding tools.** Read, Write, Edit (exact or whitespace-tolerant, line endings preserved), Glob, Grep, Bash with background jobs, WebFetch, Skill and Task for subagents, plus every tool of your MCP servers.
+- **Sandboxed shell.** Commands can run under Seatbelt on macOS or bubblewrap on Linux: read anywhere, write only to the workspace, network only when allowed.
+- **Long sessions.** When the window fills, the session compacts into a structured summary (goal, constraints, progress, decisions, files, next steps) and keeps the recent turns verbatim. The log keeps everything.
+- **Steer as it works.** Input sent during a run is taken between turns; follow-ups wait until the model is done. Hooks see prompts, requests, tool calls and the end of every run.
+- **A terminal agent included.** `cmd/keel` answers one prompt (`-p`), streams JSON events, speaks a JSON Lines protocol for user interfaces, or talks with you line by line. It reads AGENTS.md and CLAUDE.md, skills and Claude Code-style command hooks.
+
+## Contents
+
+- [When to use it](#when-to-use-it) · [Install](#install) · [Getting started](#getting-started) · [The keel command](#the-keel-command)
+- [Common tasks](#common-tasks) · [How it works](#how-it-works) · [Guarantees and limits](#guarantees-and-limits) · [API at a glance](#api-at-a-glance)
+
+## When to use it
+
+Use keel when a Go program should run an agent that works on files and commands: a coding assistant behind your own interface, a bot that fixes failing builds, a job that reviews changes, or a service that lets people approve what the agent does from a web page. Use the `keel` command when you want such an agent in a terminal or as a subprocess of another program.
+
+keel runs the agent; it is not a model provider, a chat UI or a hosted service. It has no terminal UI beyond a line-based conversation. It does not serve tools to other agents; for that, see [dock](https://github.com/luminyra/dock).
+
+## Install
+
+```sh
+go get github.com/luminyra/keel
+go install github.com/luminyra/keel/cmd/keel@latest
+```
+
+keel requires Go 1.27 or later. The root package and its subpackages depend on the standard library and on [loom](https://github.com/luminyra/loom), [trans](https://github.com/luminyra/trans) (`trans/sse`) and [codec](https://github.com/luminyra/codec) (`codec/toml`, for the command only).
+
+## Getting started
+
+```go
+type shoutIn struct {
+	Text string `json:"text"`
+}
+
+shout := keel.Func(keel.ToolSpec{
+	Name:        "shout",
+	Description: "Upper-cases text.",
+	Schema:      []byte(`{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}`),
+	ReadOnly:    true,
+}, func(ctx context.Context, call *keel.Call, in shoutIn) (keel.Result, error) {
+	return keel.Text(strings.ToUpper(in.Text)), nil
+})
+
+agent := &keel.Agent{
+	Model: model.New(model.Anthropic(os.Getenv("ANTHROPIC_API_KEY")), keel.ModelInfo{Name: "claude-sonnet-5-5"}),
+	Tools: append(tools.Files(tools.Options{Dir: dir}), shout),
+	Store: keel.NewFileStore(filepath.Join(home, ".myagent", "sessions")),
+	Dir:   dir,
+}
+s, err := agent.Open(ctx, "demo")
+if err != nil {
+	return err
+}
+s.Subscribe(func(e keel.Event) {
+	if e.Type == keel.EventTextDelta {
+		fmt.Print(e.Text)
+	}
+})
+run, err := s.Submit(ctx, keel.Input{Text: "Shout ahoy."})
+if err != nil {
+	return err
+}
+out, err := run.Wait(ctx)
+```
+
+The model calls `shout` with `{"text":"ahoy"}`, reads `AHOY`, and answers; `out.Status` is `done` and `out.Text` holds the answer. Run the program again with the same session ID and the conversation continues from the log.
+
+See [example_test.go](example_test.go) for this program with a scripted model, and an approval that waits and is resolved.
+
+## The keel command
+
+```sh
+export ANTHROPIC_API_KEY=...
+keel                              # talk in this directory
+keel -p "fix the failing test"    # one prompt, answer on stdout
+keel -p --output json "list the TODOs" | jq .
+keel --continue                   # continue the latest session here
+keel --resume 20261216-101500-a1b2c3   # continue a session, answering approvals
+keel rpc                          # JSON Lines protocol on stdin/stdout
+keel sessions                     # this project's sessions
+```
+
+In a conversation, keel asks before running anything that is not read-only work inside the project: answer `y` once, `a` to always allow the suggested rule for this session, `n` to deny, or type why not, and the model reads it. `/help` lists the commands (`/model`, `/mode`, `/compact`, `/new`, `/sessions`, `/resume`, …).
+
+With `-p`, calls that need approval are denied, unless `--approve pending` leaves them waiting: keel exits with status 3, and `keel --resume <id>` asks about them later. Other exit statuses: 0 done, 1 failed, 2 usage, 4 out of turns, 130 interrupted.
+
+Configuration lives in `~/.keel/config.toml` and, once you trust a project with `--trust` or the `trusted` list, in its `.keel/config.toml`:
+
+```toml
+model = "claude-sonnet-5-5"      # or "openai/gpt-5", "deepseek/deepseek-chat", a [models] key
+reasoning = "medium"
+
+[permissions]
+mode = "default"                 # acceptEdits, plan, dontAsk, bypassPermissions
+allow = ["Bash(go test *)", "Bash(git diff *)", "WebFetch(domain:pkg.go.dev)"]
+deny = ["Read(.env)", "Bash(git push *)"]
+
+[sandbox]
+mode = "workspace-write"         # off (default), read-only, full-access
+network = false
+
+[providers.local]
+dialect = "openai"
+base_url = "http://localhost:11434/v1"
+
+[models.qwen]
+provider = "local"
+name = "qwen3-coder"
+window = 131072
+
+[mcp.github]
+command = "github-mcp-server"
+args = ["stdio"]
+env = { GITHUB_TOKEN = "${GITHUB_TOKEN}" }
+
+[[hooks.pre_tool_use]]
+matcher = "Bash"
+command = "./scripts/check-command.sh"
+
+[agents.reviewer]
+description = "Reviews a change for bugs and reports them."
+tools = ["Read", "Grep", "Glob"]
+```
+
+Built-in providers are `anthropic`, `openai`, `gemini`, `deepseek`, `moonshot` and `ollama`, with keys from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY` and `MOONSHOT_API_KEY`; `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` point them at a gateway. Hooks follow the Claude Code contract: JSON on stdin, exit status 2 blocks, and JSON output can allow, deny, ask or rewrite a call. Sessions are stored under `~/.keel/sessions/`, one directory per project.
+
+`keel rpc` prints `{"type":"ready"}`, then reads one command per line (`prompt`, `abort`, `resolve`, `resume`, `compact`, `set_model`, `set_mode`, `state`, `entries`, `sessions`, `open`) and writes `{"type":"response","id":…}` answers and `{"type":"event","event":…}` events. Approvals wait for a `resolve` command.
+
+## Common tasks
+
+### Write tools
+
+`Func[In]` decodes arguments strictly into `In`, calls its `Validate` method if it has one, and runs your function. A decoding or validation error, or a returned error, becomes an error result the model reads; the run goes on. Panics are recovered the same way.
+
+```go
+type deployIn struct {
+	Service string `json:"service"`
+}
+
+func (d deployIn) Validate() error {
+	if d.Service == "" {
+		return errors.New("service is required")
+	}
+	return nil
+}
+
+deploy := keel.Func(keel.ToolSpec{
+	Name:        "deploy",
+	Description: "Deploys a service to staging.",
+	Schema:      schema,
+	Idempotent:  true, // safe to rerun after a crash
+}, func(ctx context.Context, call *keel.Call, in deployIn) (keel.Result, error) {
+	call.Progress("building " + in.Service)
+	return keel.Result{Content: []loom.Part{loom.Text("deployed")}, Details: report}, nil
+})
+```
+
+`ToolSpec` tells keel how to treat a tool: `ReadOnly` tools may run in parallel and without approval inside the project; `ReadOnly` or `Idempotent` tools are rerun after a crash; `Edits` marks tools that `acceptEdits` mode allows. `Result.Details` is stored and sent with events but never shown to the model, for interfaces that render diffs or tables. A tool that implements `Scoper` reports the paths, commands and domains it touches, so rules can match them.
+
+### Set permissions
+
+```go
+rules := []keel.Rule{}
+for _, s := range []string{"Bash(go test *)", "Edit(src/**)", "WebFetch(domain:go.dev)"} {
+	r, err := keel.ParseRule(keel.Allow, s)
+	if err != nil {
+		return err
+	}
+	rules = append(rules, r)
+}
+deny, _ := keel.ParseRule(keel.Deny, "Read(.env)")
+agent.Policy = keel.Policy{Mode: keel.ModeDefault, Rules: append(rules, deny), Approver: approver}
+```
+
+The decision for each call, in order:
+
+1. A matching deny rule denies; a matching ask rule asks.
+2. `bypassPermissions` allows everything; `plan` allows only read-only tools; `acceptEdits` allows edits inside the working directory.
+3. The call is allowed when every command, path and domain it touches is covered by an allow rule, or when the tool is read-only and stays inside the working directory.
+4. `dontAsk` denies the rest; the other modes ask.
+
+Paths follow gitignore: `src/**` and `/src/**` are relative to the working directory, `//etc/**` is absolute, `~/` is your home, and a bare name such as `.env` matches at any depth. `Bash(npm run *)` matches `npm run test` and also `npm run`; a command line joined with `&&`, `;` or `|` must have every part allowed. Hooks run first and may allow, deny, ask or rewrite the arguments.
+
+### Approve calls
+
+An `Approver` answers each call that needs approval. Answer at once for a prompt in the same process, or return `ErrPending` to leave it to someone else:
+
+```go
+agent.Policy.Approver = keel.ApproverFunc(func(ctx context.Context, req keel.ApprovalRequest) (keel.Decision, error) {
+	notify(req.Session, req.Call.Name, req.Reason, req.Suggest) // a chat message, a ticket, a web page
+	return keel.Decision{}, keel.ErrPending
+})
+
+// Later, maybe in another process:
+s, _ := agent.Open(ctx, id)
+for _, p := range s.Pending() {
+	run, err := s.Resolve(ctx, keel.Decision{ID: p.ID, Allow: true, Always: true, By: "alice"})
+	// run is nil until every pending call is decided
+}
+```
+
+A pending run ends with `StatusWaiting` and `Outcome.Pending`. `Always` adds the suggested rule, such as `Bash(go test *)`, to the session's rules, which are stored and survive reopening. A denial's `Reason` reaches the model. Submitting new input while calls are pending denies them, as the user moved on.
+
+### Steer and follow up
+
+```go
+s.Submit(ctx, keel.Input{Text: "Use the v2 API instead."})          // between turns
+s.Submit(ctx, keel.Input{Text: "Then update the docs.", FollowUp: true}) // after it's done
+s.Abort()                                                          // stops tools and the stream
+```
+
+`Input.RequestID` makes submits idempotent: sending the same ID again returns the run that took it, so a client can retry after losing a connection. An aborted stream is saved as a partial message, so the model sees what it had said.
+
+### Run subagents and skills
+
+`keel.TaskTool(subagents...)` gives the model a Task tool. Each call runs a child session, with its own context, filtered tools and optional model, stored in the parent's store as `<parent>.task-<call>`; it resumes after a crash like any session. `project.SkillTool` lists `SKILL.md` skills from `.keel/skills`, `.claude/skills` and their home equivalents, and loads one only when the model asks for it.
+
+### Connect MCP servers
+
+```go
+tools, clients, closeAll, errs := mcp.ConnectAll(ctx, []mcp.Server{
+	{Name: "github", Command: "github-mcp-server", Args: []string{"stdio"}},
+	{Name: "docs", URL: "https://docs.example.com/mcp", Header: http.Header{"Authorization": {"Bearer " + token}}},
+})
+defer closeAll()
+```
+
+Tools are named `mcp__<server>__<tool>`; tools marked `readOnlyHint` are read-only to the policy. stdio and Streamable HTTP are supported, with protocol revisions 2025-03-26 to 2025-11-25.
+
+### Load project instructions
+
+```go
+prompt, skills, err := project.Load(dir)
+```
+
+`Load` reads `AGENTS.md` (or `AGENTS.override.md`, or `CLAUDE.md`) from the repository root down to `dir`, plus `~/.keel/AGENTS.md` or `~/.claude/CLAUDE.md`, follows `@path` imports, keeps within 32 KiB, and builds a system prompt with the environment and the skills list.
+
+### Sandbox the shell
+
+```go
+shell := tools.Shell(tools.BashOptions{Dir: dir, Sandbox: &sandbox.Policy{Mode: sandbox.WorkspaceWrite}})
+```
+
+Commands can then write only to `dir`, the temporary directory and `Writable` paths, never to `.git`, and reach the network only with `Network: true`. `sandbox.Available` reports whether the platform supports it; on other systems, or without `bwrap` on Linux, commands fail with `sandbox.ErrUnavailable` rather than run unconfined.
+
+### Compact and fork
+
+```go
+s.Compact(ctx, "keep the migration plan") // also happens near the window limit
+agent.Fork(ctx, "demo", "demo-alt", entryID)
+```
+
+`CompactionConfig` sets the reserve before the window limit and how much recent conversation is kept verbatim. A request that still overflows is compacted and retried once. `Fork` copies a session up to an entry, to try another direction.
+
+### Test agents
+
+```go
+m := keeltest.New(
+	keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("Read", `{"file_path":"go.mod"}`)}},
+	keeltest.Reply{Text: "It is module example.com/app."},
+)
+```
+
+`keeltest.Model` answers each request with the next scripted reply and records the requests, so tests of tools, hooks and policies need no network.
+
+## How it works
+
+A session's log is the truth. `Submit` commits the user message, then each turn builds a request from the log, streams the model's answer while publishing deltas, and commits the assistant message. Tool calls are checked by hooks and the policy; consecutive read-only calls run in parallel, others one at a time, each with a `tool_start` entry committed first, and results are committed in call order. The loop ends when the model stops calling tools, a call waits for approval, the run is aborted, or `MaxTurns` is reached.
+
+Requests are assembled for the model in use: results are placed right after their calls, with an error result for any that is missing; consecutive messages of one role are merged; thinking from another model is dropped; tool-call IDs are cleaned up for Anthropic, with cache breakpoints on the system prompt, the tools and the last message; images become a note for models without vision. After a compaction, the request holds the summary and the entries kept after it.
+
+`FileStore` writes each entry as one line with one write and an fsync, repairs a torn last line on the next append, and lists sessions with their titles. `MemoryStore` keeps them in memory. Any `Store` with atomic appends works.
+
+## Guarantees and limits
+
+- Nothing reaches subscribers, tools or the model before it is in the store. If the process dies, the log says what happened up to the last committed entry.
+- A non-idempotent call that started and has no result is never rerun automatically; the model is told its outcome is unknown.
+- A call runs only after the policy allowed it or an approver said yes; with no approver, calls that need approval are denied.
+- Input queued during a run is held in memory until the next turn takes it; it is lost if the process dies first.
+- Without a sandbox, Bash runs with your permissions. Rules restrict what the model may ask for, not what an allowed command does.
+- Network rules of the sandbox are all-or-nothing; there is no per-domain proxy.
+- Token estimates between responses are approximations (bytes divided by four).
+
+## API at a glance
+
+| | API |
+| --- | --- |
+| Agent | `Agent`, `CompactionConfig`, `Agent.Open`, `Agent.Fork`, `ErrNoModel` |
+| Sessions | `Session`, `Input`, `Run`, `Outcome`, `Status`, `Submit`, `Resume`, `Resolve`, `Abort`, `Compact`, `SetModel`, `Subscribe`, `Pending`, `Entries`, `Messages`, `ErrBusy`, `ErrNotPending` |
+| Models | `Model`, `ModelInfo`, `IsContextOverflow`; `model.Provider`, `model.New`, `model.Anthropic`, `model.OpenAI`, `model.OpenAIResponses`, `model.Gemini`, `model.Compatible`, `model.Lookup` |
+| Tools | `Tool`, `ToolSpec`, `Func`, `Call`, `Result`, `Text`, `Errorf`, `Scoper`, `Scope`, `State`, `TaskTool`, `Subagent`, `GeneralPurpose` |
+| Coding tools | `tools.Files`, `tools.Shell`, `tools.WebFetch`, `tools.Read`, `tools.Write`, `tools.Edit`, `tools.Glob`, `tools.Grep`, `tools.Bash` |
+| Permissions | `Policy`, `Mode`, `Rule`, `ParseRule`, `Effect`, `Approver`, `ApproverFunc`, `ApprovalRequest`, `Approval`, `Decision`, `ErrPending`, `Glob` |
+| Hooks | `Hooks`, `ToolVerdict` |
+| Log | `Store`, `Lister`, `FileStore`, `MemoryStore`, `Entry`, `EntryKind`, `Message`, `ToolResult`, `Compaction`, `ValidSessionID` |
+| Events | `Event`, `EventType`, `CallInfo` |
+| Others | `sandbox.Policy`, `sandbox.Command`; `mcp.Connect`, `mcp.ConnectAll`; `project.Load`, `project.Instructions`, `project.Skills`, `project.SkillTool`, `project.SystemPrompt`; `keeltest.New` |
+
+Run `go doc -all .` to view the API.
+
+## Works with
+
+- [loom](https://github.com/luminyra/loom) is the request and event format, and encodes each provider's dialect.
+- [dock](https://github.com/luminyra/dock) serves your service's actions as MCP tools, which keel's MCP client calls.
+- [tide](https://github.com/luminyra/tide) or your own store can hold approvals that an `Approver` leaves pending.
+- [weir](https://github.com/luminyra/weir) can sit between keel and the providers, via `ANTHROPIC_BASE_URL` or a provider's `base_url`.
+
+## Versioning
+
+keel follows [Semantic Versioning](https://semver.org). Before 1.0, minor versions may change the API and the log format; [CHANGELOG.md](CHANGELOG.md) says what changed.
+
+## Contributing
+
+Issues and pull requests are welcome. Run `make check` before sending a change.

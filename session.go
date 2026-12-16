@@ -1,0 +1,909 @@
+package keel
+
+import (
+	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/luminyra/loom"
+)
+
+// Session is one conversation of an agent, backed by its log in the store.
+// A session runs one run at a time; input that arrives during a run is
+// queued and taken in between turns. Methods are safe for concurrent use.
+type Session struct {
+	agent *Agent
+	id    string
+	store Store
+	state *State
+	tools map[string]Tool
+
+	mu      sync.Mutex
+	entries []Entry
+	model   Model
+	rules   []Rule
+	run     *Run
+	queue   []Input
+	subs    map[int]func(Event)
+	nextSub int
+}
+
+// Input is a user message for a session.
+type Input struct {
+	// Text is the message.
+	Text string
+	// Parts are further content, such as images, after the text.
+	Parts []loom.Part
+	// RequestID makes submission idempotent: a second input with the same
+	// ID returns the run of the first instead of being sent again.
+	RequestID string
+	// FollowUp, for an input that arrives during a run, waits until the
+	// model has finished instead of being taken in at the next turn.
+	FollowUp bool
+	// Meta marks an input written by software rather than a person; see
+	// [Message.Meta].
+	Meta string
+}
+
+func (in Input) message() *Message {
+	m := &Message{Role: User, RequestID: in.RequestID, Meta: in.Meta}
+	if in.Text != "" {
+		m.Parts = append(m.Parts, loom.Text(in.Text))
+	}
+	m.Parts = append(m.Parts, in.Parts...)
+	return m
+}
+
+// Run is one run of a session: from an input until the model has answered,
+// or the run waits, is aborted, or fails.
+type Run struct {
+	ID      string
+	done    chan struct{}
+	outcome Outcome
+	ctx     context.Context
+	cancel  context.CancelFunc
+}
+
+// Done is closed when the run has ended.
+func (r *Run) Done() <-chan struct{} { return r.done }
+
+// Wait waits for the run to end and returns its outcome. Canceling ctx
+// stops the wait, not the run.
+func (r *Run) Wait(ctx context.Context) (Outcome, error) {
+	select {
+	case <-r.done:
+		return r.outcome, nil
+	case <-ctx.Done():
+		return Outcome{}, ctx.Err()
+	}
+}
+
+func endedRun(id string, o Outcome) *Run {
+	r := &Run{ID: id, done: make(chan struct{}), outcome: o}
+	close(r.done)
+	return r
+}
+
+// ID returns the session's ID.
+func (s *Session) ID() string { return s.id }
+
+// Agent returns the agent the session runs with.
+func (s *Session) Agent() *Agent { return s.agent }
+
+// Model returns the model the session uses now.
+func (s *Session) Model() Model {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.model
+}
+
+// Entries returns a copy of the session log.
+func (s *Session) Entries() []Entry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.entries)
+}
+
+// Busy reports whether a run is in progress.
+func (s *Session) Busy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.run != nil
+}
+
+// Subscribe calls fn with every event of the session until the returned
+// function is called. fn runs on the goroutine that produced the event and
+// must not block for long or call back into the session's blocking
+// methods.
+func (s *Session) Subscribe(fn func(Event)) (cancel func()) {
+	s.mu.Lock()
+	id := s.nextSub
+	s.nextSub++
+	s.subs[id] = fn
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		delete(s.subs, id)
+		s.mu.Unlock()
+	}
+}
+
+func (s *Session) emit(e Event) {
+	e.Session = s.id
+	s.mu.Lock()
+	subs := make([]func(Event), 0, len(s.subs))
+	for _, f := range s.subs {
+		subs = append(subs, f)
+	}
+	s.mu.Unlock()
+	for _, f := range subs {
+		f(e)
+	}
+}
+
+// commit appends entries to the store and the in-memory log. Writes are not
+// canceled with the run, so that an abort is recorded.
+func (s *Session) commit(ctx context.Context, entries ...Entry) error {
+	now := time.Now().UTC()
+	for i := range entries {
+		if entries[i].ID == "" {
+			entries[i].ID = newID()
+		}
+		if entries[i].Time.IsZero() {
+			entries[i].Time = now
+		}
+	}
+	if err := s.store.Append(context.WithoutCancel(ctx), s.id, entries...); err != nil {
+		return fmt.Errorf("keel: store session %s: %w", s.id, err)
+	}
+	s.mu.Lock()
+	s.entries = append(s.entries, entries...)
+	s.mu.Unlock()
+	return nil
+}
+
+// Submit sends a user input. When the session is idle it starts a run and
+// returns it. During a run the input is queued and the current run is
+// returned. If the session waits for approvals, they are denied first,
+// since the user moved on.
+func (s *Session) Submit(ctx context.Context, in Input) (*Run, error) {
+	for _, h := range s.agent.Hooks.Prompt {
+		if err := h(ctx, s, &in); err != nil {
+			return nil, err
+		}
+	}
+	if in.Text == "" && len(in.Parts) == 0 {
+		return nil, errors.New("keel: empty input")
+	}
+	s.mu.Lock()
+	if in.RequestID != "" {
+		if r := s.findRequestLocked(in.RequestID); r != nil {
+			s.mu.Unlock()
+			return r, nil
+		}
+		for _, q := range s.queue {
+			if q.RequestID == in.RequestID {
+				r := s.run
+				s.mu.Unlock()
+				return r, nil
+			}
+		}
+	}
+	if s.run != nil {
+		s.queue = append(s.queue, in)
+		r := s.run
+		s.mu.Unlock()
+		return r, nil
+	}
+	pending := s.pendingLocked()
+	r := s.startLocked(ctx, openRun(s.entries))
+	s.queue = append([]Input{in}, s.queue...)
+	s.mu.Unlock()
+	var denials []Entry
+	for _, a := range pending {
+		denials = append(denials, Entry{Kind: KindDecision, Decision: &Decision{ID: a.ID, Allow: false,
+			Reason: "The user sent a new message instead of approving this call."}})
+	}
+	go s.loop(r, denials)
+	return r, nil
+}
+
+// findRequestLocked returns the run that took the input with the given
+// request ID, or nil.
+func (s *Session) findRequestLocked(id string) *Run {
+	for i, e := range s.entries {
+		if e.Kind != KindMessage || e.Message == nil || e.Message.RequestID != id {
+			continue
+		}
+		for _, f := range s.entries[i+1:] {
+			if f.Kind == KindRun && f.Run != nil && f.Run.End && f.Run.Outcome != nil {
+				return endedRun(f.Run.ID, *f.Run.Outcome)
+			}
+		}
+		if s.run != nil {
+			return s.run
+		}
+		return endedRun("", Outcome{Status: StatusAborted, Error: "interrupted"})
+	}
+	return nil
+}
+
+func (s *Session) startLocked(ctx context.Context, resumeID string) *Run {
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	id := resumeID
+	if id == "" {
+		id = "run_" + newID()
+	}
+	r := &Run{ID: id, done: make(chan struct{}), ctx: runCtx, cancel: cancel}
+	s.run = r
+	return r
+}
+
+// Resume continues a run that a crash or a restart cut short, or a waiting
+// run whose approvals are all decided. It returns nil when there is
+// nothing to continue.
+func (s *Session) Resume(ctx context.Context) (*Run, error) {
+	s.mu.Lock()
+	if s.run != nil {
+		s.mu.Unlock()
+		return nil, ErrBusy
+	}
+	open := openRun(s.entries)
+	calls, _ := s.unfinishedLocked()
+	waiting := len(s.pendingLocked()) > 0
+	unanswered := s.lastMessageLocked() != nil && s.lastMessageLocked().Role == User
+	if waiting || (open == "" && len(calls) == 0 && !unanswered) {
+		s.mu.Unlock()
+		return nil, nil
+	}
+	r := s.startLocked(ctx, open)
+	s.mu.Unlock()
+	go s.loop(r, nil)
+	return r, nil
+}
+
+// Abort stops the current run. The model's partial answer is kept; tool
+// calls that did not finish are reported to the model as aborted. Queued
+// input is dropped.
+func (s *Session) Abort() {
+	s.mu.Lock()
+	r := s.run
+	s.queue = nil
+	s.mu.Unlock()
+	if r != nil {
+		r.cancel()
+	}
+}
+
+// Pending returns the approvals the session waits for.
+func (s *Session) Pending() []Approval {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pendingLocked()
+}
+
+func (s *Session) pendingLocked() []Approval {
+	decided := map[string]bool{}
+	var out []Approval
+	for _, e := range s.entries {
+		switch {
+		case e.Kind == KindApproval && e.Approval != nil:
+			out = append(out, *e.Approval)
+		case e.Kind == KindDecision && e.Decision != nil:
+			decided[e.Decision.ID] = true
+		}
+	}
+	return slices.DeleteFunc(out, func(a Approval) bool { return decided[a.ID] })
+}
+
+// Resolve answers a pending approval. When it was the last one the run
+// waited for, the run continues and is returned; otherwise the returned run
+// is nil.
+func (s *Session) Resolve(ctx context.Context, d Decision) (*Run, error) {
+	s.mu.Lock()
+	if s.run != nil {
+		s.mu.Unlock()
+		return nil, ErrBusy
+	}
+	pending := s.pendingLocked()
+	i := slices.IndexFunc(pending, func(a Approval) bool { return a.ID == d.ID })
+	if i < 0 {
+		s.mu.Unlock()
+		return nil, ErrNotPending
+	}
+	a := pending[i]
+	s.mu.Unlock()
+	entries := []Entry{{Kind: KindDecision, Decision: &d}}
+	if d.Allow && d.Always && a.Suggest != "" {
+		entries = append(entries, Entry{Kind: KindRule, Rule: a.Suggest})
+	}
+	if err := s.commit(ctx, entries...); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	if d.Allow && d.Always && a.Suggest != "" {
+		if r, err := ParseRule(Allow, a.Suggest); err == nil {
+			s.rules = append(s.rules, r)
+		}
+	}
+	s.mu.Unlock()
+	s.emit(Event{Type: EventApprovalResolved, Approval: &a, Decision: &d})
+	if len(pending) > 1 {
+		return nil, nil
+	}
+	return s.Resume(ctx)
+}
+
+// SetModel switches the session to another model from the next request on.
+func (s *Session) SetModel(ctx context.Context, m Model) error {
+	if s.Busy() {
+		return ErrBusy
+	}
+	if err := s.commit(ctx, Entry{Kind: KindModel, Model: m.Info().Name}); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.model = m
+	s.mu.Unlock()
+	return nil
+}
+
+// Append stores an application record in the session. The model never
+// sees it.
+func (s *Session) Append(ctx context.Context, typ string, data any) error {
+	b, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	return s.commit(ctx, Entry{Kind: KindCustom, Custom: &CustomRecord{Type: typ, Data: b}})
+}
+
+func (s *Session) lastMessageLocked() *Message {
+	for _, e := range slices.Backward(s.entries) {
+		if e.Kind == KindMessage {
+			return e.Message
+		}
+	}
+	return nil
+}
+
+// unfinishedLocked returns the calls of the last assistant message that
+// have no result, and that message.
+func (s *Session) unfinishedLocked() ([]loom.ToolCall, *Message) {
+	var last *Message
+	idx := -1
+	for i, e := range slices.Backward(s.entries) {
+		if e.Kind == KindMessage {
+			last, idx = e.Message, i
+			break
+		}
+	}
+	if last == nil || last.Role != Assistant {
+		return nil, nil
+	}
+	done := map[string]bool{}
+	for _, e := range s.entries[idx+1:] {
+		if e.Kind == KindToolResult && e.Result != nil {
+			done[e.Result.CallID] = true
+		}
+	}
+	var calls []loom.ToolCall
+	for _, c := range last.ToolCalls() {
+		if !done[c.ID] {
+			calls = append(calls, c)
+		}
+	}
+	return calls, last
+}
+
+// runState accumulates a run's outcome.
+type runState struct {
+	run   *Run
+	ctx   context.Context
+	turn  int
+	usage loom.Usage
+	text  string
+}
+
+func addUsage(a *loom.Usage, b loom.Usage) {
+	a.Input += b.Input
+	a.CacheRead += b.CacheRead
+	a.CacheWrite5m += b.CacheWrite5m
+	a.CacheWrite1h += b.CacheWrite1h
+	a.Output += b.Output
+	a.Reasoning += b.Reasoning
+}
+
+func (s *Session) loop(r *Run, first []Entry) {
+	ctx := r.ctx
+	defer r.cancel()
+	rs := &runState{run: r, ctx: ctx}
+	out := s.drive(rs, first)
+	out.Turns, out.Usage = rs.turn, rs.usage
+	if out.Text == "" {
+		out.Text = rs.text
+	}
+	if err := s.commit(ctx, Entry{Kind: KindRun, Run: &RunMark{ID: r.ID, End: true, Outcome: &out}}); err != nil {
+		s.agent.logger().Error("keel: record run end", "session", s.id, "run", r.ID, "err", err)
+	}
+	s.mu.Lock()
+	r.outcome = out
+	s.run = nil
+	var next []Input
+	if out.Status == StatusDone || out.Status == StatusLimit {
+		next, s.queue = s.queue, nil
+	}
+	s.mu.Unlock()
+	s.emit(Event{Type: EventRunCompleted, Run: r.ID, Outcome: &out, Usage: &out.Usage})
+	close(r.done)
+	// Input queued after the last chance to take it in starts a new run.
+	if len(next) > 0 {
+		s.mu.Lock()
+		if s.run == nil {
+			nr := s.startLocked(ctx, "")
+			s.queue = next
+			s.mu.Unlock()
+			go s.loop(nr, nil)
+		} else {
+			s.queue = append(s.queue, next...)
+			s.mu.Unlock()
+		}
+	}
+}
+
+func failed(err error) Outcome { return Outcome{Status: StatusFailed, Error: err.Error()} }
+
+// drive runs turns until the run ends.
+func (s *Session) drive(rs *runState, first []Entry) Outcome {
+	ctx := rs.ctx
+	s.mu.Lock()
+	resumed := openRun(s.entries) == rs.run.ID
+	s.mu.Unlock()
+	if !resumed {
+		first = append([]Entry{{Kind: KindRun, Run: &RunMark{ID: rs.run.ID}}}, first...)
+	}
+	if err := s.commit(ctx, first...); err != nil {
+		return failed(err)
+	}
+	s.emit(Event{Type: EventRunStarted, Run: rs.run.ID})
+	overflowRetried := false
+	for {
+		// Finish the tool calls of the last response.
+		s.mu.Lock()
+		calls, last := s.unfinishedLocked()
+		s.mu.Unlock()
+		if len(calls) > 0 {
+			status, err := s.execute(rs, last, calls)
+			if err != nil {
+				return failed(err)
+			}
+			if status != "" {
+				return Outcome{Status: status, Pending: approvalIDs(s.Pending())}
+			}
+		}
+		if ctx.Err() != nil {
+			return Outcome{Status: StatusAborted}
+		}
+		// Take in queued input: steering always, follow-ups once the
+		// model has finished.
+		s.mu.Lock()
+		finished := s.lastMessageLocked() != nil && s.lastMessageLocked().Role == Assistant && len(calls) == 0
+		if s.agent.MaxTurns > 0 && rs.turn >= s.agent.MaxTurns && (len(s.queue) > 0 || !finished) {
+			// Out of turns; queued input waits for the next run.
+			s.mu.Unlock()
+			return Outcome{Status: StatusLimit}
+		}
+		var take []Input
+		keep := s.queue[:0]
+		for _, in := range s.queue {
+			if !in.FollowUp || finished {
+				take = append(take, in)
+			} else {
+				keep = append(keep, in)
+			}
+		}
+		s.queue = keep
+		s.mu.Unlock()
+		if len(take) == 0 && finished {
+			// Nothing queued: the run is over unless a stop hook objects.
+			s.mu.Lock()
+			last := s.lastMessageLocked()
+			s.mu.Unlock()
+			var more []string
+			for _, h := range s.agent.Hooks.Stop {
+				if t := h(ctx, s, last); t != "" {
+					more = append(more, t)
+				}
+			}
+			if len(more) == 0 {
+				return Outcome{Status: StatusDone, Text: last.Text()}
+			}
+			take = append(take, Input{Text: strings.Join(more, "\n\n"), Meta: "stop_hook"})
+		}
+		for _, in := range take {
+			m := in.message()
+			if err := s.commit(ctx, Entry{Kind: KindMessage, Message: m}); err != nil {
+				return failed(err)
+			}
+			s.emit(Event{Type: EventUserMessage, Run: rs.run.ID, Message: m})
+		}
+		if s.agent.MaxTurns > 0 && rs.turn >= s.agent.MaxTurns {
+			return Outcome{Status: StatusLimit}
+		}
+		if err := s.autoCompact(ctx, rs); err != nil {
+			s.emit(Event{Type: EventError, Run: rs.run.ID, Text: "compaction failed: " + err.Error()})
+		}
+		rs.turn++
+		msg, err := s.request(rs)
+		if err != nil {
+			if ctx.Err() != nil {
+				return Outcome{Status: StatusAborted}
+			}
+			if IsContextOverflow(err) && !overflowRetried {
+				overflowRetried = true
+				rs.turn--
+				if cerr := s.compact(ctx, rs.run.ID, ""); cerr == nil {
+					continue
+				}
+			}
+			return failed(err)
+		}
+		overflowRetried = false
+		rs.text = msg.Text()
+		if msg.Stop == "aborted" {
+			return Outcome{Status: StatusAborted}
+		}
+	}
+}
+
+func approvalIDs(as []Approval) []string {
+	ids := make([]string, len(as))
+	for i, a := range as {
+		ids[i] = a.ID
+	}
+	return ids
+}
+
+// request sends one model request and stores the response.
+func (s *Session) request(rs *runState) (*Message, error) {
+	ctx := rs.ctx
+	s.mu.Lock()
+	model := s.model
+	s.mu.Unlock()
+	info := model.Info()
+	req := s.buildRequest(info)
+	for _, h := range s.agent.Hooks.BeforeRequest {
+		h(ctx, s, req)
+	}
+	s.emit(Event{Type: EventTurnStarted, Run: rs.run.ID, Turn: rs.turn})
+	var partial strings.Builder
+	resp, err := model.Stream(ctx, req, func(e loom.Event) error {
+		switch e.Kind {
+		case loom.EventText:
+			partial.WriteString(e.Text)
+			s.emit(Event{Type: EventTextDelta, Run: rs.run.ID, Turn: rs.turn, Text: e.Text})
+		case loom.EventThinking:
+			s.emit(Event{Type: EventThinkingDelta, Run: rs.run.ID, Turn: rs.turn, Text: e.Text})
+		}
+		return nil
+	})
+	if err != nil {
+		if ctx.Err() != nil && partial.Len() > 0 {
+			// Keep what the model said before the abort.
+			m := &Message{Role: Assistant, Parts: []loom.Part{loom.Text(partial.String())},
+				Model: info.Name, Dialect: info.Dialect, Stop: "aborted"}
+			if cerr := s.commit(ctx, Entry{Kind: KindMessage, Message: m}); cerr == nil {
+				s.emit(Event{Type: EventMessage, Run: rs.run.ID, Turn: rs.turn, Message: m})
+			}
+		}
+		return nil, err
+	}
+	m := &Message{Role: Assistant, Parts: resp.Parts, Model: info.Name, Dialect: info.Dialect,
+		Usage: resp.Usage, Stop: resp.Stop.String()}
+	if resp.Stop == 0 {
+		m.Stop = ""
+	}
+	addUsage(&rs.usage, resp.Usage)
+	if err := s.commit(ctx, Entry{Kind: KindMessage, Message: m}); err != nil {
+		return nil, err
+	}
+	s.emit(Event{Type: EventMessage, Run: rs.run.ID, Turn: rs.turn, Message: m})
+	u := rs.usage
+	s.emit(Event{Type: EventTurnCompleted, Run: rs.run.ID, Turn: rs.turn, Usage: &u})
+	return m, nil
+}
+
+// prepared is a call after hooks and permission, ready to run or settled.
+type prepared struct {
+	call   *Call
+	tool   Tool
+	spec   ToolSpec
+	result *ToolResult // settled without running
+	rerun  bool        // started before a crash, runs again without a new start entry
+}
+
+// execute settles the given calls of the last assistant message. It returns
+// a non-empty status when the run must stop.
+func (s *Session) execute(rs *runState, last *Message, calls []loom.ToolCall) (Status, error) {
+	ctx := rs.ctx
+	s.mu.Lock()
+	started := map[string]bool{}
+	decisions := map[string]Decision{} // by call ID
+	approvals := map[string]Approval{} // by call ID, undecided or decided
+	byApproval := map[string]string{}  // approval ID -> call ID
+	for _, e := range s.entries {
+		switch {
+		case e.Kind == KindToolStart && e.Tool != nil:
+			started[e.Tool.CallID] = true
+		case e.Kind == KindApproval && e.Approval != nil:
+			approvals[e.Approval.CallID] = *e.Approval
+			byApproval[e.Approval.ID] = e.Approval.CallID
+		case e.Kind == KindDecision && e.Decision != nil:
+			if c, ok := byApproval[e.Decision.ID]; ok {
+				decisions[c] = *e.Decision
+			}
+		}
+	}
+	rules := slices.Clone(s.rules)
+	s.mu.Unlock()
+
+	truncated := last.Stop == loom.StopMaxTokens.String()
+	waiting := false
+	var batch []*prepared
+	for _, tc := range calls {
+		if ctx.Err() != nil {
+			break
+		}
+		call := &Call{ID: tc.ID, Name: tc.Name, Args: tc.Args, Session: s.id, Dir: s.agent.Dir, State: s.state, session: s}
+		run := rs.run.ID
+		call.Progress = func(text string) {
+			s.emit(Event{Type: EventToolProgress, Run: run, Call: &CallInfo{ID: tc.ID, Name: tc.Name}, Text: text})
+		}
+		p := &prepared{call: call}
+		batch = append(batch, p)
+		tool, ok := s.tools[tc.Name]
+		switch {
+		case truncated:
+			p.result = errResult(tc, "The response was cut off at the output limit, so the arguments of this call may be incomplete. It was not run.")
+			continue
+		case !ok:
+			p.result = errResult(tc, fmt.Sprintf("There is no tool named %q.", tc.Name))
+			continue
+		}
+		p.tool, p.spec = tool, tool.Spec()
+		if started[tc.ID] {
+			if p.spec.ReadOnly || p.spec.Idempotent {
+				p.rerun = true
+				continue
+			}
+			p.result = errResult(tc, "This call was interrupted and its outcome is unknown. Check its effects before retrying it.")
+			p.result.Unknown = true
+			continue
+		}
+		if d, ok := decisions[tc.ID]; ok {
+			if !d.Allow {
+				p.result = errResult(tc, denial(d.Reason))
+			}
+			if a, ok := approvals[tc.ID]; ok && len(a.Args) > 0 {
+				call.Args = a.Args
+			}
+			continue
+		}
+		if _, ok := approvals[tc.ID]; ok {
+			waiting = true
+			p.result = nil
+			p.tool = nil
+			continue
+		}
+		status, err := s.permit(ctx, p, rules)
+		if err != nil {
+			return "", err
+		}
+		if status == StatusWaiting {
+			waiting = true
+		}
+	}
+	if err := s.runBatch(rs, batch); err != nil {
+		return "", err
+	}
+	if ctx.Err() != nil {
+		return StatusAborted, nil
+	}
+	if waiting {
+		return StatusWaiting, nil
+	}
+	return "", nil
+}
+
+func errResult(tc loom.ToolCall, text string) *ToolResult {
+	return &ToolResult{CallID: tc.ID, Name: tc.Name, Content: []loom.Part{loom.Text(text)}, IsError: true}
+}
+
+func denial(reason string) string {
+	if reason == "" {
+		return "The user denied this call."
+	}
+	return "The call was denied: " + reason
+}
+
+// permit runs the BeforeTool hooks and the policy for one call. A call that
+// may not run gets a result; one that waits for approval gets neither a
+// result nor a tool.
+func (s *Session) permit(ctx context.Context, p *prepared, rules []Rule) (Status, error) {
+	call, tc := p.call, loom.ToolCall{ID: p.call.ID, Name: p.call.Name}
+	var hook ToolVerdict
+	for _, h := range s.agent.Hooks.BeforeTool {
+		v := h(ctx, call)
+		if v.Args != nil {
+			call.Args = v.Args
+		}
+		if v.Effect == Deny || (v.Effect != "" && hook.Effect != Deny && (hook.Effect == "" || v.Effect == Ask)) {
+			hook.Effect, hook.Reason = v.Effect, v.Reason
+		}
+	}
+	if hook.Effect == Deny {
+		p.result = errResult(tc, denial(hook.Reason))
+		return "", nil
+	}
+	var sc Scope
+	if scoper, ok := p.tool.(Scoper); ok {
+		var err error
+		if sc, err = scoper.Scope(call); err != nil {
+			p.result = errResult(tc, err.Error())
+			return "", nil
+		}
+	}
+	v := s.agent.Policy.check(p.spec, call, sc, rules)
+	switch {
+	case v.effect == Deny:
+	case hook.Effect == Allow:
+		v = verdict{Allow, ""}
+	case hook.Effect == Ask:
+		v = verdict{Ask, hook.Reason}
+	}
+	switch v.effect {
+	case Allow:
+		return "", nil
+	case Deny:
+		p.result = errResult(tc, denial(v.reason))
+		return "", nil
+	}
+	approver := s.agent.Policy.Approver
+	if approver == nil {
+		p.result = errResult(tc, denial("approval is required and no one can approve it here"))
+		return "", nil
+	}
+	req := ApprovalRequest{Session: s.id, Call: call, Spec: p.spec, Scope: sc, Reason: v.reason, Suggest: suggest(p.spec.Name, sc)}
+	a := Approval{ID: "apv_" + newID(), CallID: call.ID, Tool: call.Name, Args: call.Args, Reason: req.Reason, Suggest: req.Suggest}
+	d, err := approver.Approve(ctx, req)
+	if errors.Is(err, ErrPending) {
+		if err := s.commit(ctx, Entry{Kind: KindApproval, Approval: &a}); err != nil {
+			return "", err
+		}
+		s.emit(Event{Type: EventApprovalRequested, Call: &CallInfo{ID: call.ID, Name: call.Name, Args: call.Args}, Approval: &a})
+		p.tool = nil
+		return StatusWaiting, nil
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			p.result = errResult(tc, "The run was aborted before this call was approved.")
+			return "", nil
+		}
+		p.result = errResult(tc, denial("the approval failed: "+err.Error()))
+		return "", nil
+	}
+	d.ID = a.ID
+	entries := []Entry{{Kind: KindApproval, Approval: &a}, {Kind: KindDecision, Decision: &d}}
+	if d.Allow && d.Always && a.Suggest != "" {
+		entries = append(entries, Entry{Kind: KindRule, Rule: a.Suggest})
+		if r, err := ParseRule(Allow, a.Suggest); err == nil {
+			s.mu.Lock()
+			s.rules = append(s.rules, r)
+			s.mu.Unlock()
+		}
+	}
+	if err := s.commit(ctx, entries...); err != nil {
+		return "", err
+	}
+	s.emit(Event{Type: EventApprovalResolved, Approval: &a, Decision: &d})
+	if !d.Allow {
+		p.result = errResult(tc, denial(d.Reason))
+	}
+	return "", nil
+}
+
+// runBatch stores the settled results and runs the rest in order;
+// consecutive read-only calls run in parallel.
+func (s *Session) runBatch(rs *runState, batch []*prepared) error {
+	for i := 0; i < len(batch); {
+		p := batch[i]
+		if p.result != nil {
+			if err := s.finish(rs, p, *p.result); err != nil {
+				return err
+			}
+			i++
+			continue
+		}
+		if p.tool == nil { // waiting for approval
+			i++
+			continue
+		}
+		j := i + 1
+		if p.spec.ReadOnly {
+			for j < len(batch) && batch[j].result == nil && batch[j].tool != nil && batch[j].spec.ReadOnly {
+				j++
+			}
+		}
+		group := batch[i:j]
+		results := make([]ToolResult, len(group))
+		var wg sync.WaitGroup
+		for k, g := range group {
+			if !g.spec.ReadOnly && !g.rerun {
+				if err := s.commit(rs.ctx, Entry{Kind: KindToolStart, Tool: &ToolMark{CallID: g.call.ID, Name: g.call.Name}}); err != nil {
+					return err
+				}
+			}
+			s.emit(Event{Type: EventToolStarted, Run: rs.run.ID, Call: &CallInfo{ID: g.call.ID, Name: g.call.Name, Args: g.call.Args}})
+			wg.Go(func() {
+				results[k] = s.invoke(rs.ctx, g)
+			})
+			if len(group) == 1 {
+				break
+			}
+		}
+		wg.Wait()
+		for k, g := range group {
+			if err := s.finish(rs, g, results[k]); err != nil {
+				return err
+			}
+		}
+		i = j
+	}
+	return nil
+}
+
+// invoke runs one tool call, turning errors and panics into error results.
+func (s *Session) invoke(ctx context.Context, p *prepared) (res ToolResult) {
+	tc := loom.ToolCall{ID: p.call.ID, Name: p.call.Name}
+	defer func() {
+		if v := recover(); v != nil {
+			res = *errResult(tc, fmt.Sprintf("The tool failed: panic: %v", v))
+		}
+	}()
+	r, err := p.tool.Run(ctx, p.call)
+	if err != nil {
+		msg := err.Error()
+		if ctx.Err() != nil {
+			msg = "Aborted by the user. " + msg
+		}
+		r = Result{Content: []loom.Part{loom.Text(msg)}, IsError: true, Details: r.Details}
+	}
+	for _, h := range s.agent.Hooks.AfterTool {
+		h(ctx, p.call, &r)
+	}
+	res = ToolResult{CallID: tc.ID, Name: tc.Name, Content: r.Content, IsError: r.IsError}
+	if r.Details != nil {
+		if b, err := json.Marshal(r.Details); err == nil {
+			res.Details = jsontext.Value(b)
+		}
+	}
+	if len(res.Content) == 0 {
+		res.Content = []loom.Part{loom.Text("(no output)")}
+	}
+	return res
+}
+
+func (s *Session) finish(rs *runState, p *prepared, r ToolResult) error {
+	r.CallID, r.Name = p.call.ID, p.call.Name
+	if err := s.commit(rs.ctx, Entry{Kind: KindToolResult, Result: &r}); err != nil {
+		return err
+	}
+	s.emit(Event{Type: EventToolCompleted, Run: rs.run.ID, Call: &CallInfo{ID: r.CallID, Name: r.Name}, Result: &r})
+	return nil
+}
