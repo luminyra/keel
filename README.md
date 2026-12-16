@@ -1,3 +1,5 @@
+<img align="right" src="https://images.luminyra.dev/luminyra/github/keel/logo-v5.webp" alt="A small sailboat with a coral sail and a deep teal keel." width="96" height="96">
+
 # keel
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/luminyra/keel.svg)](https://pkg.go.dev/github.com/luminyra/keel)
@@ -15,6 +17,8 @@ keel is a runtime for coding agents, written in Go: the loop that sends a conver
 - **Long sessions.** When the window fills, the session compacts into a structured summary (goal, constraints, progress, decisions, files, next steps) and keeps the recent turns verbatim. The log keeps everything.
 - **Steer as it works.** Input sent during a run is taken between turns; follow-ups wait until the model is done. Hooks see prompts, requests, tool calls and the end of every run.
 - **A terminal agent included.** `cmd/keel` answers one prompt (`-p`), streams JSON events, speaks a JSON Lines protocol for user interfaces, or talks with you line by line. It reads AGENTS.md and CLAUDE.md, skills and Claude Code-style command hooks.
+
+<p align="center"><img src="https://images.luminyra.dev/luminyra/github/keel/cover.webp" alt="A wooden sailboat with a coral sail and a deep teal keel visible below the waterline." width="640"></p>
 
 ## Contents
 
@@ -211,6 +215,8 @@ for _, p := range s.Pending() {
 ```
 
 A pending run ends with `StatusWaiting` and `Outcome.Pending`. `Always` adds the suggested rule, such as `Bash(go test *)`, to the session's rules, which are stored and survive reopening. A denial's `Reason` reaches the model. Submitting new input while calls are pending denies them, as the user moved on.
+
+<a href="https://images.luminyra.dev/luminyra/github/keel/demo.webp"><img src="https://images.luminyra.dev/luminyra/github/keel/demo.webp" alt="keel pauses the deployment with one pending approval and zero tool calls. Approval runs the tool once and returns deployed. Denial skips it and tells the model the call was denied." width="960"></a>
 
 ### Steer and follow up
 
