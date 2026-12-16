@@ -382,9 +382,15 @@ func TestAbort(t *testing.T) {
 	s := open(t, &keel.Agent{Model: m}, "ab")
 	started := make(chan struct{})
 	var once sync.Once
+	var streamed strings.Builder
 	s.Subscribe(func(e keel.Event) {
+		// Abort only once the whole reply has streamed, so the partial
+		// message is deterministic.
 		if e.Type == keel.EventTextDelta {
-			once.Do(func() { close(started) })
+			streamed.WriteString(e.Text)
+			if streamed.String() == "partial answer" {
+				once.Do(func() { close(started) })
+			}
 		}
 	})
 	r, err := s.Submit(context.Background(), keel.Input{Text: "x"})
