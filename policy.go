@@ -339,14 +339,20 @@ func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdic
 			return verdict{Deny, "denied by rule " + r.String()}
 		}
 	}
+	mode := p.Mode
+	if mode == "" {
+		mode = ModeDefault
+	}
+	if sc.Unsandboxed {
+		if mode == ModePlan || mode == ModeDontAsk {
+			return verdict{Deny, "running outside the sandbox needs approval, and the agent runs without asking"}
+		}
+		return verdict{Ask, "wants to run outside the sandbox"}
+	}
 	for _, r := range rules {
 		if r.Effect == Ask && r.match(spec.Name, sc, call.Dir, true) {
 			return verdict{Ask, "rule " + r.String() + " asks for approval"}
 		}
-	}
-	mode := p.Mode
-	if mode == "" {
-		mode = ModeDefault
 	}
 	inside := len(sc.Paths) > 0 && allInside(sc.Paths, call.Dir)
 	switch mode {
@@ -454,6 +460,8 @@ func isWord(s string) bool {
 // suggest proposes a rule that would allow calls like this one.
 func suggest(name string, sc Scope) string {
 	switch {
+	case sc.Unsandboxed:
+		return ""
 	case len(sc.Commands) == 1:
 		f := strings.Fields(sc.Commands[0])
 		if len(f) == 0 {

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/sandbox"
 )
 
 // turn is one scripted Anthropic response.
@@ -649,5 +650,28 @@ func TestCommandHookMatchers(t *testing.T) {
 	h, _ = newCommandHooks(HooksConfig{PreToolUse: []HookConfig{{Command: "sleep 5", Timeout: 50 * time.Millisecond}}}, dir, func(string) string { return "" })
 	if v := h.preToolUse(ctx, call); v.Effect != "" {
 		t.Errorf("timed out hook = %+v", v)
+	}
+}
+
+func TestSandboxConfig(t *testing.T) {
+	if _, ok := sandbox.Available(); !ok {
+		t.Skip("no sandbox here")
+	}
+	for _, strict := range []bool{false, true} {
+		e := newEnv(t, turn{text: "ok"})
+		cfg := fmt.Sprintf("[sandbox]\nmode = \"workspace-write\"\ndomains = [\"proxy.golang.org\"]\nstrict = %v\n", strict)
+		if err := os.WriteFile(filepath.Join(e.home, "config.toml"), []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, errs := e.run("", "-p", "x"); code != 0 {
+			t.Fatalf("code %d: %s", code, errs)
+		}
+		offered := strings.Contains(fmt.Sprint(e.fake.requests()[0]["tools"]), "dangerously_disable_sandbox")
+		if offered == strict {
+			t.Errorf("strict=%v: escape offered=%v", strict, offered)
+		}
+	}
+	if answerChoices("") == answerChoices("Bash(ls *)") || strings.Contains(answerChoices(""), "always") {
+		t.Error("answer choices")
 	}
 }

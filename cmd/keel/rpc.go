@@ -78,6 +78,7 @@ type rpcState struct {
 	Mode    keel.Mode       `json:"mode"`
 	Busy    bool            `json:"busy"`
 	Pending []keel.Approval `json:"pending"`
+	Queued  []keel.Queued   `json:"queued"`
 	Dir     string          `json:"dir"`
 }
 
@@ -134,7 +135,7 @@ func (a *app) state(s *keel.Session) rpcState {
 	if mode == "" {
 		mode = keel.ModeDefault
 	}
-	return rpcState{Session: s.ID(), Model: s.Model().Info().Name, Mode: mode, Busy: s.Busy(), Pending: s.Pending(), Dir: a.dir}
+	return rpcState{Session: s.ID(), Model: s.Model().Info().Name, Mode: mode, Busy: s.Busy(), Pending: s.Pending(), Queued: s.Queue(), Dir: a.dir}
 }
 
 func runInfo(r *keel.Run) any {

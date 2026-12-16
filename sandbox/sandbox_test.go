@@ -112,7 +112,7 @@ func TestCommandLinux(t *testing.T) {
 	if strings.Count(args, "--bind "+real+" ") != 1 {
 		t.Errorf("duplicate root:\n%s", args)
 	}
-	ro := bwrapArgv("bwrap", Policy{Network: true}, "/w", []string{"x"})
+	ro := bwrapArgv("bwrap", Policy{Network: true}, "/w", []string{"x"}, nil)
 	if s := strings.Join(ro, " "); !strings.Contains(s, "--tmpfs /tmp") || strings.Contains(s, "--unshare-net") || strings.Contains(s, "--bind ") {
 		t.Errorf("read-only with network: %s", s)
 	}
@@ -138,7 +138,7 @@ func TestCommandDarwinArgv(t *testing.T) {
 	if !slices.Contains(cmd.Args, "WRITABLE_ROOT_0="+resolve(dir)) {
 		t.Errorf("no root parameter: %q", cmd.Args)
 	}
-	profile, params := seatbeltProfile(Policy{}, dir)
+	profile, params := seatbeltProfile(Policy{}, dir, 0)
 	if strings.Contains(profile, "file-write* (") || strings.Contains(profile, "network-outbound") || len(params) != 0 {
 		t.Errorf("read-only profile allows too much:\n%s %q", profile, params)
 	}

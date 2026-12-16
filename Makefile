@@ -1,11 +1,11 @@
 GO ?= go
 COVER_MIN ?= 90
 COUNT ?= 10
-MODULES := .
+MODULES := . integration
 export GOWORK := off
 
 .DEFAULT_GOAL := help
-.PHONY: help fmt fmt-check tidy vet fix test cover check vuln bench
+.PHONY: help fmt fmt-check tidy vet fix test cover check vuln bench integration
 
 help: ## List targets
 	@awk 'BEGIN { FS = ":.*## " } /^[a-z-]+:.*## / { printf "  %-12s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -37,12 +37,18 @@ fix: ## Fail if go fix would change a file in any module (the CI gate)
 test: ## Run tests
 	$(call in_modules,$(GO) test -count=1 ./...)
 
-cover: ## Verify coverage with randomized race tests in each module
+# The SQL store is tested in the integration module, which brings the
+# database drivers, so coverage of the root module merges both runs.
+cover: ## Verify coverage of the module with randomized race tests
 	@set -eu; tmp=$$(mktemp -d); trap 'rm -r "$$tmp"' EXIT; \
-	for module in $(MODULES); do (cd "$$module" && \
-		pkg=. && if [ "$$module" = "." ]; then pkg=./...; fi && \
-		$(GO) test -race -shuffle=on -count=1 -coverpkg="$$pkg" -coverprofile="$$tmp/cover" ./... && \
-		$(GO) tool cover -func="$$tmp/cover" | awk -v min="$(COVER_MIN)" '/^total:/ { print; exit ($$NF+0 < min) }'); done
+	$(GO) test -race -shuffle=on -count=1 -coverpkg=./... -coverprofile="$$tmp/root" ./...; \
+	(cd integration && $(GO) test -race -shuffle=on -count=1 -coverpkg=github.com/luminyra/keel/... -coverprofile="$$tmp/sql" ./...); \
+	awk 'NR == 1 { print; next } FNR == 1 { next } { k = $$1 " " $$2; if (!(k in c)) o[++n] = k; c[k] += $$3 } \
+		END { for (i = 1; i <= n; i++) print o[i], c[o[i]] }' "$$tmp/root" "$$tmp/sql" > "$$tmp/all"; \
+	$(GO) tool cover -func="$$tmp/all" | awk -v min="$(COVER_MIN)" '/^total:/ { print; exit ($$NF+0 < min) }'
+
+integration: ## Run the SQL store suites against disposable PostgreSQL and MySQL servers
+	./scripts/integration.sh
 
 vuln: ## Scan for reachable vulnerabilities
 	$(call in_modules,govulncheck ./...)

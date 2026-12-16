@@ -60,6 +60,11 @@ type Scope struct {
 	// Safe reports a call the tool knows to be harmless, such as a
 	// read-only shell command, which needs no approval.
 	Safe bool
+	// Unsandboxed reports a call that asks to run outside the sandbox the
+	// tool would otherwise use. Allow rules and modes do not cover it: it
+	// needs a person's approval even in bypassPermissions mode, and is
+	// denied in plan and dontAsk modes. Approving it once adds no rule.
+	Unsandboxed bool
 }
 
 // Call is one tool call being executed.

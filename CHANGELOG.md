@@ -6,6 +6,23 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
+Released as `v0.2.0`.
+
+### Added
+
+- Queued input is durable: `KindQueued` and `KindDropped` entries, `Message.Queued`, `Session.Queue`, `Queued` and the `input.queued` event. A reopened session finds its queue, `Resume` takes it in, and request IDs of queued input still deduplicate after a restart.
+- `sandbox.Policy.Domains`: a filtering HTTP proxy lets sandboxed commands reach listed hosts and nothing else, on macOS directly and on Linux through socat. `sandbox.AllowsDomain` and `sandbox.BlockedMessage`.
+- Leaving the sandbox with approval: the Bash tool offers `dangerously_disable_sandbox` when commands are sandboxed, flags results that look like sandbox denials (`BashDetails.SandboxDenied`), and `Scope.Unsandboxed` makes such calls always ask a person. `BashOptions.Strict` turns the option off.
+- Package `sqlstore`: a `keel.Store` and `keel.Lister` on PostgreSQL, MySQL and SQLite through cask, tested in the new `integration` module.
+- `keel.Title`, the session title an entry gives.
+- Command `keel`: `[sandbox] domains` and `strict`; the REPL takes in input left queued; the RPC `state` reports the queue; approvals without a rule to add no longer offer "always".
+
+### Changed
+
+- `Session.Submit` returns after the input is stored. An input that arrives while tool calls of the last response are unfinished waits in the queue until they have results.
+
 ## [0.1.0] - 2026-12-16
 
 Released as `v0.1.0`.

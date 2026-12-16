@@ -110,8 +110,8 @@ func (a *app) repl(first string) int {
 				mu.Lock()
 				r.newline()
 				mu.Unlock()
-				fmt.Fprintf(a.stdout, "? Allow %s? %s\n  [y]es  [a]lways (%s)  [n]o, or say what to do instead: ",
-					callSummary(&keel.CallInfo{Name: ask.req.Call.Name, Args: ask.req.Call.Args}), ask.req.Reason, ask.req.Suggest)
+				fmt.Fprintf(a.stdout, "? Allow %s? %s\n  %s: ",
+					callSummary(&keel.CallInfo{Name: ask.req.Call.Name, Args: ask.req.Call.Args}), ask.req.Reason, answerChoices(ask.req.Suggest))
 				select {
 				case l, ok := <-lines:
 					if !ok {
@@ -142,6 +142,14 @@ func (a *app) repl(first string) int {
 		}
 	}
 
+	if q := sess.Queue(); len(q) > 0 && len(sess.Pending()) == 0 {
+		fmt.Fprintf(a.stdout, "Taking in %d message(s) queued before the session stopped.\n", len(q))
+		if run, err := sess.Resume(a.ctx); err != nil {
+			fmt.Fprintf(a.stdout, "! %v\n", err)
+		} else if run != nil && !runUntilDone(run) {
+			return exitOK
+		}
+	}
 	if first != "" {
 		run, err := sess.Submit(a.ctx, keel.Input{Text: first})
 		if err != nil {
@@ -199,8 +207,8 @@ func (a *app) repl(first string) int {
 // answerPending asks about an approval left from an earlier run and, when
 // it was the last one, waits for the run it continues.
 func (a *app) answerPending(sess *keel.Session, ap keel.Approval, lines <-chan string) bool {
-	fmt.Fprintf(a.stdout, "? Allow %s? %s\n  [y]es  [a]lways (%s)  [n]o: ",
-		callSummary(&keel.CallInfo{Name: ap.Tool, Args: ap.Args}), ap.Reason, ap.Suggest)
+	fmt.Fprintf(a.stdout, "? Allow %s? %s\n  %s: ",
+		callSummary(&keel.CallInfo{Name: ap.Tool, Args: ap.Args}), ap.Reason, answerChoices(ap.Suggest))
 	l, ok := <-lines
 	if !ok {
 		return false
@@ -216,6 +224,15 @@ func (a *app) answerPending(sess *keel.Session, ap keel.Approval, lines <-chan s
 		<-run.Done()
 	}
 	return true
+}
+
+// answerChoices lists the answers to an approval; "always" needs a rule
+// to add.
+func answerChoices(suggest string) string {
+	if suggest == "" {
+		return "[y]es  [n]o, or say what to do instead"
+	}
+	return "[y]es  [a]lways (" + suggest + ")  [n]o, or say what to do instead"
 }
 
 func parseAnswer(l string) keel.Decision {

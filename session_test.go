@@ -798,3 +798,169 @@ func TestAppendCustom(t *testing.T) {
 		t.Errorf("entry %+v", e)
 	}
 }
+
+// blockedSession returns a session on store st whose run is stuck in a
+// model request until the test ends, as if the process were about to die.
+func blockedSession(t *testing.T, st keel.Store, id string) *keel.Session {
+	t.Helper()
+	never := make(chan struct{})
+	started := make(chan struct{})
+	m := keeltest.New(keeltest.Reply{Func: func(*loom.Request) keeltest.Reply {
+		close(started)
+		return keeltest.Reply{Wait: never}
+	}})
+	s := open(t, &keel.Agent{Model: m, Store: st}, id)
+	r, err := s.Submit(context.Background(), keel.Input{Text: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	t.Cleanup(func() {
+		_, _ = r.Wait(context.Background())
+	})
+	t.Cleanup(func() {
+		// The run must not outlive the test; the session's entries are
+		// written after the test has looked at the store.
+		s.Abort()
+	})
+	return s
+}
+
+func TestQueuedInputSurvivesRestart(t *testing.T) {
+	st := keel.NewFileStore(t.TempDir())
+	s1 := blockedSession(t, st, "q")
+	ctx := context.Background()
+	var queuedEvents atomic.Int32
+	s1.Subscribe(func(e keel.Event) {
+		if e.Type == keel.EventInputQueued {
+			queuedEvents.Add(1)
+		}
+	})
+	if _, err := s1.Submit(ctx, keel.Input{Text: "b", RequestID: "req-b"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s1.Submit(ctx, keel.Input{Text: "c", FollowUp: true}); err != nil {
+		t.Fatal(err)
+	}
+	if q := s1.Queue(); len(q) != 2 || q[0].Message.Text() != "b" || !q[1].FollowUp || queuedEvents.Load() != 2 {
+		t.Fatalf("queue = %+v, events %d", q, queuedEvents.Load())
+	}
+
+	// Another process opens the session: the queue is still there.
+	m := keeltest.New(keeltest.Reply{Text: "A and B"}, keeltest.Reply{Text: "C"})
+	s2 := open(t, &keel.Agent{Model: m, Store: st}, "q")
+	if q := s2.Queue(); len(q) != 2 || q[1].Message.Text() != "c" {
+		t.Fatalf("reopened queue = %+v", q)
+	}
+	r, err := s2.Resume(ctx)
+	if err != nil || r == nil {
+		t.Fatal(r, err)
+	}
+	if out := wait(t, r); out.Status != keel.StatusDone || out.Text != "C" {
+		t.Fatalf("outcome %+v", out)
+	}
+	reqs := m.Requests()
+	first := reqs[0].Messages[len(reqs[0].Messages)-1]
+	if len(reqs) != 2 || len(first.Parts) != 2 || first.Parts[0].Text != "a" || first.Parts[1].Text != "b" {
+		t.Fatalf("first request ends with %+v", first)
+	}
+	if last := reqs[1].Messages[len(reqs[1].Messages)-1]; last.Parts[0].Text != "c" {
+		t.Fatalf("second request ends with %+v", last)
+	}
+	if len(s2.Queue()) != 0 {
+		t.Fatal("queue not empty")
+	}
+	// Taken inputs are not replayed again.
+	s3 := open(t, &keel.Agent{Model: keeltest.New(), Store: st}, "q")
+	if len(s3.Queue()) != 0 {
+		t.Fatalf("queue after reopen = %+v", s3.Queue())
+	}
+	// The request ID of a queued input still finds its run.
+	r, err = s3.Submit(ctx, keel.Input{Text: "b again", RequestID: "req-b"})
+	if err != nil || r == nil {
+		t.Fatal(err)
+	}
+	if out := wait(t, r); out.Status != keel.StatusDone {
+		t.Fatalf("dedupe outcome %+v", out)
+	}
+}
+
+func TestQueuedRequestIDAfterRestart(t *testing.T) {
+	st := keel.NewFileStore(t.TempDir())
+	s1 := blockedSession(t, st, "qr")
+	ctx := context.Background()
+	if _, err := s1.Submit(ctx, keel.Input{Text: "b", RequestID: "req-b"}); err != nil {
+		t.Fatal(err)
+	}
+	m := keeltest.New(keeltest.Reply{Text: "done"})
+	s2 := open(t, &keel.Agent{Model: m, Store: st}, "qr")
+	// A client that retries the queued input starts the run that takes it.
+	r, err := s2.Submit(ctx, keel.Input{Text: "b", RequestID: "req-b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := wait(t, r); out.Status != keel.StatusDone || len(m.Requests()) != 1 {
+		t.Fatalf("outcome %+v", out)
+	}
+	last := m.Requests()[0].Messages
+	if p := last[len(last)-1].Parts; len(p) != 2 || p[1].Text != "b" {
+		t.Fatalf("request ends with %+v", p)
+	}
+}
+
+func TestAbortDropsQueueDurably(t *testing.T) {
+	st := keel.NewFileStore(t.TempDir())
+	s1 := blockedSession(t, st, "qa")
+	ctx := context.Background()
+	if _, err := s1.Submit(ctx, keel.Input{Text: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	s1.Abort()
+	if len(s1.Queue()) != 0 {
+		t.Fatal("queue not dropped")
+	}
+	s2 := open(t, &keel.Agent{Model: keeltest.New(), Store: st}, "qa")
+	if len(s2.Queue()) != 0 {
+		t.Fatalf("queue after reopen = %+v", s2.Queue())
+	}
+	var dropped bool
+	for _, e := range s2.Entries() {
+		dropped = dropped || e.Kind == keel.KindDropped && len(e.Dropped) == 1
+	}
+	if !dropped {
+		t.Fatal("no dropped entry")
+	}
+}
+
+func TestSubmitStoresInputBeforeReturning(t *testing.T) {
+	st := keel.NewMemoryStore()
+	gate := make(chan struct{})
+	m := keeltest.New(keeltest.Reply{Text: "hi", Wait: gate})
+	s := open(t, &keel.Agent{Model: m, Store: st}, "sb")
+	r, err := s.Submit(context.Background(), keel.Input{Text: "hello"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := st.Load(context.Background(), "sb")
+	if len(entries) != 2 || entries[0].Kind != keel.KindRun || entries[1].Message.Text() != "hello" {
+		t.Fatalf("entries = %+v", entries)
+	}
+	close(gate)
+	wait(t, r)
+}
+
+type failingStore struct{ keel.MemoryStore }
+
+func (f *failingStore) Append(context.Context, string, ...keel.Entry) error {
+	return errors.New("disk full")
+}
+
+func TestSubmitStoreFailure(t *testing.T) {
+	s := open(t, &keel.Agent{Model: keeltest.New(), Store: &failingStore{}}, "sf")
+	if _, err := s.Submit(context.Background(), keel.Input{Text: "x"}); err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatal(err)
+	}
+	if s.Busy() {
+		t.Fatal("still busy")
+	}
+}

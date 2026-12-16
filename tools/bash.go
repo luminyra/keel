@@ -22,7 +22,15 @@ type BashOptions struct {
 	Dir string
 	// Sandbox, when not nil, runs every command under this sandbox policy;
 	// see the sandbox package. A sandbox the system lacks fails each call.
+	//
+	// The model may then ask to run a command outside the sandbox, with
+	// the dangerously_disable_sandbox argument, when the sandbox blocked
+	// something the task needs. Such a call always needs a person's
+	// approval; see [keel.Scope].Unsandboxed.
 	Sandbox *sandbox.Policy
+	// Strict keeps every command in the sandbox: the model is not offered
+	// dangerously_disable_sandbox, and the argument is ignored.
+	Strict bool
 	// Env is added to the process environment, as KEY=value.
 	Env []string
 	// Shell is the shell that runs the command line with -c. Empty uses
@@ -50,11 +58,16 @@ const bashDescription = `Runs a shell command line and returns its combined stan
 - Set run_in_background for servers, watchers and long builds: the call returns a shell ID at once. Read new output with BashOutput and stop it with KillShell.
 - Prefer the Read, Edit, Write, Grep and Glob tools over cat, sed, echo > and find for files.`
 
+const bashEscapeDescription = `
+- Commands run in a sandbox: they can write only inside the workspace and the temporary directory, and reach the network only as configured. When a command fails because the sandbox blocked it (for example "Operation not permitted", "Read-only file system", a failed host lookup, or a proxy answer "blocked by the keel sandbox") and the task needs it, run it again with dangerously_disable_sandbox set to true. The user is asked to approve it, so explain in description why it needs to leave the sandbox. Do not use it for other failures.`
+
 type bashArgs struct {
 	Command         string `json:"command"`
 	Timeout         int    `json:"timeout,omitzero"`
 	Description     string `json:"description,omitzero"`
 	RunInBackground bool   `json:"run_in_background,omitzero"`
+	// DangerouslyDisableSandbox asks to run outside the sandbox.
+	DangerouslyDisableSandbox bool `json:"dangerously_disable_sandbox,omitzero"`
 }
 
 func (a bashArgs) Validate() error {
@@ -81,6 +94,19 @@ var bashSchema = jsontext.Value(`{
   "additionalProperties": false
 }`)
 
+var bashEscapeSchema = jsontext.Value(`{
+  "type": "object",
+  "properties": {
+    "command": {"type": "string", "description": "The command line to run."},
+    "timeout": {"type": "integer", "minimum": 0, "maximum": 600000, "description": "Timeout in milliseconds; 120000 by default."},
+    "description": {"type": "string", "description": "What the command does, in five to ten words, for the user."},
+    "run_in_background": {"type": "boolean", "description": "Run in the background and return a shell ID at once."},
+    "dangerously_disable_sandbox": {"type": "boolean", "description": "Run outside the sandbox, after the user approves. Only after the sandbox blocked this command."}
+  },
+  "required": ["command"],
+  "additionalProperties": false
+}`)
+
 // BashDetails are the details of a Bash result.
 type BashDetails struct {
 	ExitCode   int    `json:"exit_code"`
@@ -90,6 +116,11 @@ type BashDetails struct {
 	OutputFile string `json:"output_file,omitzero"`
 	// ShellID names a background shell.
 	ShellID string `json:"shell_id,omitzero"`
+	// Unsandboxed is set when the command ran outside the sandbox.
+	Unsandboxed bool `json:"unsandboxed,omitzero"`
+	// SandboxDenied is set when a sandboxed command failed with output
+	// that looks like the sandbox blocked it.
+	SandboxDenied bool `json:"sandbox_denied,omitzero"`
 }
 
 type bashTool struct{ o BashOptions }
@@ -103,7 +134,24 @@ func Bash(o BashOptions) keel.Tool { return &bashTool{o} }
 func Shell(o BashOptions) []keel.Tool { return []keel.Tool{Bash(o), BashOutput(o), KillShell(o)} }
 
 func (t *bashTool) Spec() keel.ToolSpec {
+	if t.o.escapable() {
+		return keel.ToolSpec{Name: "Bash", Description: bashDescription + bashEscapeDescription, Schema: bashEscapeSchema}
+	}
 	return keel.ToolSpec{Name: "Bash", Description: bashDescription, Schema: bashSchema}
+}
+
+// sandboxed reports whether commands run in a sandbox.
+func (o BashOptions) sandboxed() bool {
+	return o.Sandbox != nil && o.Sandbox.Mode != sandbox.FullAccess
+}
+
+// escapable reports whether the model may ask to leave the sandbox.
+func (o BashOptions) escapable() bool { return o.sandboxed() && !o.Strict }
+
+// unsandboxed reports whether a call runs outside the sandbox it asked to
+// leave.
+func (o BashOptions) unsandboxed(a bashArgs) bool {
+	return a.DangerouslyDisableSandbox && o.escapable()
 }
 
 func (t *bashTool) Scope(call *keel.Call) (keel.Scope, error) {
@@ -115,7 +163,10 @@ func (t *bashTool) Scope(call *keel.Call) (keel.Scope, error) {
 	if err != nil {
 		return keel.Scope{}, err
 	}
-	sc := keel.Scope{Safe: shSafe(cmds)}
+	sc := keel.Scope{Safe: shSafe(cmds), Unsandboxed: t.o.unsandboxed(a)}
+	if sc.Unsandboxed {
+		sc.Safe = false
+	}
 	for _, c := range cmds {
 		sc.Commands = append(sc.Commands, c.text)
 	}
@@ -147,11 +198,11 @@ func (o BashOptions) shell() string {
 }
 
 // command prepares the process for a command line.
-func (o BashOptions) command(ctx context.Context, call *keel.Call, line string) (*exec.Cmd, error) {
+func (o BashOptions) command(ctx context.Context, call *keel.Call, line string, unsandboxed bool) (*exec.Cmd, error) {
 	argv := []string{o.shell(), "-c", line}
 	dir := o.dir(call)
 	var cmd *exec.Cmd
-	if o.Sandbox != nil {
+	if o.Sandbox != nil && !unsandboxed {
 		var err error
 		if cmd, err = sandbox.Command(ctx, *o.Sandbox, dir, argv); err != nil {
 			return nil, err
@@ -160,7 +211,11 @@ func (o BashOptions) command(ctx context.Context, call *keel.Call, line string) 
 		cmd = exec.CommandContext(ctx, argv[0], argv[1:]...)
 		cmd.Dir = dir
 	}
-	cmd.Env = append(os.Environ(), "PAGER=cat", "GIT_PAGER=cat", "GIT_TERMINAL_PROMPT=0", "TERM=dumb")
+	base := cmd.Env // the sandbox's proxy settings, if any
+	if base == nil {
+		base = os.Environ()
+	}
+	cmd.Env = append(base, "PAGER=cat", "GIT_PAGER=cat", "GIT_TERMINAL_PROMPT=0", "TERM=dumb")
 	cmd.Env = append(cmd.Env, o.Env...)
 	bashGroup(cmd)
 	cmd.Cancel = func() error { return bashKill(cmd) }
@@ -174,8 +229,9 @@ func (t *bashTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	if err := call.Decode(&a); err != nil {
 		return keel.Result{}, err
 	}
+	unsandboxed := t.o.unsandboxed(a)
 	if a.RunInBackground {
-		return jobStart(ctx, t.o, call, a.Command)
+		return jobStart(ctx, t.o, call, a.Command, unsandboxed)
 	}
 	timeout := bashDefaultTimeout
 	if a.Timeout > 0 {
@@ -183,7 +239,7 @@ func (t *bashTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd, err := t.o.command(runCtx, call, a.Command)
+	cmd, err := t.o.command(runCtx, call, a.Command, unsandboxed)
 	if err != nil {
 		return keel.Result{}, err
 	}
@@ -193,7 +249,7 @@ func (t *bashTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	start := time.Now()
 	err = cmd.Run()
 	out.flushProgress()
-	d := BashDetails{ExitCode: bashExitCode(cmd, err), DurationMS: time.Since(start).Milliseconds()}
+	d := BashDetails{ExitCode: bashExitCode(cmd, err), DurationMS: time.Since(start).Milliseconds(), Unsandboxed: unsandboxed}
 	var note string
 	switch {
 	case ctx.Err() != nil:
@@ -206,6 +262,14 @@ func (t *bashTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	}
 	text, truncated, file := out.result()
 	d.Truncated, d.OutputFile = truncated, file
+	if note == "" && d.ExitCode != 0 && t.o.sandboxed() && !unsandboxed && sandboxDenied(text) {
+		d.SandboxDenied = true
+		if t.o.escapable() {
+			note = "The sandbox may have blocked this command. If the task needs it, run it again with dangerously_disable_sandbox: true; the user will be asked to approve."
+		} else {
+			note = "The sandbox may have blocked this command; it cannot run outside the sandbox here."
+		}
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Exit code: %d\nWall time: %s\n", d.ExitCode, bashDuration(time.Since(start)))
 	if note != "" {
@@ -221,6 +285,28 @@ func (t *bashTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	}
 	b.WriteString(text)
 	return keel.Result{Content: keel.Text(b.String()).Content, IsError: d.ExitCode != 0 || note != "", Details: d}, nil
+}
+
+// sandboxDenials are output fragments of commands the sandbox stopped.
+var sandboxDenials = []string{
+	"Operation not permitted",
+	"Read-only file system",
+	sandbox.BlockedMessage,
+	"Could not resolve host",
+	"Temporary failure in name resolution",
+	"nodename nor servname provided",
+	"Name or service not known",
+	"Network is unreachable",
+	"no such host",
+}
+
+func sandboxDenied(output string) bool {
+	for _, s := range sandboxDenials {
+		if strings.Contains(output, s) {
+			return true
+		}
+	}
+	return false
 }
 
 func bashDuration(d time.Duration) string {

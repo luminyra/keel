@@ -78,9 +78,16 @@ type PermissionConfig struct {
 // SandboxConfig confines Bash commands.
 type SandboxConfig struct {
 	// Mode is off (default), read-only, workspace-write or full-access.
-	Mode     string   `toml:"mode"`
-	Network  bool     `toml:"network"`
+	Mode    string `toml:"mode"`
+	Network bool   `toml:"network"`
+	// Domains are the hosts commands may reach through keel's filtering
+	// proxy when network is false, such as "proxy.golang.org" or
+	// "*.npmjs.org".
+	Domains  []string `toml:"domains"`
 	Writable []string `toml:"writable"`
+	// Strict never lets the model ask to run a command outside the
+	// sandbox.
+	Strict bool `toml:"strict"`
 }
 
 // MCPConfig is an MCP server: a command for stdio or a URL.

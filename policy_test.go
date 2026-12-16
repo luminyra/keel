@@ -153,6 +153,11 @@ func TestPolicyCheck(t *testing.T) {
 		{ModeDefault, nil, ToolSpec{Name: "mcp__gh__list", ReadOnly: true}, Scope{}, Allow},
 		{ModeDefault, rules(Allow, "Edit(src/**)"), edit, Scope{}, Ask},
 		{"", nil, edit, Scope{Paths: []string{"/work/a"}}, Ask},
+		{ModeDefault, rules(Allow, "Bash"), bash, Scope{Commands: []string{"ls"}, Unsandboxed: true}, Ask},
+		{ModeBypass, nil, bash, Scope{Commands: []string{"ls"}, Unsandboxed: true}, Ask},
+		{ModeDontAsk, nil, bash, Scope{Commands: []string{"ls"}, Unsandboxed: true}, Deny},
+		{ModePlan, nil, bash, Scope{Commands: []string{"ls"}, Unsandboxed: true}, Deny},
+		{ModeDefault, rules(Deny, "Bash(rm *)"), bash, Scope{Commands: []string{"rm x"}, Unsandboxed: true}, Deny},
 	} {
 		p := Policy{Mode: tc.mode}
 		v := p.check(tc.spec, call, tc.sc, tc.rules)
@@ -172,6 +177,7 @@ func TestSuggest(t *testing.T) {
 		{Scope{Commands: []string{"touch a.txt"}}, "Bash(touch *)"},
 		{Scope{Commands: []string{"git -C x status"}}, "Bash(git *)"},
 		{Scope{Commands: []string{"  "}}, ""},
+		{Scope{Commands: []string{"ls"}, Unsandboxed: true}, ""},
 		{Scope{Domains: []string{"go.dev"}}, "Bash(domain:go.dev)"},
 		{Scope{Paths: []string{"/a/b/c.txt"}}, "Bash(//a/b/**)"},
 		{Scope{}, "Bash"},

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -240,8 +241,68 @@ func TestBashSandbox(t *testing.T) {
 	home, _ := os.UserHomeDir()
 	target := filepath.Join(home, ".keel-bash-sandbox-test")
 	t.Cleanup(func() { os.Remove(target) })
-	if res, text := shRun(t, tool, dir, nil, shArgs{"command": "echo bad > " + target}); !res.IsError {
-		t.Errorf("sandboxed write outside succeeded:\n%s", text)
+	res, text := shRun(t, tool, dir, nil, shArgs{"command": "echo bad > " + target})
+	if !res.IsError || !res.Details.(BashDetails).SandboxDenied || !strings.Contains(text, "dangerously_disable_sandbox") {
+		t.Errorf("sandboxed write outside:\n%s", text)
+	}
+	// Approved, the call runs outside the sandbox.
+	res, text = shRun(t, tool, dir, nil, shArgs{"command": "echo ok > " + target, "dangerously_disable_sandbox": true})
+	if d := res.Details.(BashDetails); res.IsError || !d.Unsandboxed {
+		t.Errorf("unsandboxed write: %+v\n%s", d, text)
+	}
+	// A strict sandbox ignores the request.
+	strict := Bash(BashOptions{Sandbox: &sandbox.Policy{Mode: sandbox.WorkspaceWrite}, Strict: true})
+	res, text = shRun(t, strict, dir, nil, shArgs{"command": "echo bad > " + target, "dangerously_disable_sandbox": true})
+	if !res.IsError || !strings.Contains(text, "cannot run outside the sandbox") {
+		t.Errorf("strict:\n%s", text)
+	}
+	// Domains go through the proxy, which Linux reaches through socat.
+	if _, err := exec.LookPath("socat"); runtime.GOOS == "linux" && err != nil {
+		return
+	}
+	web := Bash(BashOptions{Sandbox: &sandbox.Policy{Mode: sandbox.WorkspaceWrite, Domains: []string{"bash.test"}}})
+	if _, text := shRun(t, web, dir, nil, shArgs{"command": "echo $HTTPS_PROXY"}); !strings.Contains(text, "http://127.0.0.1:") {
+		t.Errorf("proxy env:\n%s", text)
+	}
+}
+
+func TestBashEscapeScope(t *testing.T) {
+	box := &sandbox.Policy{Mode: sandbox.WorkspaceWrite}
+	escapable := Bash(BashOptions{Sandbox: box})
+	if !strings.Contains(string(escapable.Spec().Schema), "dangerously_disable_sandbox") ||
+		!strings.Contains(escapable.Spec().Description, "dangerously_disable_sandbox") {
+		t.Error("escapable spec lacks the argument")
+	}
+	for _, o := range []BashOptions{{}, {Sandbox: box, Strict: true}, {Sandbox: &sandbox.Policy{Mode: sandbox.FullAccess}}} {
+		if strings.Contains(string(Bash(o).Spec().Schema), "dangerously") {
+			t.Errorf("%+v offers the argument", o)
+		}
+	}
+	scope := func(tool keel.Tool, args shArgs) keel.Scope {
+		sc, err := tool.(keel.Scoper).Scope(newCall(t, t.TempDir(), nil, args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sc
+	}
+	if sc := scope(escapable, shArgs{"command": "ls", "dangerously_disable_sandbox": true}); !sc.Unsandboxed || sc.Safe {
+		t.Errorf("escape scope %+v", sc)
+	}
+	if sc := scope(escapable, shArgs{"command": "ls"}); sc.Unsandboxed || !sc.Safe {
+		t.Errorf("plain scope %+v", sc)
+	}
+	if sc := scope(Bash(BashOptions{}), shArgs{"command": "ls", "dangerously_disable_sandbox": true}); sc.Unsandboxed {
+		t.Errorf("no sandbox scope %+v", sc)
+	}
+	for out, want := range map[string]bool{
+		"touch: /x: Operation not permitted":          true,
+		"curl: (6) Could not resolve host: x":         true,
+		"blocked by the keel sandbox: network access": true,
+		"FAIL: TestFoo": false,
+	} {
+		if sandboxDenied(out) != want {
+			t.Errorf("sandboxDenied(%q) != %v", out, want)
+		}
 	}
 }
 

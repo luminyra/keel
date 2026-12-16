@@ -13,6 +13,7 @@
 //
 // [Session.Submit] starts a run, or queues the input when one is running:
 // steering input is taken between turns, follow-ups once the model is done.
+// Queued input is stored too, so it survives a restart.
 // Every step is published as an [Event] to [Session.Subscribe]rs, and the
 // run ends with an [Outcome]: done, waiting for approval, aborted, out of
 // turns, or failed.
@@ -31,7 +32,8 @@
 //
 // Subpackages provide the parts of a coding agent: model (Anthropic,
 // OpenAI, Gemini and compatible providers), tools (files, shell, web),
-// sandbox (Seatbelt and bubblewrap), mcp (an MCP client), project
-// (AGENTS.md instructions and skills) and keeltest (a scripted model for
-// tests). The keel command in cmd/keel puts them together.
+// sandbox (Seatbelt and bubblewrap, with a domain-filtering proxy), mcp
+// (an MCP client), project (AGENTS.md instructions and skills), sqlstore
+// (session logs in PostgreSQL, MySQL or SQLite) and keeltest (a scripted
+// model for tests). The keel command in cmd/keel puts them together.
 package keel

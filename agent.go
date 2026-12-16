@@ -141,6 +141,7 @@ func (a *Agent) Open(ctx context.Context, id string) (*Session, error) {
 			}
 		}
 	}
+	s.queue = queueOf(entries)
 	return s, nil
 }
 

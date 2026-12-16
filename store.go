@@ -236,7 +236,7 @@ func firstLineTitle(p string) string {
 	for i := 0; i < 50 && sc.Scan(); i++ {
 		var e Entry
 		if json.Unmarshal(sc.Bytes(), &e) == nil {
-			if t := title([]Entry{e}); t != "" {
+			if t := Title(e); t != "" {
 				return t
 			}
 		}
@@ -246,15 +246,25 @@ func firstLineTitle(p string) string {
 
 func title(es []Entry) string {
 	for _, e := range es {
-		if e.Kind == KindMessage && e.Message != nil && e.Message.Role == User && e.Message.Meta == "" {
-			t := strings.Join(strings.Fields(e.Message.Text()), " ")
-			if r := []rune(t); len(r) > 80 {
-				t = string(r[:80]) + "…"
-			}
+		if t := Title(e); t != "" {
 			return t
 		}
 	}
 	return ""
+}
+
+// Title returns the title a session gets from entry e, for listings: the
+// text of a user message a person wrote, on one line and cut to 80
+// characters. Other entries give no title.
+func Title(e Entry) string {
+	if e.Kind != KindMessage || e.Message == nil || e.Message.Role != User || e.Message.Meta != "" {
+		return ""
+	}
+	t := strings.Join(strings.Fields(e.Message.Text()), " ")
+	if r := []rune(t); len(r) > 80 {
+		t = string(r[:80]) + "…"
+	}
+	return t
 }
 
 func sortInfos(out []SessionInfo) {

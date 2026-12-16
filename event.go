@@ -16,6 +16,10 @@ const (
 	// EventUserMessage is a user input the run took in, including inputs
 	// queued while it was running.
 	EventUserMessage EventType = "user.message"
+	// EventInputQueued is an input that arrived during a run and was
+	// stored in the queue, in Message. It appears between the events of
+	// the run; user.message follows when a run takes it in.
+	EventInputQueued EventType = "input.queued"
 	EventTurnStarted EventType = "turn.started"
 	// EventTextDelta and EventThinkingDelta stream the model's output.
 	EventTextDelta     EventType = "text.delta"

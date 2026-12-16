@@ -29,7 +29,7 @@ type Session struct {
 	model   Model
 	rules   []Rule
 	run     *Run
-	queue   []Input
+	queue   []queued
 	subs    map[int]func(Event)
 	nextSub int
 }
@@ -49,6 +49,34 @@ type Input struct {
 	// Meta marks an input written by software rather than a person; see
 	// [Message.Meta].
 	Meta string
+}
+
+// queued is an input in a session's queue: its message and the ID of the
+// KindQueued entry that stores it.
+type queued struct {
+	id       string
+	msg      *Message
+	followUp bool
+}
+
+// queueOf replays the queue from a session log: queued inputs that no user
+// message took in and no KindDropped entry discarded.
+func queueOf(entries []Entry) []queued {
+	var q []queued
+	gone := map[string]bool{}
+	for _, e := range entries {
+		switch {
+		case e.Kind == KindQueued && e.Queued != nil && e.Queued.Message != nil:
+			q = append(q, queued{id: e.ID, msg: e.Queued.Message, followUp: e.Queued.FollowUp})
+		case e.Kind == KindMessage && e.Message != nil && e.Message.Queued != "":
+			gone[e.Message.Queued] = true
+		case e.Kind == KindDropped:
+			for _, id := range e.Dropped {
+				gone[id] = true
+			}
+		}
+	}
+	return slices.DeleteFunc(q, func(x queued) bool { return gone[x.id] })
 }
 
 func (in Input) message() *Message {
@@ -168,10 +196,11 @@ func (s *Session) commit(ctx context.Context, entries ...Entry) error {
 	return nil
 }
 
-// Submit sends a user input. When the session is idle it starts a run and
-// returns it. During a run the input is queued and the current run is
-// returned. If the session waits for approvals, they are denied first,
-// since the user moved on.
+// Submit sends a user input. When the session is idle it stores the input,
+// starts a run and returns it. During a run the input is stored in the
+// queue, to be taken in between turns, and the current run is returned.
+// Either way the input is in the store when Submit returns. If the session
+// waits for approvals, they are denied first, since the user moved on.
 func (s *Session) Submit(ctx context.Context, in Input) (*Run, error) {
 	for _, h := range s.agent.Hooks.Prompt {
 		if err := h(ctx, s, &in); err != nil {
@@ -181,37 +210,112 @@ func (s *Session) Submit(ctx context.Context, in Input) (*Run, error) {
 	if in.Text == "" && len(in.Parts) == 0 {
 		return nil, errors.New("keel: empty input")
 	}
+	msg := in.message()
 	s.mu.Lock()
 	if in.RequestID != "" {
 		if r := s.findRequestLocked(in.RequestID); r != nil {
 			s.mu.Unlock()
 			return r, nil
 		}
-		for _, q := range s.queue {
-			if q.RequestID == in.RequestID {
-				r := s.run
-				s.mu.Unlock()
+		if slices.ContainsFunc(s.queue, func(q queued) bool { return q.msg.RequestID == in.RequestID }) {
+			r := s.run
+			s.mu.Unlock()
+			if r != nil {
 				return r, nil
 			}
+			return s.takeQueue(ctx)
 		}
 	}
 	if s.run != nil {
-		s.queue = append(s.queue, in)
-		r := s.run
 		s.mu.Unlock()
-		return r, nil
+		return s.enqueue(ctx, msg, in.FollowUp)
 	}
 	pending := s.pendingLocked()
-	r := s.startLocked(ctx, openRun(s.entries))
-	s.queue = append([]Input{in}, s.queue...)
-	s.mu.Unlock()
-	var denials []Entry
+	open := openRun(s.entries)
+	calls, _ := s.unfinishedLocked()
+	r := s.startLocked(ctx, open)
+	var entries []Entry
+	if open == "" {
+		entries = append(entries, Entry{Kind: KindRun, Run: &RunMark{ID: r.ID}})
+	}
 	for _, a := range pending {
-		denials = append(denials, Entry{Kind: KindDecision, Decision: &Decision{ID: a.ID, Allow: false,
+		entries = append(entries, Entry{Kind: KindDecision, Decision: &Decision{ID: a.ID, Allow: false,
 			Reason: "The user sent a new message instead of approving this call."}})
 	}
-	go s.loop(r, denials)
+	if len(calls) > 0 {
+		// The calls get their results first; the input waits in the
+		// queue until then.
+		e := Entry{ID: newID(), Kind: KindQueued, Queued: &Queued{Message: msg}}
+		entries = append(entries, e)
+		s.queue = append(s.queue, queued{id: e.ID, msg: msg})
+		msg = nil
+	} else {
+		entries = append(entries, Entry{Kind: KindMessage, Message: msg})
+	}
+	s.mu.Unlock()
+	if err := s.commit(ctx, entries...); err != nil {
+		s.mu.Lock()
+		s.queue = queueOf(s.entries)
+		s.run = nil
+		s.mu.Unlock()
+		r.cancel()
+		r.outcome = failed(err)
+		close(r.done)
+		return nil, err
+	}
+	go s.loop(r, msg)
 	return r, nil
+}
+
+// enqueue stores an input that arrived during a run in the queue. If the
+// run ended meanwhile, the input starts the next one.
+func (s *Session) enqueue(ctx context.Context, msg *Message, followUp bool) (*Run, error) {
+	e := Entry{ID: newID(), Kind: KindQueued, Queued: &Queued{Message: msg, FollowUp: followUp}}
+	if err := s.commit(ctx, e); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.queue = append(s.queue, queued{id: e.ID, msg: msg, followUp: followUp})
+	r := s.run
+	s.mu.Unlock()
+	s.emit(Event{Type: EventInputQueued, Message: msg})
+	if r != nil {
+		return r, nil
+	}
+	return s.takeQueue(ctx)
+}
+
+// takeQueue starts a run for queued input while the session is idle. A
+// session that waits for approvals keeps the input queued until they are
+// decided, or until the next Submit denies them.
+func (s *Session) takeQueue(ctx context.Context) (*Run, error) {
+	r, err := s.Resume(ctx)
+	switch {
+	case errors.Is(err, ErrBusy):
+		s.mu.Lock()
+		r = s.run
+		s.mu.Unlock()
+		if r != nil {
+			return r, nil
+		}
+		return s.takeQueue(ctx)
+	case err != nil:
+		return nil, err
+	case r == nil:
+		return endedRun("", Outcome{Status: StatusWaiting, Pending: approvalIDs(s.Pending())}), nil
+	}
+	return r, nil
+}
+
+// Queue returns the inputs waiting to be taken in, oldest first.
+func (s *Session) Queue() []Queued {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Queued, len(s.queue))
+	for i, q := range s.queue {
+		out[i] = Queued{Message: q.msg, FollowUp: q.followUp}
+	}
+	return out
 }
 
 // findRequestLocked returns the run that took the input with the given
@@ -246,8 +350,8 @@ func (s *Session) startLocked(ctx context.Context, resumeID string) *Run {
 }
 
 // Resume continues a run that a crash or a restart cut short, or a waiting
-// run whose approvals are all decided. It returns nil when there is
-// nothing to continue.
+// run whose approvals are all decided, and takes in input left in the
+// queue. It returns nil when there is nothing to continue.
 func (s *Session) Resume(ctx context.Context) (*Run, error) {
 	s.mu.Lock()
 	if s.run != nil {
@@ -258,7 +362,7 @@ func (s *Session) Resume(ctx context.Context) (*Run, error) {
 	calls, _ := s.unfinishedLocked()
 	waiting := len(s.pendingLocked()) > 0
 	unanswered := s.lastMessageLocked() != nil && s.lastMessageLocked().Role == User
-	if waiting || (open == "" && len(calls) == 0 && !unanswered) {
+	if waiting || (open == "" && len(calls) == 0 && !unanswered && len(s.queue) == 0) {
 		s.mu.Unlock()
 		return nil, nil
 	}
@@ -270,14 +374,23 @@ func (s *Session) Resume(ctx context.Context) (*Run, error) {
 
 // Abort stops the current run. The model's partial answer is kept; tool
 // calls that did not finish are reported to the model as aborted. Queued
-// input is dropped.
+// input is dropped, and a KindDropped entry records that.
 func (s *Session) Abort() {
 	s.mu.Lock()
 	r := s.run
+	dropped := make([]string, len(s.queue))
+	for i, q := range s.queue {
+		dropped[i] = q.id
+	}
 	s.queue = nil
 	s.mu.Unlock()
 	if r != nil {
 		r.cancel()
+	}
+	if len(dropped) > 0 {
+		if err := s.commit(context.Background(), Entry{Kind: KindDropped, Dropped: dropped}); err != nil {
+			s.agent.logger().Error("keel: record dropped input", "session", s.id, "err", err)
+		}
 	}
 }
 
@@ -420,11 +533,13 @@ func addUsage(a *loom.Usage, b loom.Usage) {
 	a.Reasoning += b.Reasoning
 }
 
-func (s *Session) loop(r *Run, first []Entry) {
+// loop drives run r to its end. input is the message Submit stored to start
+// it, if any.
+func (s *Session) loop(r *Run, input *Message) {
 	ctx := r.ctx
 	defer r.cancel()
 	rs := &runState{run: r, ctx: ctx}
-	out := s.drive(rs, first)
+	out := s.drive(rs, input)
 	out.Turns, out.Usage = rs.turn, rs.usage
 	if out.Text == "" {
 		out.Text = rs.text
@@ -435,7 +550,7 @@ func (s *Session) loop(r *Run, first []Entry) {
 	s.mu.Lock()
 	r.outcome = out
 	s.run = nil
-	var next []Input
+	var next []queued
 	if out.Status == StatusDone || out.Status == StatusLimit {
 		next, s.queue = s.queue, nil
 	}
@@ -460,18 +575,20 @@ func (s *Session) loop(r *Run, first []Entry) {
 func failed(err error) Outcome { return Outcome{Status: StatusFailed, Error: err.Error()} }
 
 // drive runs turns until the run ends.
-func (s *Session) drive(rs *runState, first []Entry) Outcome {
+func (s *Session) drive(rs *runState, input *Message) Outcome {
 	ctx := rs.ctx
 	s.mu.Lock()
 	resumed := openRun(s.entries) == rs.run.ID
 	s.mu.Unlock()
 	if !resumed {
-		first = append([]Entry{{Kind: KindRun, Run: &RunMark{ID: rs.run.ID}}}, first...)
-	}
-	if err := s.commit(ctx, first...); err != nil {
-		return failed(err)
+		if err := s.commit(ctx, Entry{Kind: KindRun, Run: &RunMark{ID: rs.run.ID}}); err != nil {
+			return failed(err)
+		}
 	}
 	s.emit(Event{Type: EventRunStarted, Run: rs.run.ID})
+	if input != nil {
+		s.emit(Event{Type: EventUserMessage, Run: rs.run.ID, Message: input})
+	}
 	overflowRetried := false
 	for {
 		// Finish the tool calls of the last response.
@@ -499,13 +616,15 @@ func (s *Session) drive(rs *runState, first []Entry) Outcome {
 			s.mu.Unlock()
 			return Outcome{Status: StatusLimit}
 		}
-		var take []Input
+		var take []*Message
 		keep := s.queue[:0]
-		for _, in := range s.queue {
-			if !in.FollowUp || finished {
-				take = append(take, in)
+		for _, q := range s.queue {
+			if !q.followUp || finished {
+				m := *q.msg
+				m.Queued = q.id
+				take = append(take, &m)
 			} else {
-				keep = append(keep, in)
+				keep = append(keep, q)
 			}
 		}
 		s.queue = keep
@@ -524,10 +643,9 @@ func (s *Session) drive(rs *runState, first []Entry) Outcome {
 			if len(more) == 0 {
 				return Outcome{Status: StatusDone, Text: last.Text()}
 			}
-			take = append(take, Input{Text: strings.Join(more, "\n\n"), Meta: "stop_hook"})
+			take = append(take, Input{Text: strings.Join(more, "\n\n"), Meta: "stop_hook"}.message())
 		}
-		for _, in := range take {
-			m := in.message()
+		for _, m := range take {
 			if err := s.commit(ctx, Entry{Kind: KindMessage, Message: m}); err != nil {
 				return failed(err)
 			}

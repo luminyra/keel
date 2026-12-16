@@ -159,7 +159,8 @@ func (a *app) setup() error {
 		if _, ok := sandbox.Available(); !ok && sm != sandbox.FullAccess {
 			return fmt.Errorf("sandbox %s requested, but this system has no sandbox (sandbox-exec or bwrap)", sbMode)
 		}
-		bash.Sandbox = &sandbox.Policy{Mode: sm, Network: cfg.Sandbox.Network, Writable: cfg.Sandbox.Writable}
+		bash.Sandbox = &sandbox.Policy{Mode: sm, Network: cfg.Sandbox.Network, Domains: cfg.Sandbox.Domains, Writable: cfg.Sandbox.Writable}
+		bash.Strict = cfg.Sandbox.Strict
 	}
 	ts = append(ts, tools.Shell(bash)...)
 	ts = append(ts, tools.WebFetch(tools.WebOptions{}))

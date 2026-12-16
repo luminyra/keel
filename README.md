@@ -9,13 +9,13 @@
 
 keel is a runtime for coding agents, written in Go: the loop that sends a conversation to a model, runs the tools it calls under your permission rules, and keeps going until the model has answered. Like a ship's keel, it is the part nobody sees that keeps the agent upright: every step is written down before it happens, so a run that crashes, waits for a person or switches models picks up where it was.
 
-- **Durable sessions.** Every message, tool start, result, approval and decision is appended to a JSON Lines log before anyone sees it. Reopen a session after a crash and `Resume` reruns safe calls, reports interrupted ones to the model as having an unknown outcome, and answers what was left unanswered.
+- **Durable sessions.** Every message, queued input, tool start, result, approval and decision is appended to the log before anyone sees it, in JSON Lines files or in PostgreSQL, MySQL or SQLite. Reopen a session after a crash and `Resume` reruns safe calls, reports interrupted ones to the model as having an unknown outcome, and answers what was left unanswered.
 - **Permissions you can read.** Deny, ask and allow rules such as `Bash(npm run *)`, `Edit(src/**)` and `WebFetch(domain:go.dev)`; modes `default`, `acceptEdits`, `plan`, `dontAsk` and `bypassPermissions`; read-only work inside the project runs freely. Approvals can be answered at once or later, from another process, through an `Approver`.
 - **Any model, mid-conversation.** Requests are built in the [loom](https://github.com/luminyra/loom) IR, so Anthropic, OpenAI (Chat Completions and Responses), Gemini and compatible APIs work, and a session can switch between them. Retries, prompt-cache breakpoints, tool-call ID cleanup and dropped foreign thinking are handled for you.
 - **Coding tools.** Read, Write, Edit (exact or whitespace-tolerant, line endings preserved), Glob, Grep, Bash with background jobs, WebFetch, Skill and Task for subagents, plus every tool of your MCP servers.
-- **Sandboxed shell.** Commands can run under Seatbelt on macOS or bubblewrap on Linux: read anywhere, write only to the workspace, network only when allowed.
+- **Sandboxed shell.** Commands can run under Seatbelt on macOS or bubblewrap on Linux: read anywhere, write only to the workspace, and reach no network, only the domains a filtering proxy lets through, or all of it. When the sandbox blocks something the task needs, the model can ask to run that one command outside, and a person decides.
 - **Long sessions.** When the window fills, the session compacts into a structured summary (goal, constraints, progress, decisions, files, next steps) and keeps the recent turns verbatim. The log keeps everything.
-- **Steer as it works.** Input sent during a run is taken between turns; follow-ups wait until the model is done. Hooks see prompts, requests, tool calls and the end of every run.
+- **Steer as it works.** Input sent during a run is stored, then taken between turns; follow-ups wait until the model is done. Hooks see prompts, requests, tool calls and the end of every run.
 - **A terminal agent included.** `cmd/keel` answers one prompt (`-p`), streams JSON events, speaks a JSON Lines protocol for user interfaces, or talks with you line by line. It reads AGENTS.md and CLAUDE.md, skills and Claude Code-style command hooks.
 
 <p align="center"><img src="https://images.luminyra.dev/luminyra/github/keel/cover.webp" alt="A wooden sailboat with a coral sail and a deep teal keel visible below the waterline." width="640"></p>
@@ -38,7 +38,7 @@ go get github.com/luminyra/keel
 go install github.com/luminyra/keel/cmd/keel@latest
 ```
 
-keel requires Go 1.27 or later. The root package and its subpackages depend on the standard library and on [loom](https://github.com/luminyra/loom), [trans](https://github.com/luminyra/trans) (`trans/sse`) and [codec](https://github.com/luminyra/codec) (`codec/toml`, for the command only).
+keel requires Go 1.27 or later. The root package and its subpackages depend on the standard library and on [loom](https://github.com/luminyra/loom), [trans](https://github.com/luminyra/trans) (`trans/sse`), [cask](https://github.com/luminyra/cask) (for `sqlstore` only) and [codec](https://github.com/luminyra/codec) (`codec/toml`, for the command only). keel brings no database driver; `sqlstore` uses the one your program registers.
 
 ## Getting started
 
@@ -112,7 +112,9 @@ deny = ["Read(.env)", "Bash(git push *)"]
 
 [sandbox]
 mode = "workspace-write"         # off (default), read-only, full-access
-network = false
+network = false                  # true opens the whole network
+domains = ["proxy.golang.org", "sum.golang.org", "*.npmjs.org"]  # reachable through keel's proxy
+strict = false                   # true: never offer to run outside the sandbox
 
 [providers.local]
 dialect = "openai"
@@ -226,7 +228,9 @@ s.Submit(ctx, keel.Input{Text: "Then update the docs.", FollowUp: true}) // afte
 s.Abort()                                                          // stops tools and the stream
 ```
 
-`Input.RequestID` makes submits idempotent: sending the same ID again returns the run that took it, so a client can retry after losing a connection. An aborted stream is saved as a partial message, so the model sees what it had said.
+`Submit` returns once the input is in the store. Input sent during a run is stored as a `queued` entry and announced with an `input.queued` event; `Session.Queue` lists what waits. If the process stops first, the next process finds the queue when it opens the session, and `Resume` takes it in. `Abort` drops the queue, and records that too.
+
+`Input.RequestID` makes submits idempotent: sending the same ID again returns the run that took it, also after a restart, so a client can retry after losing a connection. An aborted stream is saved as a partial message, so the model sees what it had said.
 
 ### Run subagents and skills
 
@@ -258,7 +262,26 @@ prompt, skills, err := project.Load(dir)
 shell := tools.Shell(tools.BashOptions{Dir: dir, Sandbox: &sandbox.Policy{Mode: sandbox.WorkspaceWrite}})
 ```
 
-Commands can then write only to `dir`, the temporary directory and `Writable` paths, never to `.git`, and reach the network only with `Network: true`. `sandbox.Available` reports whether the platform supports it; on other systems, or without `bwrap` on Linux, commands fail with `sandbox.ErrUnavailable` rather than run unconfined.
+Commands can then write only to `dir`, the temporary directory and `Writable` paths, never to `.git`. They have no network unless `Network` is true, or `Domains` lists hosts: then keel starts a filtering HTTP proxy, points `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` at it, and lets the sandbox reach that proxy and nothing else. Requests for other hosts get a 403 that says `blocked by the keel sandbox`. `*.example.com` covers the names beneath example.com. On Linux the proxy is reached through `socat`, which must be installed.
+
+`sandbox.Available` reports whether the platform supports it; on other systems, or without `bwrap` on Linux, commands fail with `sandbox.ErrUnavailable` rather than run unconfined.
+
+When a sandboxed command fails with output that looks like a sandbox denial, such as `Operation not permitted` or a failed host lookup, the result says so, and the model can run it again with `dangerously_disable_sandbox: true`. Such a call has `Scope.Unsandboxed` set: no allow rule or mode covers it, so it always asks a person, even in `bypassPermissions` mode, and plan and dontAsk modes deny it. Approving it once adds no rule. `BashOptions.Strict` removes the option.
+
+### Store sessions in SQL
+
+```go
+db, err := cask.New(pool, cask.Config{Dialect: cask.Postgres}) // or cask.SQLite, or the cask/mysql dialect
+store, err := sqlstore.New(db, sqlstore.Config{})              // table keel_entry
+for _, stmt := range store.Schema() {
+	if _, err := db.Exec(ctx, stmt); err != nil {
+		return err
+	}
+}
+agent.Store = store
+```
+
+Each entry is a row keyed by session and sequence number, with its JSON in a text column; an append is one transaction, and it joins a transaction already in `ctx`. `List` returns the sessions with titles, newest first. Like the file store, it expects one writer per session at a time.
 
 ### Compact and fork
 
@@ -286,16 +309,16 @@ A session's log is the truth. `Submit` commits the user message, then each turn 
 
 Requests are assembled for the model in use: results are placed right after their calls, with an error result for any that is missing; consecutive messages of one role are merged; thinking from another model is dropped; tool-call IDs are cleaned up for Anthropic, with cache breakpoints on the system prompt, the tools and the last message; images become a note for models without vision. After a compaction, the request holds the summary and the entries kept after it.
 
-`FileStore` writes each entry as one line with one write and an fsync, repairs a torn last line on the next append, and lists sessions with their titles. `MemoryStore` keeps them in memory. Any `Store` with atomic appends works.
+`FileStore` writes each entry as one line with one write and an fsync, repairs a torn last line on the next append, and lists sessions with their titles. `sqlstore` writes each append in one transaction. `MemoryStore` keeps them in memory. Any `Store` with atomic appends works.
 
 ## Guarantees and limits
 
 - Nothing reaches subscribers, tools or the model before it is in the store. If the process dies, the log says what happened up to the last committed entry.
 - A non-idempotent call that started and has no result is never rerun automatically; the model is told its outcome is unknown.
 - A call runs only after the policy allowed it or an approver said yes; with no approver, calls that need approval are denied.
-- Input queued during a run is held in memory until the next turn takes it; it is lost if the process dies first.
+- Queued input is taken in at least once: if the process dies after the run took it in but before that was stored, the next process takes it in again.
 - Without a sandbox, Bash runs with your permissions. Rules restrict what the model may ask for, not what an allowed command does.
-- Network rules of the sandbox are all-or-nothing; there is no per-domain proxy.
+- The domain proxy filters by host name only, and only for clients that use the proxy variables; others stay offline. An allowed host that resolves to a private address is still reached.
 - Token estimates between responses are approximations (bytes divided by four).
 
 ## API at a glance
@@ -303,21 +326,22 @@ Requests are assembled for the model in use: results are placed right after thei
 | | API |
 | --- | --- |
 | Agent | `Agent`, `CompactionConfig`, `Agent.Open`, `Agent.Fork`, `ErrNoModel` |
-| Sessions | `Session`, `Input`, `Run`, `Outcome`, `Status`, `Submit`, `Resume`, `Resolve`, `Abort`, `Compact`, `SetModel`, `Subscribe`, `Pending`, `Entries`, `Messages`, `ErrBusy`, `ErrNotPending` |
+| Sessions | `Session`, `Input`, `Run`, `Outcome`, `Status`, `Submit`, `Resume`, `Resolve`, `Abort`, `Compact`, `SetModel`, `Subscribe`, `Pending`, `Queue`, `Queued`, `Entries`, `Messages`, `ErrBusy`, `ErrNotPending` |
 | Models | `Model`, `ModelInfo`, `IsContextOverflow`; `model.Provider`, `model.New`, `model.Anthropic`, `model.OpenAI`, `model.OpenAIResponses`, `model.Gemini`, `model.Compatible`, `model.Lookup` |
 | Tools | `Tool`, `ToolSpec`, `Func`, `Call`, `Result`, `Text`, `Errorf`, `Scoper`, `Scope`, `State`, `TaskTool`, `Subagent`, `GeneralPurpose` |
 | Coding tools | `tools.Files`, `tools.Shell`, `tools.WebFetch`, `tools.Read`, `tools.Write`, `tools.Edit`, `tools.Glob`, `tools.Grep`, `tools.Bash` |
 | Permissions | `Policy`, `Mode`, `Rule`, `ParseRule`, `Effect`, `Approver`, `ApproverFunc`, `ApprovalRequest`, `Approval`, `Decision`, `ErrPending`, `Glob` |
 | Hooks | `Hooks`, `ToolVerdict` |
-| Log | `Store`, `Lister`, `FileStore`, `MemoryStore`, `Entry`, `EntryKind`, `Message`, `ToolResult`, `Compaction`, `ValidSessionID` |
+| Log | `Store`, `Lister`, `FileStore`, `MemoryStore`, `Entry`, `EntryKind`, `Message`, `ToolResult`, `Compaction`, `Title`, `ValidSessionID`; `sqlstore.New`, `sqlstore.Config`, `sqlstore.Store` |
 | Events | `Event`, `EventType`, `CallInfo` |
-| Others | `sandbox.Policy`, `sandbox.Command`; `mcp.Connect`, `mcp.ConnectAll`; `project.Load`, `project.Instructions`, `project.Skills`, `project.SkillTool`, `project.SystemPrompt`; `keeltest.New` |
+| Others | `sandbox.Policy`, `sandbox.Command`, `sandbox.AllowsDomain`; `mcp.Connect`, `mcp.ConnectAll`; `project.Load`, `project.Instructions`, `project.Skills`, `project.SkillTool`, `project.SystemPrompt`; `keeltest.New` |
 
 Run `go doc -all .` to view the API.
 
 ## Works with
 
 - [loom](https://github.com/luminyra/loom) is the request and event format, and encodes each provider's dialect.
+- [cask](https://github.com/luminyra/cask) carries `sqlstore` to PostgreSQL, MySQL and SQLite, in your transactions.
 - [dock](https://github.com/luminyra/dock) serves your service's actions as MCP tools, which keel's MCP client calls.
 - [tide](https://github.com/luminyra/tide) or your own store can hold approvals that an `Approver` leaves pending.
 - [weir](https://github.com/luminyra/weir) can sit between keel and the providers, via `ANTHROPIC_BASE_URL` or a provider's `base_url`.
@@ -328,4 +352,4 @@ keel follows [Semantic Versioning](https://semver.org). Before 1.0, minor versio
 
 ## Contributing
 
-Issues and pull requests are welcome. Run `make check` before sending a change.
+Issues and pull requests are welcome. Run `make check` before sending a change, and `make integration` (Docker) after touching `sqlstore`.

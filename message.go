@@ -41,6 +41,9 @@ type Message struct {
 	// Meta marks a user message the runtime wrote, such as a compaction
 	// summary or a stop-hook continuation, rather than a person.
 	Meta string `json:"meta,omitzero"`
+	// Queued is the ID of the [KindQueued] entry a user message was taken
+	// from, when it arrived during a run.
+	Queued string `json:"queued,omitzero"`
 }
 
 // Text returns the concatenated text parts of m.
@@ -205,6 +208,13 @@ const (
 	// KindCustom is the embedding application's own record, in Custom. The
 	// model never sees it.
 	KindCustom EntryKind = "custom"
+	// KindQueued is an input that arrived during a run and waits to be
+	// taken in, in Queued. The user message that takes it in names it in
+	// [Message.Queued].
+	KindQueued EntryKind = "queued"
+	// KindDropped discards queued inputs that were never taken in; Dropped
+	// lists the IDs of their entries.
+	KindDropped EntryKind = "dropped"
 )
 
 // Entry is one immutable record of a session log. A session is the
@@ -223,6 +233,14 @@ type Entry struct {
 	Model      string        `json:"model,omitzero"`
 	Rule       string        `json:"rule,omitzero"`
 	Custom     *CustomRecord `json:"custom,omitzero"`
+	Queued     *Queued       `json:"queued,omitzero"`
+	Dropped    []string      `json:"dropped,omitzero"`
+}
+
+// Queued is an input waiting in a session's queue.
+type Queued struct {
+	Message  *Message `json:"message"`
+	FollowUp bool     `json:"follow_up,omitzero"`
 }
 
 // RunMark is the start or the end of a run.

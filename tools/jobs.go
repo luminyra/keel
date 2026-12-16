@@ -77,7 +77,7 @@ func jobsOf(call *keel.Call) (*jobRegistry, error) {
 
 // jobStart starts a command in the background. The process outlives the
 // call; KillShell or the end of the program stops it.
-func jobStart(_ context.Context, o BashOptions, call *keel.Call, line string) (keel.Result, error) {
+func jobStart(_ context.Context, o BashOptions, call *keel.Call, line string, unsandboxed bool) (keel.Result, error) {
 	reg, err := jobsOf(call)
 	if err != nil {
 		return keel.Result{}, err
@@ -93,7 +93,7 @@ func jobStart(_ context.Context, o BashOptions, call *keel.Call, line string) (k
 	if running >= jobMaxRunning {
 		return keel.Result{}, fmt.Errorf("%d background shells are already running; stop one with KillShell first", running)
 	}
-	cmd, err := o.command(context.Background(), call, line)
+	cmd, err := o.command(context.Background(), call, line, unsandboxed)
 	if err != nil {
 		return keel.Result{}, err
 	}

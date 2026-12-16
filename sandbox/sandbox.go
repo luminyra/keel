@@ -1,6 +1,7 @@
 // Package sandbox runs commands under the operating system's sandbox, so
 // that a command an agent runs can read the machine but write only to its
-// workspace, and reach the network only when allowed.
+// workspace, and reach the network only when allowed: not at all, only
+// the domains a filtering proxy lets through, or fully.
 //
 // On macOS it uses Seatbelt through /usr/bin/sandbox-exec with a
 // deny-by-default profile modeled on the one Codex ships. On Linux it uses
@@ -63,6 +64,13 @@ type Policy struct {
 	Writable []string
 	// Network allows network access.
 	Network bool
+	// Domains, when Network is false, lets commands reach these hosts
+	// through a filtering HTTP proxy that keel runs: exact names, or
+	// "*.example.com" for the names beneath example.com. Commands find the
+	// proxy in HTTP_PROXY, HTTPS_PROXY and ALL_PROXY, so only clients that
+	// honor them get through; everything else stays offline. On Linux the
+	// proxy is reached through socat, which must be on PATH.
+	Domains []string
 }
 
 // ErrUnavailable is returned by [Command] when the system has no sandbox
@@ -131,22 +139,53 @@ func Command(ctx context.Context, p Policy, dir string, argv []string) (*exec.Cm
 		return nil, fmt.Errorf("sandbox: working directory: %w", err)
 	}
 	full := argv
+	var env []string
 	if mode != FullAccess {
 		name, ok := Available()
 		if !ok {
 			return nil, ErrUnavailable
 		}
+		var px *proxy
+		if !p.Network && len(p.Domains) > 0 {
+			if px, err = proxyFor(p.Domains); err != nil {
+				return nil, err
+			}
+		}
 		switch name {
 		case "seatbelt":
-			full = seatbeltArgv(p, abs, argv)
+			port := 0
+			if px != nil {
+				port = px.port()
+				env = proxyEnv(port)
+			}
+			full = seatbeltArgv(p, abs, argv, port)
 		default:
 			bwrap, _ := lookPath("bwrap")
-			full = bwrapArgv(bwrap, p, abs, argv)
+			var br *bridge
+			if px != nil {
+				socat, err := lookPath("socat")
+				if err != nil {
+					return nil, errNoBridge
+				}
+				br = &bridge{socat: socat, sock: px.sock}
+				env = proxyEnv(proxyPort)
+			}
+			full = bwrapArgv(bwrap, p, abs, argv, br)
 		}
 	}
 	cmd := exec.CommandContext(ctx, full[0], full[1:]...)
 	cmd.Dir = abs
+	if env != nil {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	return cmd, nil
+}
+
+// bridge carries TCP connections to the proxy port inside a Linux sandbox
+// to the proxy's Unix socket outside it.
+type bridge struct {
+	socat string
+	sock  string
 }
 
 // resolve returns the absolute, symlink-free form of a path, or its cleaned
@@ -223,8 +262,9 @@ const seatbeltNetwork = `(allow network-outbound)
 `
 
 // seatbeltProfile returns the profile for p and the -D parameters that
-// carry its paths.
-func seatbeltProfile(p Policy, dir string) (profile string, params []string) {
+// carry its paths. A nonzero proxyPort allows connections to the
+// filtering proxy on that loopback port and nothing else on the network.
+func seatbeltProfile(p Policy, dir string, proxyPort int) (profile string, params []string) {
 	var b strings.Builder
 	b.WriteString(seatbeltBase)
 	workspace, temp := roots(p, dir)
@@ -240,6 +280,8 @@ func seatbeltProfile(p Policy, dir string) (profile string, params []string) {
 	}
 	if p.Network {
 		b.WriteString(seatbeltNetwork)
+	} else if proxyPort > 0 {
+		fmt.Fprintf(&b, "(allow network-outbound (remote ip \"localhost:%d\"))\n", proxyPort)
 	}
 	// The last matching rule wins, so these denials hold even when a
 	// workspace lies inside a temporary directory.
@@ -251,8 +293,8 @@ func seatbeltProfile(p Policy, dir string) (profile string, params []string) {
 	return b.String(), params
 }
 
-func seatbeltArgv(p Policy, dir string, argv []string) []string {
-	profile, params := seatbeltProfile(p, dir)
+func seatbeltArgv(p Policy, dir string, argv []string, proxyPort int) []string {
+	profile, params := seatbeltProfile(p, dir, proxyPort)
 	out := []string{seatbeltPath, "-p", profile}
 	for _, d := range params {
 		out = append(out, "-D", d)
@@ -260,7 +302,16 @@ func seatbeltArgv(p Policy, dir string, argv []string) []string {
 	return append(append(out, "--"), argv...)
 }
 
-func bwrapArgv(bwrap string, p Policy, dir string, argv []string) []string {
+// bridgeScript starts socat as the proxy inside the sandbox's network
+// namespace, waits until it listens, and runs the command. $1 is socat,
+// $2 the proxy's Unix socket; the command follows.
+const bridgeScript = `socat=$1 sock=$2; shift 2
+"$socat" TCP-LISTEN:%[1]d,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:"$sock" </dev/null >/dev/null 2>&1 &
+i=0
+while [ $i -lt 200 ] && ! "$socat" -u OPEN:/dev/null TCP:127.0.0.1:%[1]d 2>/dev/null; do i=$((i+1)); sleep 0.01; done
+exec "$@"`
+
+func bwrapArgv(bwrap string, p Policy, dir string, argv []string, br *bridge) []string {
 	out := []string{bwrap, "--new-session", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"}
 	workspace, temp := roots(p, dir)
 	if len(temp) == 0 {
@@ -277,6 +328,12 @@ func bwrapArgv(bwrap string, p Policy, dir string, argv []string) []string {
 	}
 	if !p.Network {
 		out = append(out, "--unshare-net")
+	}
+	if br != nil && !p.Network {
+		// A PID namespace ends the bridge with the command.
+		out = append(out, "--unshare-pid", "--bind", br.sock, br.sock, "--chdir", dir, "--",
+			"/bin/sh", "-c", fmt.Sprintf(bridgeScript, proxyPort), "keel-sandbox", br.socat, br.sock)
+		return append(out, argv...)
 	}
 	out = append(out, "--chdir", dir, "--")
 	return append(out, argv...)
