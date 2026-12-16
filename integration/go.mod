@@ -27,6 +27,7 @@ require (
 	github.com/luminyra/fp v0.3.0 // indirect
 	github.com/luminyra/memo v0.6.0 // indirect
 	github.com/luminyra/resil v0.6.1 // indirect
+	github.com/luminyra/toll v0.4.0 // indirect
 	github.com/luminyra/trans/sse v0.3.0 // indirect
 	github.com/luminyra/veto v0.3.1 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect

@@ -12,7 +12,9 @@ keel is a runtime for coding agents, written in Go: the loop that sends a conver
 - **Durable sessions.** Every message, queued input, tool start, result, approval and decision is appended to the log before anyone sees it, in JSON Lines files or in PostgreSQL, MySQL or SQLite. Reopen a session after a crash and `Resume` reruns safe calls, reports interrupted ones to the model as having an unknown outcome, and answers what was left unanswered.
 - **Permissions you can read.** Deny, ask and allow rules such as `Bash(npm run *)`, `Edit(src/**)` and `WebFetch(domain:go.dev)`; modes `default`, `acceptEdits`, `plan`, `dontAsk` and `bypassPermissions`; read-only work inside the project runs freely. Approvals can be answered at once or later, from another process, through an `Approver`.
 - **Any model, mid-conversation.** Requests are built in the [loom](https://github.com/luminyra/loom) IR, so Anthropic, OpenAI (Chat Completions and Responses), Gemini and compatible APIs work, and a session can switch between them. Retries, prompt-cache breakpoints, tool-call ID cleanup and dropped foreign thinking are handled for you.
-- **Coding tools.** Read, Write, Edit (exact or whitespace-tolerant, line endings preserved), Glob, Grep, Bash with background jobs, WebFetch, Skill and Task for subagents, plus every tool of your MCP servers.
+- **Coding tools.** Read, Write, Edit (exact or whitespace-tolerant, line endings preserved), apply_patch for GPT models, Glob, Grep, Bash with background jobs, WebFetch, TodoWrite for a task list, Skill and Task for subagents, plus every tool of your MCP servers.
+- **Undo.** File changes are checkpointed; rewinding a prompt restores the files and continues from a copy of the conversation before it.
+- **Cost limits.** With a [toll](https://github.com/luminyra/toll) price catalog, every request, run and session has a cost, and a run stops at its budget, subagents included.
 - **Sandboxed shell.** Commands can run under Seatbelt on macOS or bubblewrap on Linux: read anywhere, write only to the workspace, and reach no network, only the domains a filtering proxy lets through, or all of it. When the sandbox blocks something the task needs, the model can ask to run that one command outside, and a person decides.
 - **Long sessions.** When the window fills, the session compacts into a structured summary (goal, constraints, progress, decisions, files, next steps) and keeps the recent turns verbatim. The log keeps everything.
 - **Steer as it works.** Input sent during a run is stored, then taken between turns; follow-ups wait until the model is done. Hooks see prompts, requests, tool calls and the end of every run.
@@ -38,7 +40,7 @@ go get github.com/luminyra/keel
 go install github.com/luminyra/keel/cmd/keel@latest
 ```
 
-keel requires Go 1.27 or later. The root package and its subpackages depend on the standard library and on [loom](https://github.com/luminyra/loom), [trans](https://github.com/luminyra/trans) (`trans/sse`), [cask](https://github.com/luminyra/cask) (for `sqlstore` only) and [codec](https://github.com/luminyra/codec) (`codec/toml`, for the command only). keel brings no database driver; `sqlstore` uses the one your program registers.
+keel requires Go 1.27 or later. The root package and its subpackages depend on the standard library and on [loom](https://github.com/luminyra/loom), [trans](https://github.com/luminyra/trans) (`trans/sse`), [toll](https://github.com/luminyra/toll), [cask](https://github.com/luminyra/cask) (for `sqlstore` only) and [codec](https://github.com/luminyra/codec) (`codec/toml`, for the command only). keel brings no database driver; `sqlstore` uses the one your program registers.
 
 ## Getting started
 
@@ -95,7 +97,7 @@ keel rpc                          # JSON Lines protocol on stdin/stdout
 keel sessions                     # this project's sessions
 ```
 
-In a conversation, keel asks before running anything that is not read-only work inside the project: answer `y` once, `a` to always allow the suggested rule for this session, `n` to deny, or type why not, and the model reads it. `/help` lists the commands (`/model`, `/mode`, `/compact`, `/new`, `/sessions`, `/resume`, …).
+In a conversation, keel asks before running anything that is not read-only work inside the project: answer `y` once, `a` to always allow the suggested rule for this session, `n` to deny, or type why not, and the model reads it. `/help` lists the commands (`/model`, `/mode`, `/compact`, `/cost`, `/todos`, `/undo`, `/new`, `/sessions`, `/resume`, …). `/undo` restores the files the last prompt changed and continues in a copy of the conversation from before it.
 
 With `-p`, calls that need approval are denied, unless `--approve pending` leaves them waiting: keel exits with status 3, and `keel --resume <id>` asks about them later. Other exit statuses: 0 done, 1 failed, 2 usage, 4 out of turns, 130 interrupted.
 
@@ -104,6 +106,15 @@ Configuration lives in `~/.keel/config.toml` and, once you trust a project with 
 ```toml
 model = "claude-sonnet-5-5"      # or "openai/gpt-5", "deepseek/deepseek-chat", a [models] key
 reasoning = "medium"
+max_cost = "2.50"                # dollars per run; needs prices
+apply_patch = true               # offer apply_patch; by default only to OpenAI models
+prices_file = "model_prices_and_context_window.json"  # LiteLLM's price list, relative to ~/.keel
+
+[prices."claude-sonnet-5-5"]     # dollars per million tokens; overrides prices_file
+input = "3"
+output = "15"
+cache_read = "0.3"
+cache_write = "3.75"
 
 [permissions]
 mode = "default"                 # acceptEdits, plan, dontAsk, bypassPermissions
@@ -283,6 +294,36 @@ agent.Store = store
 
 Each entry is a row keyed by session and sequence number, with its JSON in a text column; an append is one transaction, and it joins a transaction already in `ctx`. `List` returns the sessions with titles, newest first. Like the file store, it expects one writer per session at a time.
 
+### Keep a task list
+
+`tools.TodoWrite()` lets the model keep a list of what it plans, does and has done. The list is the details of its last call, so it survives restarts; `tools.Todos(s.Entries())` reads it back for display.
+
+### Undo file changes
+
+```go
+cp := tools.NewCheckpoints(filepath.Join(home, ".myagent", "checkpoints"))
+fileTools := tools.Files(tools.Options{Dir: dir, Checkpoints: cp})
+
+// Later: undo the last prompt.
+next, report, err := cp.Rewind(ctx, s, newID, false)
+```
+
+With checkpoints, Write, Edit and apply_patch store each file's content before and after they change it, named by its SHA-256, and list the change in the result's details. `Rewind` restores the files the last prompt changed and forks the session to before that prompt; the original session stays as it was. If a file changed since, by a person or a shell command, nothing happens and the error is `tools.ErrConflict`, unless forced. `Changes` and `Restore` work on any range of entries. Changes made by shell commands are not recorded.
+
+### Edit with patches
+
+`tools.ApplyPatch(o)` takes Codex's patch format, which GPT models are trained on: add, delete, update and rename any number of files in one call. Every file is computed before any is written, so a patch that does not apply changes nothing. Hunks match exactly, then ignoring trailing or surrounding whitespace, then typographic punctuation; context lines keep the file's own text.
+
+### Limit spending
+
+```go
+catalog, err := toll.NewCatalog(entries) // or toll.ImportLiteLLM
+agent.Prices = catalog
+agent.MaxCost = 2 * toll.Dollar
+```
+
+Each assistant message and compaction records its cost, `Outcome.Cost` and the `turn.completed` and `run.completed` events report the run's cost, and `Session.Cost` the session's. A run that reaches `MaxCost` ends with `StatusLimit` before its next request; a subagent gets what is left of its parent's budget and charges its cost to the parent's run. Without prices, costs are zero.
+
 ### Compact and fork
 
 ```go
@@ -329,7 +370,9 @@ Requests are assembled for the model in use: results are placed right after thei
 | Sessions | `Session`, `Input`, `Run`, `Outcome`, `Status`, `Submit`, `Resume`, `Resolve`, `Abort`, `Compact`, `SetModel`, `Subscribe`, `Pending`, `Queue`, `Queued`, `Entries`, `Messages`, `ErrBusy`, `ErrNotPending` |
 | Models | `Model`, `ModelInfo`, `IsContextOverflow`; `model.Provider`, `model.New`, `model.Anthropic`, `model.OpenAI`, `model.OpenAIResponses`, `model.Gemini`, `model.Compatible`, `model.Lookup` |
 | Tools | `Tool`, `ToolSpec`, `Func`, `Call`, `Result`, `Text`, `Errorf`, `Scoper`, `Scope`, `State`, `TaskTool`, `Subagent`, `GeneralPurpose` |
-| Coding tools | `tools.Files`, `tools.Shell`, `tools.WebFetch`, `tools.Read`, `tools.Write`, `tools.Edit`, `tools.Glob`, `tools.Grep`, `tools.Bash` |
+| Coding tools | `tools.Files`, `tools.Shell`, `tools.WebFetch`, `tools.Read`, `tools.Write`, `tools.Edit`, `tools.ApplyPatch`, `tools.Glob`, `tools.Grep`, `tools.Bash`, `tools.TodoWrite`, `tools.Todos` |
+| Undo | `tools.Checkpoints`, `tools.NewCheckpoints`, `tools.FileChange`, `tools.Changes`, `Checkpoints.Restore`, `Checkpoints.Rewind`, `tools.LastPrompt`, `tools.ErrConflict` |
+| Cost | `Agent.Prices`, `Agent.MaxCost`, `Message.Cost`, `Outcome.Cost`, `Session.Cost` |
 | Permissions | `Policy`, `Mode`, `Rule`, `ParseRule`, `Effect`, `Approver`, `ApproverFunc`, `ApprovalRequest`, `Approval`, `Decision`, `ErrPending`, `Glob` |
 | Hooks | `Hooks`, `ToolVerdict` |
 | Log | `Store`, `Lister`, `FileStore`, `MemoryStore`, `Entry`, `EntryKind`, `Message`, `ToolResult`, `Compaction`, `Title`, `ValidSessionID`; `sqlstore.New`, `sqlstore.Config`, `sqlstore.Store` |

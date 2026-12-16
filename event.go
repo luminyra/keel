@@ -4,6 +4,7 @@ import (
 	"encoding/json/jsontext"
 
 	"github.com/luminyra/loom"
+	"github.com/luminyra/toll"
 )
 
 // EventType names an [Event].
@@ -64,7 +65,10 @@ type Event struct {
 	Compaction *Compaction `json:"compaction,omitzero"`
 	// Usage is the total usage of the run, on run.completed and
 	// turn.completed.
-	Usage   *loom.Usage `json:"usage,omitzero"`
+	Usage *loom.Usage `json:"usage,omitzero"`
+	// Cost is the cost of the run so far, on turn.completed and
+	// run.completed, when the agent has prices.
+	Cost    toll.Amount `json:"cost,omitzero"`
 	Outcome *Outcome    `json:"outcome,omitzero"`
 }
 
@@ -105,6 +109,9 @@ type Outcome struct {
 	Turns int `json:"turns,omitzero"`
 	// Usage sums the token usage of the run's requests.
 	Usage loom.Usage `json:"usage,omitzero"`
+	// Cost is what the run's requests cost, its subagents' included, when
+	// the agent has prices.
+	Cost toll.Amount `json:"cost,omitzero"`
 	// Pending lists the approvals a waiting run waits for.
 	Pending []string `json:"pending,omitzero"`
 }

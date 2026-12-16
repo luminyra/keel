@@ -33,6 +33,8 @@ type WriteDetails struct {
 	Path    string `json:"path"`
 	Bytes   int    `json:"bytes"`
 	Created bool   `json:"created,omitzero"`
+	// Changes is the change, when the tool keeps checkpoints.
+	Changes []FileChange `json:"changes,omitzero"`
 }
 
 type writeTool struct{ o Options }
@@ -94,6 +96,16 @@ func (t *writeTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 		}
 		mode = info.Mode().Perm()
 	}
+	var before []byte
+	if !created && t.o.Checkpoints != nil {
+		if before, err = os.ReadFile(p); err != nil {
+			return keel.Result{}, err
+		}
+	}
+	changes, err := t.o.Checkpoints.record(p, before, []byte(a.Content))
+	if err != nil {
+		return keel.Result{}, err
+	}
 	if err := writeAtomic(p, []byte(a.Content), mode); err != nil {
 		return keel.Result{}, err
 	}
@@ -106,6 +118,6 @@ func (t *writeTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 	}
 	return keel.Result{
 		Content: keel.Text(fmt.Sprintf("%s %s (%d bytes).", verb, p, len(a.Content))).Content,
-		Details: WriteDetails{Path: p, Bytes: len(a.Content), Created: created},
+		Details: WriteDetails{Path: p, Bytes: len(a.Content), Created: created, Changes: changes},
 	}, nil
 }

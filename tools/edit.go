@@ -46,6 +46,8 @@ type EditDetails struct {
 	Fuzzy bool `json:"fuzzy,omitzero"`
 	// Diff is a unified diff of the change.
 	Diff string `json:"diff"`
+	// Changes is the change, when the tool keeps checkpoints.
+	Changes []FileChange `json:"changes,omitzero"`
 }
 
 type editTool struct{ o Options }
@@ -137,6 +139,10 @@ func (t *editTool) Run(_ context.Context, call *keel.Call) (keel.Result, error) 
 	if hasBOM {
 		out = bom + out
 	}
+	changes, err := t.o.Checkpoints.record(p, raw, []byte(out))
+	if err != nil {
+		return keel.Result{}, err
+	}
 	if err := writeAtomic(p, []byte(out), info.Mode().Perm()); err != nil {
 		return keel.Result{}, err
 	}
@@ -159,7 +165,7 @@ func (t *editTool) Run(_ context.Context, call *keel.Call) (keel.Result, error) 
 	b.WriteString(cutDiff(diff, 4000))
 	return keel.Result{
 		Content: keel.Text(b.String()).Content,
-		Details: EditDetails{Path: p, Replacements: n, Fuzzy: fuzzy, Diff: diff},
+		Details: EditDetails{Path: p, Replacements: n, Fuzzy: fuzzy, Diff: diff, Changes: changes},
 	}, nil
 }
 

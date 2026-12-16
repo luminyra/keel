@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -10,6 +11,8 @@ import (
 	"sync"
 
 	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/tools"
+	"github.com/luminyra/loom"
 )
 
 // approvalAsk is an approval the run goroutine waits for the user to answer.
@@ -101,7 +104,7 @@ func (a *app) repl(first string) int {
 				case keel.StatusFailed:
 					fmt.Fprintf(a.stdout, "! %s\n", out.Error)
 				case keel.StatusLimit:
-					fmt.Fprintln(a.stdout, "· stopped at the turn limit; say \"go on\" to continue")
+					fmt.Fprintf(a.stdout, "· %s; say \"go on\" to continue\n", orDefault(out.Error, "stopped at the turn limit"))
 				case keel.StatusAborted:
 					fmt.Fprintln(a.stdout, "· interrupted")
 				}
@@ -235,6 +238,15 @@ func answerChoices(suggest string) string {
 	return "[y]es  [a]lways (" + suggest + ")  [n]o, or say what to do instead"
 }
 
+func addTokens(a *loom.Usage, b loom.Usage) {
+	a.Input += b.Input
+	a.CacheRead += b.CacheRead
+	a.CacheWrite5m += b.CacheWrite5m
+	a.CacheWrite1h += b.CacheWrite1h
+	a.Output += b.Output
+	a.Reasoning += b.Reasoning
+}
+
 func parseAnswer(l string) keel.Decision {
 	switch strings.ToLower(strings.TrimSpace(l)) {
 	case "y", "yes":
@@ -252,6 +264,10 @@ const replHelp = `Commands:
   /model [name]         show or switch the model
   /mode [mode]          show or set the permission mode
   /compact [focus]      summarize the conversation now
+  /cost                 tokens and cost of this session
+  /todos                the task list
+  /undo [force]         undo the last prompt: restore the files it changed
+                        and continue in a copy of the conversation before it
   /new                  start a new session
   /sessions             list this project's sessions
   /resume <id>          switch to another session
@@ -271,6 +287,38 @@ func (a *app) command(sess *keel.Session, line string) (next *keel.Session, quit
 		fmt.Fprintln(a.stdout, replHelp)
 	case "session":
 		fmt.Fprintln(a.stdout, sess.ID())
+	case "todos":
+		printTodos(a.stdout, tools.Todos(sess.Entries()))
+	case "undo":
+		_, prompt := tools.LastPrompt(sess.Entries())
+		ns, rep, err := a.checkpoints.Rewind(a.ctx, sess, newSessionID(), arg == "force")
+		if errors.Is(err, tools.ErrConflict) {
+			for _, c := range rep.Conflicts {
+				fmt.Fprintf(a.stdout, "! %s changed since the agent last edited it\n", c)
+			}
+			fmt.Fprintln(a.stdout, "! nothing was undone; /undo force overwrites those changes")
+			return nil, false
+		}
+		if err != nil {
+			fmt.Fprintf(a.stdout, "! %v\n", err)
+			return nil, false
+		}
+		fmt.Fprintf(a.stdout, "· restored %d file(s), removed %d; session %s continues from before:\n  %s\n",
+			len(rep.Restored), len(rep.Removed), ns.ID(), prompt)
+		fmt.Fprintln(a.stdout, "· edits made by shell commands are not undone")
+		return ns, false
+	case "cost":
+		var u loom.Usage
+		for _, e := range sess.Entries() {
+			if e.Kind == keel.KindMessage && e.Message != nil {
+				addTokens(&u, e.Message.Usage)
+			}
+		}
+		fmt.Fprintf(a.stdout, "· %d input, %d cached, %d output tokens", u.Input+u.CacheWrite5m+u.CacheWrite1h, u.CacheRead, u.Output)
+		if a.agent.Prices != nil {
+			fmt.Fprintf(a.stdout, " · $%s", sess.Cost())
+		}
+		fmt.Fprintln(a.stdout)
 	case "model":
 		if arg == "" {
 			fmt.Fprintln(a.stdout, sess.Model().Info().Name)

@@ -9,9 +9,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/luminyra/loom"
+	"github.com/luminyra/toll"
 )
 
 // Session is one conversation of an agent, backed by its log in the store.
@@ -92,6 +94,7 @@ func (in Input) message() *Message {
 // or the run waits, is aborted, or fails.
 type Run struct {
 	ID      string
+	cost    atomic.Int64 // toll.Amount spent so far
 	done    chan struct{}
 	outcome Outcome
 	ctx     context.Context
@@ -305,6 +308,49 @@ func (s *Session) takeQueue(ctx context.Context) (*Run, error) {
 		return endedRun("", Outcome{Status: StatusWaiting, Pending: approvalIDs(s.Pending())}), nil
 	}
 	return r, nil
+}
+
+// Cost returns what the session's requests have cost so far, summed from
+// its log; subagents' sessions count on their own.
+func (s *Session) Cost() toll.Amount {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var total toll.Amount
+	for _, e := range s.entries {
+		switch {
+		case e.Kind == KindMessage && e.Message != nil:
+			total += e.Message.Cost
+		case e.Kind == KindCompaction && e.Compaction != nil:
+			total += e.Compaction.Cost
+		}
+	}
+	return total
+}
+
+// addRunCost charges cost to the current run, as subagents do.
+func (s *Session) addRunCost(cost toll.Amount) {
+	s.mu.Lock()
+	r := s.run
+	s.mu.Unlock()
+	if r != nil {
+		r.cost.Add(int64(cost))
+	}
+}
+
+// remainingCost returns what the current run may still spend, or zero
+// when it has no limit.
+func (s *Session) remainingCost() toll.Amount {
+	limit := s.agent.MaxCost
+	if limit <= 0 {
+		return 0
+	}
+	s.mu.Lock()
+	r := s.run
+	s.mu.Unlock()
+	if r == nil {
+		return limit
+	}
+	return max(toll.Nano, limit-toll.Amount(r.cost.Load()))
 }
 
 // Queue returns the inputs waiting to be taken in, oldest first.
@@ -540,7 +586,7 @@ func (s *Session) loop(r *Run, input *Message) {
 	defer r.cancel()
 	rs := &runState{run: r, ctx: ctx}
 	out := s.drive(rs, input)
-	out.Turns, out.Usage = rs.turn, rs.usage
+	out.Turns, out.Usage, out.Cost = rs.turn, rs.usage, toll.Amount(r.cost.Load())
 	if out.Text == "" {
 		out.Text = rs.text
 	}
@@ -555,7 +601,7 @@ func (s *Session) loop(r *Run, input *Message) {
 		next, s.queue = s.queue, nil
 	}
 	s.mu.Unlock()
-	s.emit(Event{Type: EventRunCompleted, Run: r.ID, Outcome: &out, Usage: &out.Usage})
+	s.emit(Event{Type: EventRunCompleted, Run: r.ID, Outcome: &out, Usage: &out.Usage, Cost: out.Cost})
 	close(r.done)
 	// Input queued after the last chance to take it in starts a new run.
 	if len(next) > 0 {
@@ -654,6 +700,9 @@ func (s *Session) drive(rs *runState, input *Message) Outcome {
 		if s.agent.MaxTurns > 0 && rs.turn >= s.agent.MaxTurns {
 			return Outcome{Status: StatusLimit}
 		}
+		if limit := s.agent.MaxCost; limit > 0 && toll.Amount(rs.run.cost.Load()) >= limit {
+			return Outcome{Status: StatusLimit, Error: "the run reached its cost limit of $" + limit.String()}
+		}
 		if err := s.autoCompact(ctx, rs); err != nil {
 			s.emit(Event{Type: EventError, Run: rs.run.ID, Text: "compaction failed: " + err.Error()})
 		}
@@ -723,7 +772,8 @@ func (s *Session) request(rs *runState) (*Message, error) {
 		return nil, err
 	}
 	m := &Message{Role: Assistant, Parts: resp.Parts, Model: info.Name, Dialect: info.Dialect,
-		Usage: resp.Usage, Stop: resp.Stop.String()}
+		Usage: resp.Usage, Cost: s.agent.price(info.Name, resp.Usage), Stop: resp.Stop.String()}
+	rs.run.cost.Add(int64(m.Cost))
 	if resp.Stop == 0 {
 		m.Stop = ""
 	}
@@ -733,7 +783,7 @@ func (s *Session) request(rs *runState) (*Message, error) {
 	}
 	s.emit(Event{Type: EventMessage, Run: rs.run.ID, Turn: rs.turn, Message: m})
 	u := rs.usage
-	s.emit(Event{Type: EventTurnCompleted, Run: rs.run.ID, Turn: rs.turn, Usage: &u})
+	s.emit(Event{Type: EventTurnCompleted, Run: rs.run.ID, Turn: rs.turn, Usage: &u, Cost: toll.Amount(rs.run.cost.Load())})
 	return m, nil
 }
 

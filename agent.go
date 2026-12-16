@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/luminyra/toll"
 	"log/slog"
 	"time"
 
@@ -47,6 +48,13 @@ type Agent struct {
 	Reasoning *loom.Reasoning
 	// Compaction tunes automatic compaction.
 	Compaction CompactionConfig
+	// Prices prices each request by model name, for [Message.Cost],
+	// [Outcome.Cost] and MaxCost. Nil leaves costs at zero.
+	Prices *toll.Catalog
+	// MaxCost limits what one run may spend, its subagents included. A run
+	// that reaches it ends with StatusLimit before its next request. Zero
+	// is unlimited; it needs Prices.
+	MaxCost toll.Amount
 	// Logger receives diagnostics. Nil discards them.
 	Logger *slog.Logger
 }
@@ -91,6 +99,30 @@ var (
 	// already decided approval.
 	ErrNotPending = errors.New("keel: no such pending approval")
 )
+
+// price returns the cost of a request of model with usage u, or zero when
+// the model has no price.
+func (a *Agent) price(model string, u loom.Usage) toll.Amount {
+	if a.Prices == nil || u.IsZero() {
+		return 0
+	}
+	p, ok := a.Prices.Lookup(model, time.Now())
+	if !ok {
+		return 0
+	}
+	b, err := p.Charge(toll.Usage{
+		toll.InputTokens:        u.Input,
+		toll.CacheReadTokens:    u.CacheRead,
+		toll.CacheWrite5mTokens: u.CacheWrite5m,
+		toll.CacheWrite1hTokens: u.CacheWrite1h,
+		toll.OutputTokens:       u.Output,
+		toll.ReasoningTokens:    u.Reasoning,
+	}, "")
+	if err != nil {
+		return 0
+	}
+	return b.Total
+}
 
 func (a *Agent) logger() *slog.Logger {
 	if a.Logger == nil {

@@ -6,6 +6,24 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-16
+
+Released as `v0.3.0`.
+
+### Added
+
+- Costs and budgets with toll: `Agent.Prices` and `Agent.MaxCost`, `Message.Cost`, `Compaction.Usage` and `Compaction.Cost`, `Outcome.Cost`, `Event.Cost` and `Session.Cost`. Subagents get the rest of their parent's budget and charge their cost to the parent's run; `TaskDetails.Cost`.
+- `tools.TodoWrite` and `tools.Todos`: a task list the model keeps, stored in the log.
+- `tools.ApplyPatch`: Codex's patch format, applied all or nothing, with tolerant matching.
+- File checkpoints: `tools.Checkpoints` stores contents by SHA-256; Write, Edit and apply_patch list their `FileChange`s in their details; `Changes`, `Restore` (refusing to overwrite files changed since, `ErrConflict`), `LastPrompt` and `Rewind`, which restores a prompt's files and forks the session before it.
+- Live tests against real APIs and Ollama, behind `KEEL_LIVE`.
+- Command `keel`: `prices`, `prices_file`, `max_cost` and `--max-cost`, `apply_patch`; `/cost`, `/todos` and `/undo`; the task list is drawn as it changes; RPC `rewind` and the task list and cost in `state`; print mode reports the cost.
+
+### Changed
+
+- `Call.Decode` errors name the argument at fault and list the tool's arguments, without Go type names, so smaller models can correct their calls.
+- apply_patch also accepts the patch as `patch` or `command`, as some models send it.
+
 ## [0.2.0] - 2026-12-16
 
 Released as `v0.2.0`.

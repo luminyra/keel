@@ -6,6 +6,7 @@ require (
 	github.com/luminyra/cask v0.5.0
 	github.com/luminyra/codec v0.5.0
 	github.com/luminyra/loom v0.3.0
+	github.com/luminyra/toll v0.4.0
 	github.com/luminyra/trans/sse v0.3.0
 )
 

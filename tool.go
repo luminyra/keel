@@ -6,6 +6,8 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"reflect"
+	"strings"
 	"sync"
 
 	"github.com/luminyra/loom"
@@ -94,7 +96,7 @@ func (c *Call) Decode(v any) error {
 		args = jsontext.Value("{}")
 	}
 	if err := json.Unmarshal(args, v, json.RejectUnknownMembers(true)); err != nil {
-		return fmt.Errorf("invalid arguments: %w", err)
+		return argsError(err, v)
 	}
 	if val, ok := v.(interface{ Validate() error }); ok {
 		if err := val.Validate(); err != nil {
@@ -162,3 +164,96 @@ func (s *State) LoadOrStore(key, value any) (actual any, loaded bool) {
 // ErrToolNotFound is the error result of a call to a tool the agent does
 // not have.
 var ErrToolNotFound = errors.New("keel: no such tool")
+
+// argsError rewrites a decoding error in terms the model can act on: the
+// argument at fault and the arguments the tool takes, never Go type names.
+func argsError(err error, v any) error {
+	serr, ok := errors.AsType[*json.SemanticError](err)
+	if !ok {
+		if _, ok := errors.AsType[*jsontext.SyntacticError](err); ok {
+			return errors.New("invalid arguments: the arguments are not valid JSON")
+		}
+		return fmt.Errorf("invalid arguments: %w", err)
+	}
+	names := argNames(v)
+	known := ""
+	if len(names) > 0 {
+		known = "; the arguments are: " + strings.Join(names, ", ")
+	}
+	name := serr.JSONPointer.LastToken()
+	switch {
+	case errors.Is(serr.Err, json.ErrUnknownName):
+		return fmt.Errorf("invalid arguments: unknown argument %q%s", name, known)
+	case serr.JSONPointer == "":
+		return errors.New("invalid arguments: the arguments must be a JSON object" + known)
+	case serr.JSONKind != 0 && serr.GoType != nil:
+		return fmt.Errorf("invalid arguments: argument %q must be %s, not %s", string(serr.JSONPointer)[1:], kindName(serr.GoType), jsonKindName(serr.JSONKind))
+	}
+	return fmt.Errorf("invalid arguments: argument %q is invalid", string(serr.JSONPointer)[1:])
+}
+
+// argNames lists the JSON member names of the struct v points to.
+func argNames(v any) []string {
+	t := reflect.TypeOf(v)
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t == nil || t.Kind() != reflect.Struct {
+		return nil
+	}
+	var names []string
+	for f := range t.Fields() {
+		if !f.IsExported() {
+			continue
+		}
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		switch name {
+		case "-":
+			continue
+		case "":
+			name = f.Name
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
+func kindName(t reflect.Type) string {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.String:
+		return "a string"
+	case reflect.Bool:
+		return "a boolean"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return "an integer"
+	case reflect.Float32, reflect.Float64:
+		return "a number"
+	case reflect.Slice, reflect.Array:
+		return "an array"
+	case reflect.Map, reflect.Struct:
+		return "an object"
+	}
+	return "a valid value"
+}
+
+func jsonKindName(k jsontext.Kind) string {
+	switch k {
+	case 'n':
+		return "null"
+	case 'f', 't':
+		return "a boolean"
+	case '"':
+		return "a string"
+	case '0':
+		return "a number"
+	case '{':
+		return "an object"
+	case '[':
+		return "an array"
+	}
+	return "something else"
+}

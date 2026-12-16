@@ -162,7 +162,9 @@ func (s *Session) compact(ctx context.Context, run, focus string) error {
 	if strings.TrimSpace(text.String()) == "" {
 		return errors.New("keel: compaction: empty summary")
 	}
-	c := &Compaction{Summary: strings.TrimSpace(text.String()), Tokens: estimate(entries)}
+	c := &Compaction{Summary: strings.TrimSpace(text.String()), Tokens: estimate(entries),
+		Usage: resp.Usage, Cost: s.agent.price(info.Name, resp.Usage)}
+	s.addRunCost(c.Cost)
 	if keep < len(rest) {
 		c.Keep = rest[keep].ID
 	}

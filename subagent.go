@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/luminyra/loom"
+	"github.com/luminyra/toll"
 )
 
 // Subagent is an agent the model can hand a task to with the Task tool. It
@@ -96,10 +97,11 @@ type taskArgs struct {
 
 // TaskDetails is the Details of a Task result.
 type TaskDetails struct {
-	Session string     `json:"session"`
-	Status  Status     `json:"status"`
-	Turns   int        `json:"turns"`
-	Usage   loom.Usage `json:"usage"`
+	Session string      `json:"session"`
+	Status  Status      `json:"status"`
+	Turns   int         `json:"turns"`
+	Usage   loom.Usage  `json:"usage"`
+	Cost    toll.Amount `json:"cost,omitzero"`
 }
 
 func (t *taskTool) Run(ctx context.Context, call *Call) (Result, error) {
@@ -136,6 +138,7 @@ func (t *taskTool) Run(ctx context.Context, call *Call) (Result, error) {
 		child.Model = parent.Model()
 	}
 	child.Resolve = nil
+	child.MaxCost = parent.remainingCost()
 	if def.MaxTurns > 0 {
 		child.MaxTurns = def.MaxTurns
 	}
@@ -181,7 +184,8 @@ func (t *taskTool) Run(ctx context.Context, call *Call) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	details := TaskDetails{Session: id, Status: out.Status, Turns: out.Turns, Usage: out.Usage}
+	parent.addRunCost(out.Cost)
+	details := TaskDetails{Session: id, Status: out.Status, Turns: out.Turns, Usage: out.Usage, Cost: out.Cost}
 	text := out.Text
 	switch out.Status {
 	case StatusDone:

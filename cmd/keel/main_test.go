@@ -371,6 +371,7 @@ func TestRPC(t *testing.T) {
 		`{"id":"7","type":"set_mode","mode":"x"}`, `{"id":"8","type":"set_model","model":"zzz"}`, `{"id":"9","type":"bogus"}`,
 		`{"id":"10","type":""}`, `not json`, `{"id":"11","type":"resume"}`, `{"id":"12","type":"abort"}`,
 		`{"id":"13","type":"compact"}`, `{"id":"14","type":"open"}`, `{"id":"15","type":"open","session":"r1"}`,
+		`{"id":"16","type":"rewind"}`, `{"id":"17","type":"rewind"}`,
 	} {
 		send(cmd)
 		if cmd == "not json" {
@@ -384,7 +385,10 @@ func TestRPC(t *testing.T) {
 		}
 		_ = json.Unmarshal([]byte(cmd), &c)
 		r := next(isResp(c.ID))
-		wantOK := map[string]bool{"4": true, "5": true, "6": true, "11": true, "12": true, "14": true, "15": true}[c.ID]
+		wantOK := map[string]bool{"4": true, "5": true, "6": true, "11": true, "12": true, "14": true, "15": true, "16": true}[c.ID]
+		if c.ID == "16" && fmt.Sprint(r["data"].(map[string]any)["prompt"]) != "touch it" {
+			t.Errorf("rewind = %v", r)
+		}
 		if (r["ok"] == true) != wantOK {
 			t.Errorf("command %s: %v", cmd, r)
 		}
@@ -673,5 +677,53 @@ func TestSandboxConfig(t *testing.T) {
 	}
 	if answerChoices("") == answerChoices("Bash(ls *)") || strings.Contains(answerChoices(""), "always") {
 		t.Error("answer choices")
+	}
+}
+
+func TestUndoTodosAndCost(t *testing.T) {
+	e := newEnv(t,
+		turn{calls: [][2]string{
+			{"TodoWrite", `{"todos":[{"content":"Write f","status":"in_progress"},{"content":"Check f","status":"pending"}]}`},
+			{"Write", `{"file_path":"f.txt","content":"new"}`},
+		}},
+		turn{text: "wrote it"},
+		turn{calls: [][2]string{{"TodoWrite", `{"todos":[]}`}}},
+	)
+	cfg := `
+max_cost = "10"
+apply_patch = true
+
+[prices."claude-*"]
+input = "3"
+output = "15"
+`
+	if err := os.WriteFile(filepath.Join(e.home, "config.toml"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input := strings.Join([]string{"write f", "/todos", "/cost", "/undo", "/todos", "/undo"}, "\n") + "\n"
+	code, out, errs := e.run(input, "--mode", "acceptEdits")
+	if code != 0 {
+		t.Fatalf("code %d %s", code, errs)
+	}
+	for _, want := range []string{"◐ Write f", "☐ Check f", "· 100 input, 0 cached, 14 output tokens · $0.00051",
+		"restored 0 file(s), removed 1", "  write f", "(no tasks)", "nothing to rewind"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(e.dir, "f.txt")); !os.IsNotExist(err) {
+		t.Error("f.txt not removed by /undo")
+	}
+	if !strings.Contains(fmt.Sprint(e.fake.requests()[0]["tools"]), "apply_patch") {
+		t.Error("apply_patch not offered")
+	}
+
+	// Print mode reports the cost; a tiny limit stops the run.
+	code, _, errs = e.run("", "--max-cost", "0.0000001", "-p", "again")
+	if code != exitLimit || !strings.Contains(errs, "cost limit of $0.0000001") {
+		t.Fatalf("max cost: code %d %s", code, errs)
+	}
+	if code, _, _ := e.run("", "--max-cost", "abc", "-p", "x"); code == 0 {
+		t.Error("bad max cost accepted")
 	}
 }

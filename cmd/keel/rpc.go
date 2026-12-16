@@ -7,10 +7,13 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/tools"
 	"github.com/luminyra/loom"
+	"github.com/luminyra/toll"
 )
 
 // The RPC protocol: one JSON object per line in each direction.
@@ -28,6 +31,7 @@ import (
 //	{"id":"9","type":"entries"}
 //	{"id":"10","type":"sessions"}
 //	{"id":"11","type":"open","session":"…"}   // empty session: a new one
+//	{"id":"12","type":"rewind","force":false} // undo the last prompt's file changes; continue in a fork
 //
 // Every command gets one response line:
 //
@@ -52,6 +56,15 @@ type rpcCommand struct {
 	Model      string     `json:"model,omitzero"`
 	Mode       string     `json:"mode,omitzero"`
 	Session    string     `json:"session,omitzero"`
+	Force      bool       `json:"force,omitzero"`
+}
+
+// rpcRewind is the data of a rewind response.
+type rpcRewind struct {
+	Session string `json:"session"`
+	// Prompt is the text of the undone prompt, to edit and send again.
+	Prompt string `json:"prompt"`
+	tools.RestoreReport
 }
 
 type rpcImage struct {
@@ -79,6 +92,8 @@ type rpcState struct {
 	Busy    bool            `json:"busy"`
 	Pending []keel.Approval `json:"pending"`
 	Queued  []keel.Queued   `json:"queued"`
+	Cost    toll.Amount     `json:"cost"`
+	Todos   []tools.Todo    `json:"todos"`
 	Dir     string          `json:"dir"`
 }
 
@@ -118,7 +133,9 @@ func (a *app) rpc() int {
 			unsub()
 			sess = next
 			unsub = sess.Subscribe(func(e keel.Event) { write(rpcEvent{Type: "event", Event: e}) })
-			data = a.state(sess)
+			if data == nil {
+				data = a.state(sess)
+			}
 		}
 		resp := rpcResponse{Type: "response", ID: c.ID, OK: err == nil, Data: data}
 		if err != nil {
@@ -135,7 +152,7 @@ func (a *app) state(s *keel.Session) rpcState {
 	if mode == "" {
 		mode = keel.ModeDefault
 	}
-	return rpcState{Session: s.ID(), Model: s.Model().Info().Name, Mode: mode, Busy: s.Busy(), Pending: s.Pending(), Queued: s.Queue(), Dir: a.dir}
+	return rpcState{Session: s.ID(), Model: s.Model().Info().Name, Mode: mode, Busy: s.Busy(), Pending: s.Pending(), Queued: s.Queue(), Cost: s.Cost(), Todos: tools.Todos(s.Entries()), Dir: a.dir}
 }
 
 func runInfo(r *keel.Run) any {
@@ -198,6 +215,16 @@ func (a *app) rpcCommand(sess *keel.Session, c rpcCommand) (any, *keel.Session, 
 		}
 		next, err := a.agent.Open(a.ctx, id)
 		return nil, next, err
+	case "rewind":
+		_, prompt := tools.LastPrompt(sess.Entries())
+		next, rep, err := a.checkpoints.Rewind(a.ctx, sess, newSessionID(), c.Force)
+		if err != nil {
+			if errors.Is(err, tools.ErrConflict) {
+				err = fmt.Errorf("%w: %s", err, strings.Join(rep.Conflicts, ", "))
+			}
+			return nil, nil, err
+		}
+		return rpcRewind{Session: next.ID(), Prompt: prompt, RestoreReport: rep}, next, nil
 	case "":
 		return nil, nil, errors.New("command without type")
 	}

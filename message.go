@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/luminyra/loom"
+	"github.com/luminyra/toll"
 )
 
 // Role is the author of a [Message].
@@ -33,6 +34,8 @@ type Message struct {
 	// Usage is the token count of the request that produced an assistant
 	// message.
 	Usage loom.Usage `json:"usage,omitzero"`
+	// Cost is the price of that request, when the agent has prices.
+	Cost toll.Amount `json:"cost,omitzero"`
 	// Stop says why the model stopped, such as "end" or "tool use";
 	// "aborted" when the run was aborted while the model was answering.
 	Stop string `json:"stop,omitzero"`
@@ -325,6 +328,9 @@ type Compaction struct {
 	Keep string `json:"keep,omitzero"`
 	// Tokens is the estimated context size before compaction.
 	Tokens int64 `json:"tokens,omitzero"`
+	// Usage and Cost are those of the request that wrote the summary.
+	Usage loom.Usage  `json:"usage,omitzero"`
+	Cost  toll.Amount `json:"cost,omitzero"`
 }
 
 // CustomRecord is an application record stored with the session.

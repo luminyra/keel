@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/luminyra/keel/mcp"
 	"github.com/luminyra/keel/model"
 	"github.com/luminyra/loom"
+	"github.com/luminyra/toll"
 )
 
 // Config is the content of ~/.keel/config.toml, merged with a trusted
@@ -35,6 +37,18 @@ type Config struct {
 	Compaction  CompactionConfig          `toml:"compaction"`
 	// MaxTurns limits each run. Zero is unlimited.
 	MaxTurns int `toml:"max_turns"`
+	// MaxCost is the most one run may spend, in dollars, such as "2.50".
+	// It needs prices for the model.
+	MaxCost string `toml:"max_cost"`
+	// Prices are model prices in dollars per million tokens, by model name
+	// or * pattern. They take precedence over PricesFile.
+	Prices map[string]PriceConfig `toml:"prices"`
+	// ApplyPatch offers the apply_patch tool. Unset offers it to models
+	// of the OpenAI dialects, which are trained on it.
+	ApplyPatch *bool `toml:"apply_patch"`
+	// PricesFile is a LiteLLM model_prices_and_context_window.json to read
+	// prices from.
+	PricesFile string `toml:"prices_file"`
 	// Reasoning is the thinking effort: low, medium or high. Empty leaves
 	// the model's default.
 	Reasoning string `toml:"reasoning"`
@@ -46,6 +60,15 @@ type Config struct {
 	// A project config can run commands through hooks and MCP servers, so
 	// it is ignored until trusted. Only the user config may set it.
 	Trusted []string `toml:"trusted"`
+}
+
+// PriceConfig is a model's price in dollars per million tokens.
+type PriceConfig struct {
+	Input        string `toml:"input"`
+	Output       string `toml:"output"`
+	CacheRead    string `toml:"cache_read"`
+	CacheWrite   string `toml:"cache_write"`
+	CacheWrite1h string `toml:"cache_write_1h"`
 }
 
 // ProviderConfig is an API endpoint.
@@ -215,6 +238,16 @@ func merge(c *Config, p Config) {
 	c.Hooks.Stop = append(c.Hooks.Stop, p.Hooks.Stop...)
 	if p.MaxTurns != 0 {
 		c.MaxTurns = p.MaxTurns
+	}
+	if p.MaxCost != "" {
+		c.MaxCost = p.MaxCost
+	}
+	c.Prices = mergeMap(c.Prices, p.Prices)
+	if p.PricesFile != "" {
+		c.PricesFile = p.PricesFile
+	}
+	if p.ApplyPatch != nil {
+		c.ApplyPatch = p.ApplyPatch
 	}
 	if p.Reasoning != "" {
 		c.Reasoning = p.Reasoning
@@ -429,4 +462,53 @@ func (c Config) mcpServers(env func(string) string) []mcp.Server {
 		out = append(out, s)
 	}
 	return out
+}
+
+// catalog builds the price catalog from the config, or nil when it has no
+// prices.
+func (c Config) catalog(home string) (*toll.Catalog, error) {
+	var entries []toll.Entry
+	if c.PricesFile != "" {
+		path := c.PricesFile
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(home, path)
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, fmt.Errorf("prices_file: %w", err)
+		}
+		defer f.Close()
+		imported, _, err := toll.ImportLiteLLM(f)
+		if err != nil {
+			return nil, fmt.Errorf("prices_file %s: %w", path, err)
+		}
+		for _, e := range imported {
+			if _, overridden := c.Prices[e.Model]; !overridden {
+				entries = append(entries, e)
+			}
+		}
+	}
+	names := slices.Sorted(maps.Keys(c.Prices))
+	for _, name := range names {
+		pc := c.Prices[name]
+		rates := map[toll.Meter]toll.Rate{}
+		for meter, v := range map[toll.Meter]string{
+			toll.InputTokens: pc.Input, toll.OutputTokens: pc.Output, toll.CacheReadTokens: pc.CacheRead,
+			toll.CacheWrite5mTokens: pc.CacheWrite, toll.CacheWrite1hTokens: pc.CacheWrite1h,
+		} {
+			if v == "" {
+				continue
+			}
+			r, err := toll.ParseRate(v)
+			if err != nil {
+				return nil, fmt.Errorf("prices.%s: %w", name, err)
+			}
+			rates[meter] = r
+		}
+		entries = append(entries, toll.Entry{Model: name, Price: toll.Price{Rates: rates}})
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	return toll.NewCatalog(entries)
 }

@@ -94,6 +94,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	fs.BoolVar(&o.cont, "continue", false, "continue the most recent session")
 	fs.StringVar(&o.cwd, "cwd", "", "working directory")
 	fs.IntVar(&o.maxTurns, "max-turns", 0, "limit the model requests of a run")
+	fs.StringVar(&o.maxCost, "max-cost", "", "limit what a run may spend, in dollars (needs prices)")
 	fs.Var(&o.allow, "allow", "allow rule, such as 'Bash(go test *)' (repeatable)")
 	fs.Var(&o.deny, "deny", "deny rule (repeatable)")
 	fs.StringVar(&o.sandbox, "sandbox", "", "confine Bash: off, read-only, workspace-write, full-access")

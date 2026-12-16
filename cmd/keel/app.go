@@ -21,6 +21,7 @@ import (
 	"github.com/luminyra/keel/project"
 	"github.com/luminyra/keel/sandbox"
 	"github.com/luminyra/keel/tools"
+	"github.com/luminyra/toll"
 )
 
 // options are the command-line flags.
@@ -34,6 +35,7 @@ type options struct {
 	cont         bool
 	cwd          string
 	maxTurns     int
+	maxCost      string
 	allow, deny  listFlag
 	sandbox      string
 	trust        bool
@@ -61,7 +63,9 @@ type app struct {
 	opts     options
 	agent    *keel.Agent
 	store    *keel.FileStore
-	closers  []func() error
+	// checkpoints keeps file contents for /undo.
+	checkpoints *tools.Checkpoints
+	closers     []func() error
 	// newModel builds a model from a reference; tests replace it.
 	newModel func(ref string) (keel.Model, error)
 	client   *http.Client
@@ -144,8 +148,20 @@ func (a *app) setup() error {
 	sessions = filepath.Join(sessions, slug(a.root))
 	a.store = keel.NewFileStore(sessions)
 
+	a.checkpoints = tools.NewCheckpoints(filepath.Join(a.keelHome, "checkpoints"))
+	files := tools.Options{Dir: dir, Checkpoints: a.checkpoints}
 	var ts []keel.Tool
-	ts = append(ts, tools.Files(tools.Options{Dir: dir})...)
+	ts = append(ts, tools.Files(files)...)
+	patch := cfg.ApplyPatch
+	if patch == nil {
+		// GPT models are trained on apply_patch.
+		d := m.Info().Dialect
+		patch = new(d == "openai" || d == "responses")
+	}
+	if *patch {
+		ts = append(ts, tools.ApplyPatch(files))
+	}
+	ts = append(ts, tools.TodoWrite())
 	bash := tools.BashOptions{Dir: dir}
 	sbMode := a.opts.sandbox
 	if sbMode == "" {
@@ -226,6 +242,19 @@ func (a *app) setup() error {
 	if a.opts.maxTurns > 0 {
 		maxTurns = a.opts.maxTurns
 	}
+	prices, err := cfg.catalog(a.keelHome)
+	if err != nil {
+		return err
+	}
+	var maxCost toll.Amount
+	if limit := orDefault(a.opts.maxCost, cfg.MaxCost); limit != "" {
+		if maxCost, err = toll.ParseAmount(limit); err != nil {
+			return fmt.Errorf("max cost %q: %w", limit, err)
+		}
+		if prices == nil {
+			a.warn("max cost $%s has no effect: no prices are configured", maxCost)
+		}
+	}
 	a.agent = &keel.Agent{
 		Model:     m,
 		Resolve:   a.newModel,
@@ -236,6 +265,8 @@ func (a *app) setup() error {
 		Store:     a.store,
 		Dir:       dir,
 		MaxTurns:  maxTurns,
+		Prices:    prices,
+		MaxCost:   maxCost,
 		Reasoning: effort,
 		Compaction: keel.CompactionConfig{Disabled: cfg.Compaction.Disabled, Reserve: cfg.Compaction.Reserve,
 			KeepRecent: cfg.Compaction.KeepRecent},

@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/tools"
 )
 
 // printMode answers one prompt, or continues the session when the prompt
@@ -76,6 +77,9 @@ func (a *app) printMode(prompt string) int {
 	mu.Lock()
 	if r != nil {
 		r.finish()
+		if out.Cost > 0 {
+			fmt.Fprintf(a.stderr, "· $%s\n", out.Cost)
+		}
 	}
 	mu.Unlock()
 	return a.exitCode(sess, out)
@@ -89,7 +93,7 @@ func (a *app) exitCode(sess *keel.Session, out keel.Outcome) int {
 		a.warn("waiting for approval; continue with: keel --resume %s", sess.ID())
 		return exitWaiting
 	case keel.StatusLimit:
-		a.warn("stopped at the turn limit; continue with: keel --resume %s -p 'go on'", sess.ID())
+		a.warn("%s; continue with: keel --resume %s -p 'go on'", orDefault(out.Error, "stopped at the turn limit"), sess.ID())
 		return exitLimit
 	case keel.StatusAborted:
 		return exitAborted
@@ -132,6 +136,13 @@ func (r *renderer) event(e keel.Event) {
 		fmt.Fprintf(r.info, "● %s\n", callSummary(e.Call))
 	case keel.EventToolCompleted:
 		res := e.Result
+		if res.Name == "TodoWrite" && !res.IsError {
+			var d tools.TodoDetails
+			if json.Unmarshal(res.Details, &d) == nil {
+				printTodos(r.info, d.Todos)
+				return
+			}
+		}
 		text := strings.TrimSpace(res.Text())
 		lines := strings.Count(text, "\n") + 1
 		first, _, _ := strings.Cut(text, "\n")
@@ -162,6 +173,28 @@ func (r *renderer) event(e keel.Event) {
 }
 
 func (r *renderer) finish() { r.newline() }
+
+// printTodos prints a task list.
+func printTodos(w io.Writer, todos []tools.Todo) {
+	if len(todos) == 0 {
+		fmt.Fprintln(w, "  ⎿ (no tasks)")
+		return
+	}
+	for i, t := range todos {
+		lead := "   "
+		if i == 0 {
+			lead = "  ⎿"
+		}
+		box := "☐"
+		switch t.Status {
+		case tools.TodoCompleted:
+			box = "☒"
+		case tools.TodoInProgress:
+			box = "◐"
+		}
+		fmt.Fprintf(w, "%s %s %s\n", lead, box, t.Content)
+	}
+}
 
 // callSummary shows a call as Name(main argument).
 func callSummary(c *keel.CallInfo) string {

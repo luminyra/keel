@@ -15,6 +15,10 @@ type Options struct {
 	// Dir is the directory relative paths resolve against. Empty uses the
 	// agent's working directory (keel.Call.Dir), or the process's.
 	Dir string
+	// Checkpoints, when not nil, keeps the contents of every file Write,
+	// Edit and apply_patch change, so that [Checkpoints.Restore] can undo
+	// the changes.
+	Checkpoints *Checkpoints
 }
 
 // baseDir returns the directory relative paths of call resolve against.
