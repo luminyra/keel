@@ -538,7 +538,8 @@ func TestRetryAfterParse(t *testing.T) {
 	}{
 		{http.Header{}, 0},
 		{http.Header{"Retry-After": {"3"}}, 3 * time.Second},
-		{http.Header{"Retry-After": {"1.5"}}, 1500 * time.Millisecond},
+		{http.Header{"Retry-After": {"1.5"}}, 0}, // delay-seconds is whole seconds
+		{http.Header{"Retry-After": {"+5"}}, 0},
 		{http.Header{"Retry-After": {"-1"}}, 0},
 		{http.Header{"Retry-After": {now.Add(10 * time.Second).Format(http.TimeFormat)}}, 10 * time.Second},
 		{http.Header{"Retry-After": {now.Add(-time.Hour).Format(http.TimeFormat)}}, 0},

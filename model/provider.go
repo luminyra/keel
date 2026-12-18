@@ -13,6 +13,7 @@ import (
 	"github.com/luminyra/loom/gemini"
 	"github.com/luminyra/loom/openai"
 	"github.com/luminyra/loom/responses"
+	"github.com/luminyra/resil"
 )
 
 // Provider is an HTTP endpoint that speaks one loom dialect, with its
@@ -201,15 +202,6 @@ func retryAfter(h http.Header, now time.Time) time.Duration {
 			return ms
 		}
 	}
-	v := strings.TrimSpace(h.Get("Retry-After"))
-	if v == "" {
-		return 0
-	}
-	if secs, err := time.ParseDuration(v + "s"); err == nil {
-		return max(secs, 0)
-	}
-	if t, err := http.ParseTime(v); err == nil {
-		return max(t.Sub(now), 0)
-	}
-	return 0
+	wait, _ := resil.ParseRetryAfter(h.Get("Retry-After"), now)
+	return wait
 }
