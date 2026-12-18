@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Built against the latest Luminyra libraries: toll v0.4.1 matches pricing windows on the wall clock and rejects negative factors, and memo v0.8.0 logs a Loader panic no caller waits for instead of crashing.
+
 ## [0.3.0] - 2026-12-16
 
 Released as `v0.3.0`.
