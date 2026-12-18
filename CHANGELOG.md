@@ -9,6 +9,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - model: `Retry-After` is read with `resil.ParseRetryAfter` from resil v0.7.0. Delay-seconds must be whole seconds in plain digits, so fractional values such as `1.5` and signed ones such as `+5` are now ignored and the exponential backoff applies; `Retry-After-Ms` still gives millisecond hints.
+- Built against the latest Luminyra libraries: cask v0.6.0, conc v0.5.0, memo v0.9.1 and trans/sse v0.3.1, in the root and integration modules.
 
 ## [0.3.1] - 2026-12-18
 
