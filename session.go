@@ -26,6 +26,10 @@ type Session struct {
 	state *State
 	tools map[string]Tool
 
+	// commitMu orders writes to the store and the in-memory log, so that
+	// both see entries in the same order. It is taken before mu.
+	commitMu sync.Mutex
+
 	mu      sync.Mutex
 	entries []Entry
 	model   Model
@@ -178,8 +182,9 @@ func (s *Session) emit(e Event) {
 	}
 }
 
-// commit appends entries to the store and the in-memory log. Writes are not
-// canceled with the run, so that an abort is recorded.
+// commit appends entries to the store and the in-memory log, one commit at
+// a time, since the loop, Submit, Abort and parallel tools all commit.
+// Writes are not canceled with the run, so that an abort is recorded.
 func (s *Session) commit(ctx context.Context, entries ...Entry) error {
 	now := time.Now().UTC()
 	for i := range entries {
@@ -190,6 +195,8 @@ func (s *Session) commit(ctx context.Context, entries ...Entry) error {
 			entries[i].Time = now
 		}
 	}
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
 	if err := s.store.Append(context.WithoutCancel(ctx), s.id, entries...); err != nil {
 		return fmt.Errorf("keel: store session %s: %w", s.id, err)
 	}

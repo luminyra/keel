@@ -1,7 +1,6 @@
 package sandbox
 
 import (
-	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -64,7 +63,7 @@ func TestAvailable(t *testing.T) {
 }
 
 func TestCommandErrors(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	if _, err := Command(ctx, Policy{}, ".", nil); err == nil {
 		t.Error("empty argv accepted")
 	}
@@ -87,11 +86,13 @@ func TestCommandErrors(t *testing.T) {
 func TestCommandLinux(t *testing.T) {
 	stub(t, "linux", fakeBwrap, "")
 	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, ".git"), 0o755); err != nil {
-		t.Fatal(err)
+	for _, d := range []string{".git", ".keel"} {
+		if err := os.Mkdir(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	tempDir = func() string { return dir + "/tmpdir" }
-	cmd, err := Command(context.Background(), Policy{Mode: WorkspaceWrite, Writable: []string{dir}}, dir, []string{"sh", "-c", "true"})
+	cmd, err := Command(t.Context(), Policy{Mode: WorkspaceWrite, Writable: []string{dir}}, dir, []string{"sh", "-c", "true"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,6 +102,7 @@ func TestCommandLinux(t *testing.T) {
 		"/usr/bin/bwrap --new-session --die-with-parent --ro-bind / / --dev /dev --proc /proc",
 		"--bind " + real + " " + real,
 		"--ro-bind " + real + "/.git " + real + "/.git",
+		"--ro-bind " + real + "/.keel " + real + "/.keel",
 		"--bind " + dir + "/tmpdir " + dir + "/tmpdir",
 		"--unshare-net",
 		"--chdir " + dir + " -- sh -c true",
@@ -122,7 +124,7 @@ func TestCommandDarwinArgv(t *testing.T) {
 	exe, _ := os.Executable()
 	stub(t, "darwin", noBwrap, exe)
 	dir := t.TempDir()
-	cmd, err := Command(context.Background(), Policy{Mode: WorkspaceWrite, Network: true}, dir, []string{"ls"})
+	cmd, err := Command(t.Context(), Policy{Mode: WorkspaceWrite, Network: true}, dir, []string{"ls"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +132,7 @@ func TestCommandDarwinArgv(t *testing.T) {
 		t.Errorf("argv: %q", cmd.Args)
 	}
 	profile := cmd.Args[2]
-	for _, want := range []string{"(deny default)", "WRITABLE_ROOT_0_GIT", "TEMP_ROOT_0", "(allow network-outbound)"} {
+	for _, want := range []string{"(deny default)", "WRITABLE_ROOT_0_GIT", "WRITABLE_ROOT_0_KEEL", "TEMP_ROOT_0", "(allow network-outbound)"} {
 		if !strings.Contains(profile, want) {
 			t.Errorf("profile lacks %q", want)
 		}
@@ -170,7 +172,7 @@ func TestSeatbelt(t *testing.T) {
 	ws := t.TempDir()
 	outside := t.TempDir()
 	run := func(p Policy, script string) (string, error) {
-		cmd, err := Command(context.Background(), p, ws, []string{"/bin/sh", "-c", script})
+		cmd, err := Command(t.Context(), p, ws, []string{"/bin/sh", "-c", script})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -193,6 +195,9 @@ func TestSeatbelt(t *testing.T) {
 	}
 	if out, err := run(ww, "mkdir .git"); err == nil {
 		t.Errorf(".git was writable: %q", out)
+	}
+	if out, err := run(ww, "mkdir .keel"); err == nil {
+		t.Errorf(".keel was writable: %q", out)
 	}
 	if out, err := run(Policy{}, "echo bad > inside2"); err == nil {
 		t.Errorf("read-only allowed a write: %q", out)

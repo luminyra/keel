@@ -91,7 +91,7 @@ func TestGrepSkips(t *testing.T) {
 	if _, ok := readText(filepath.Join(dir, "missing")); ok {
 		t.Fatal("missing file read")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := Grep(Options{}).Run(ctx, newCall(t, dir, nil, m{"pattern": "x"})); err == nil {
 		t.Fatal("canceled")

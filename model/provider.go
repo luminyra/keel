@@ -101,7 +101,7 @@ func (p *Provider) endpoint(model string) string {
 	if name == gemini.Dialect.Name() {
 		version = "v1beta"
 	}
-	if i := strings.LastIndexByte(base, '/'); i < 0 || !versionSegment.MatchString(base[i+1:]) {
+	if _, last, ok := strings.CutLast(base, "/"); !ok || !versionSegment.MatchString(last) {
 		base += "/" + version
 	}
 	switch name {

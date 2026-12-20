@@ -35,8 +35,8 @@ var known = []struct {
 // false for unknown names.
 func Lookup(name string) (info keel.ModelInfo, ok bool) {
 	n := strings.ToLower(name)
-	if i := strings.LastIndexByte(n, '/'); i >= 0 {
-		n = n[i+1:]
+	if _, last, ok := strings.CutLast(n, "/"); ok {
+		n = last
 	}
 	best := -1
 	for _, k := range known {

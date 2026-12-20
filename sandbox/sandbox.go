@@ -37,8 +37,10 @@ const (
 	// /dev/null and terminals. It is the zero Policy's mode.
 	ReadOnly Mode = "read-only"
 	// WorkspaceWrite also allows writing beneath the working directory,
-	// the extra writable roots and the temporary directories. A .git
-	// directory directly beneath a writable root stays read-only.
+	// the extra writable roots and the temporary directories. The .git
+	// and .keel directories directly beneath a writable root stay
+	// read-only: hooks, git configuration and keel's project configuration
+	// would otherwise let a command run programs outside the sandbox later.
 	WorkspaceWrite Mode = "workspace-write"
 	// FullAccess runs the command without a sandbox.
 	FullAccess Mode = "full-access"
@@ -201,8 +203,8 @@ func resolve(p string) string {
 	return abs
 }
 
-// roots returns the writable roots of p: the workspace roots, whose .git
-// stays read-only, and the temporary directories.
+// roots returns the writable roots of p: the workspace roots, whose
+// protected directories stay read-only, and the temporary directories.
 func roots(p Policy, dir string) (workspace, temp []string) {
 	if p.Mode != WorkspaceWrite {
 		return nil, nil
@@ -222,6 +224,9 @@ func roots(p Policy, dir string) (workspace, temp []string) {
 	temp = add(temp, "/tmp")
 	return workspace, temp
 }
+
+// protectedDirs stay read-only beneath every workspace root.
+var protectedDirs = []string{".git", ".keel"}
 
 // seatbeltBase is the start of every Seatbelt profile: deny by default,
 // allow processes, reading and the devices shells need.
@@ -286,9 +291,11 @@ func seatbeltProfile(p Policy, dir string, proxyPort int) (profile string, param
 	// The last matching rule wins, so these denials hold even when a
 	// workspace lies inside a temporary directory.
 	for i, root := range workspace {
-		key := fmt.Sprintf("WRITABLE_ROOT_%d_GIT", i)
-		params = append(params, key+"="+filepath.Join(root, ".git"))
-		fmt.Fprintf(&b, "(deny file-write* (subpath (param %q)))\n", key)
+		for _, name := range protectedDirs {
+			key := fmt.Sprintf("WRITABLE_ROOT_%d_%s", i, strings.ToUpper(name[1:]))
+			params = append(params, key+"="+filepath.Join(root, name))
+			fmt.Fprintf(&b, "(deny file-write* (subpath (param %q)))\n", key)
+		}
 	}
 	return b.String(), params
 }
@@ -321,9 +328,11 @@ func bwrapArgv(bwrap string, p Policy, dir string, argv []string, br *bridge) []
 		out = append(out, "--bind", root, root)
 	}
 	for _, root := range workspace {
-		git := filepath.Join(root, ".git")
-		if _, err := os.Stat(git); err == nil {
-			out = append(out, "--ro-bind", git, git)
+		for _, name := range protectedDirs {
+			d := filepath.Join(root, name)
+			if _, err := os.Stat(d); err == nil {
+				out = append(out, "--ro-bind", d, d)
+			}
 		}
 	}
 	if !p.Network {

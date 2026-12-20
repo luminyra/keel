@@ -92,7 +92,7 @@ func (t *globTool) Scope(call *keel.Call) (keel.Scope, error) {
 	if err != nil {
 		return keel.Scope{}, err
 	}
-	return keel.Scope{Paths: []string{dir}}, nil
+	return keel.Scope{Paths: withReal(call, dir)}, nil
 }
 
 func (t *globTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error) {

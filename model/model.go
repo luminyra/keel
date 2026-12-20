@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -210,10 +211,11 @@ type assembler struct {
 	resp  loom.Response
 	index map[int]int // event part index -> position in resp.Parts
 	args  map[int]*bytes.Buffer
+	texts map[int]*strings.Builder // text so far of each part, built without copying
 }
 
 func newAssembler() *assembler {
-	return &assembler{index: map[int]int{}, args: map[int]*bytes.Buffer{}}
+	return &assembler{index: map[int]int{}, args: map[int]*bytes.Buffer{}, texts: map[int]*strings.Builder{}}
 }
 
 func (a *assembler) part(i int) *loom.Part {
@@ -244,7 +246,14 @@ func (a *assembler) add(e loom.Event) {
 		}
 	case loom.EventText, loom.EventThinking:
 		p := a.part(e.Index)
-		p.Text += e.Text
+		b := a.texts[e.Index]
+		if b == nil {
+			b = &strings.Builder{}
+			b.WriteString(p.Text)
+			a.texts[e.Index] = b
+		}
+		b.WriteString(e.Text)
+		p.Text = b.String()
 	case loom.EventSignature:
 		a.part(e.Index).Signature = e.Signature
 	case loom.EventArgs:

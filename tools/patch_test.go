@@ -174,3 +174,29 @@ func TestApplyPatchArgumentForms(t *testing.T) {
 		t.Error("no patch accepted")
 	}
 }
+
+func TestApplyPatchRollsBack(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes to read-only directories")
+	}
+	dir := t.TempDir()
+	write(t, dir, map[string]string{"a.txt": "one\n", "gone.txt": "keep\n", "ro/x": ""})
+	ro := filepath.Join(dir, "ro")
+	if err := os.Chmod(ro, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(ro, 0o755) })
+	patch := "*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+two\n*** Delete File: gone.txt\n*** Add File: new.txt\n+n\n*** Add File: ro/b.txt\n+b\n*** End Patch"
+	if _, _, err := run(t, ApplyPatch(Options{}), dir, nil, m{"input": patch}); err == nil {
+		t.Fatal("a patch writing to a read-only directory succeeded")
+	}
+	if got := readFile(t, filepath.Join(dir, "a.txt")); got != "one\n" {
+		t.Errorf("a.txt = %q after a failed patch", got)
+	}
+	if got := readFile(t, filepath.Join(dir, "gone.txt")); got != "keep\n" {
+		t.Errorf("gone.txt = %q after a failed patch", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "new.txt")); err == nil {
+		t.Error("new.txt was left behind")
+	}
+}

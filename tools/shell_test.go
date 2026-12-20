@@ -24,8 +24,15 @@ func TestSplitCommands(t *testing.T) {
 		{"echo ${HOME:-x}", []string{"echo ${HOME:-x}"}},
 		{"diff <(sort a) <(sort b)", []string{"diff <(sort a) <(sort b)", "sort a", "sort b"}},
 		{"(cd sub && make)", []string{"cd sub", "make"}},
-		{"FOO=1 BAR=2 go test", []string{"go test"}},
-		{"FOO=1", nil},
+		{"FOO=1 BAR=2 go test", []string{"FOO=1 BAR=2 go test"}},
+		{"LANG=C LC_ALL=C TZ=UTC go test", []string{"go test"}},
+		{"LANG=C FOO=1 go test", []string{"FOO=1 go test"}},
+		{"FOO=1", []string{"FOO=1"}},
+		{"LANG=C", nil},
+		{"echo $(( $(id) + 1 ))", []string{"echo $(( $(id) + 1 ))", "id"}},
+		{"echo $(( `id` + $((2 * $(uname))) ))", []string{"echo $(( `id` + $((2 * $(uname))) ))", "id", "uname"}},
+		{"echo ${X:-$(id)}", []string{"echo ${X:-$(id)}", "id"}},
+		{"echo ${X:-'$(id)'}", []string{"echo ${X:-'$(id)'}"}},
 		{"if test -f x; then cat x; else echo no; fi", []string{"test -f x", "cat x", "echo no"}},
 		{"for f in a b; do echo $f; done", []string{"for f in a b", "echo $f"}},
 		{"while true; do sleep 1; done", []string{"true", "sleep 1"}},
@@ -90,7 +97,7 @@ func TestShellWords(t *testing.T) {
 		"cat <&3":               false,
 		"echo a >/dev/stderr":   false,
 		"echo 2 > f":            true,
-		"cat <> f":              false,
+		"cat <> f":              true,  // opens f for writing, creating it
 		`echo "$(echo a > f)"`:  false, // the inner command writes; see below
 		"echo a 2> err.log; ls": true,
 	} {
@@ -120,8 +127,11 @@ func TestShellSafe(t *testing.T) {
 		"go version", "go env GOPATH", "go list ./...", "go doc fmt", "node --version", "python3 -V",
 		"find . -name '*.go'", "grep -rn foo .", "rg foo", "sort a | uniq", "uniq -c in",
 		"sed -n '1,20p' file", "sed -n 5p f", "echo hi > /dev/null", "date", "env", "hostname",
-		"/bin/ls", "cd sub && ls", "FOO=1 ls", "git reflog", "git reflog show", "jq . f.json",
-		"echo $(pwd)", "stat f", "tail -n 20 log",
+		"/bin/ls", "/usr/bin/sort a", "cd sub && ls", "LANG=C ls", "LC_ALL=C TZ=UTC sort a", "git reflog", "git reflog show", "jq . f.json",
+		"echo $(pwd)", "stat f", "tail -n 20 log", "cat *.go", "ls $HOME", "grep foo $(git ls-files)",
+		"echo $((1 + 2))", "tree -L 2 -a", "sort -u -k2 a", "sort --unique a", "date +%s", "date -u",
+		"git grep -n foo", "git grep -e Ofoo", "go list -json ./...", "go list -deps ./...", "go doc -all fmt",
+		"git log --oneline -- '*.go'", "find . -name '*.go'", "printf '%s\n' a", "file a.png",
 	}
 	unsafe := []string{
 		"rm -rf x", "echo hi > f", "ls && rm x", "echo $(rm x)", "git commit -m x", "git push",
@@ -131,6 +141,27 @@ func TestShellSafe(t *testing.T) {
 		"sed -i s/a/b/ f", "sed s/a/b/ f", "sed -n 's/a/b/w out' f", "sed -n", "date -s 1", "env rm x",
 		"hostname evil", "npm install", "node -e x", "awk '{print}' f", "xargs rm", "curl x",
 		"tee f", "", "git reflog expire", "make",
+		// Leading assignments can change what a command runs.
+		"GIT_EXTERNAL_DIFF=/tmp/evil git diff", "FOO=1 ls", "PATH=. ls", "LD_PRELOAD=/tmp/x.so ls",
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0='touch x' git status",
+		"PATH=./bin; ls", "LANG=C GIT_DIR=x git log", "LC_ALL[0]=x ls",
+		// Substitutions inside arithmetic and parameter expansions run.
+		"echo $(( $(touch x) + 1 ))", "echo $((`touch x`))", "echo $(( 1 + $(( $(touch x) )) ))",
+		"echo ${X:-$(touch x)}", `echo "${X:-$(touch x)}"`, `echo "$(( $(touch x) ))"`,
+		// git options that run programs or use another repository.
+		"git grep -Osh foo", "git grep -nO foo", "git grep --open-files-in-pager=sh foo", "git grep --open-files foo",
+		"git diff --out=f", "git diff --ext", "git --git-dir=evil log", "git --work-tree=x status",
+		// Commands named by a path outside the system's directories.
+		"./ls", "bin/cat f", "../x/ls", "/tmp/ls", "/usr/local/bin/../../../tmp/ls",
+		// Options that write files or run programs.
+		"tree -o out.txt", "tree -ao out.txt", "tree -R -H .", "tree --output=f", "sort --compress-program=sh a",
+		"sort --compress=sh a", "sort --out=f a", "sort -uo f a", "go list -toolexec=/tmp/evil -export ./...",
+		"go list --toolexec /tmp/evil ./...", "go list -export ./...", "go list -compiled ./...", "go list -exec=x ./...",
+		"go doc -http", "go env --w X=1", "cat <>newfile", "date --se 1", "date -us 1", "printf -v PATH %s .",
+		"file -C -m x",
+		// Expanded words may turn into options.
+		"sort *", "sort $(cat list)", `sort "$(cat list)"`, "git diff $(cat f)", "git diff *", "find *",
+		"tree $X", "sed -n 1p *", "go list $(cat f)", "$(echo ls)", "$CMD", "`echo ls`",
 	}
 	for _, line := range safe {
 		cmds, err := shSplit(line)
@@ -144,7 +175,7 @@ func TestShellSafe(t *testing.T) {
 			t.Errorf("%q should not be safe", line)
 		}
 	}
-	if shReadOnly(nil) {
+	if shReadOnly(nil, nil) {
 		t.Error("no words is safe")
 	}
 }

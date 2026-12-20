@@ -122,6 +122,10 @@ func (t *readTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	if info.IsDir() {
 		return keel.Result{}, fmt.Errorf("%s is a directory; use Glob or list it with a shell command", p)
 	}
+	if !info.Mode().IsRegular() {
+		// A FIFO or device could block forever or never end.
+		return keel.Result{}, fmt.Errorf("%s is not a regular file (%s)", p, info.Mode().Type())
+	}
 	ext := strings.ToLower(filepath.Ext(p))
 	if mime, ok := imageTypes[ext]; ok {
 		return t.image(call, p, info, mime)

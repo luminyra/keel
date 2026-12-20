@@ -464,10 +464,10 @@ func TestHandle(t *testing.T) {
 
 func TestCallMarshalErrors(t *testing.T) {
 	c := &Client{t: newHTTP(Server{URL: "http://127.0.0.1:1"}, nil)}
-	if err := c.call(context.Background(), "x", func() {}, nil); err == nil {
+	if err := c.call(t.Context(), "x", func() {}, nil); err == nil {
 		t.Error("marshaled a func")
 	}
-	if err := c.send(context.Background(), "x", func() {}); err == nil {
+	if err := c.send(t.Context(), "x", func() {}); err == nil {
 		t.Error("marshaled a func")
 	}
 }

@@ -39,13 +39,9 @@ func counter(n *atomic.Int32, idempotent bool) keel.Tool {
 		})
 }
 
-func allowAll(_ context.Context, _ keel.ApprovalRequest) (keel.Decision, error) {
-	return keel.Decision{Allow: true}, nil
-}
-
 func wait(t *testing.T, r *keel.Run) keel.Outcome {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	out, err := r.Wait(ctx)
 	if err != nil {
@@ -56,7 +52,7 @@ func wait(t *testing.T, r *keel.Run) keel.Outcome {
 
 func open(t *testing.T, a *keel.Agent, id string) *keel.Session {
 	t.Helper()
-	s, err := a.Open(context.Background(), id)
+	s, err := a.Open(t.Context(), id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +61,7 @@ func open(t *testing.T, a *keel.Agent, id string) *keel.Session {
 
 func submit(t *testing.T, s *keel.Session, text string) keel.Outcome {
 	t.Helper()
-	r, err := s.Submit(context.Background(), keel.Input{Text: text})
+	r, err := s.Submit(t.Context(), keel.Input{Text: text})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +215,7 @@ func TestPendingApprovalAcrossProcesses(t *testing.T) {
 	if out.Status != keel.StatusWaiting || len(out.Pending) != 2 || len(requested) != 2 || n.Load() != 0 {
 		t.Fatalf("outcome %+v, requested %d", out, len(requested))
 	}
-	if r, err := s.Resume(context.Background()); r != nil || err != nil {
+	if r, err := s.Resume(t.Context()); r != nil || err != nil {
 		t.Fatalf("resume while waiting = %v, %v", r, err)
 	}
 	// Another process picks the session up and decides.
@@ -229,14 +225,14 @@ func TestPendingApprovalAcrossProcesses(t *testing.T) {
 	if len(pending) != 2 || pending[0].Tool != "write" || string(pending[0].Args) != `{"text":"x"}` {
 		t.Fatalf("pending = %+v", pending)
 	}
-	if _, err := s2.Resolve(context.Background(), keel.Decision{ID: "nope", Allow: true}); !errors.Is(err, keel.ErrNotPending) {
+	if _, err := s2.Resolve(t.Context(), keel.Decision{ID: "nope", Allow: true}); !errors.Is(err, keel.ErrNotPending) {
 		t.Errorf("unknown approval: %v", err)
 	}
-	r, err := s2.Resolve(context.Background(), keel.Decision{ID: pending[0].ID, Allow: true, By: "ann"})
+	r, err := s2.Resolve(t.Context(), keel.Decision{ID: pending[0].ID, Allow: true, By: "ann"})
 	if err != nil || r != nil {
 		t.Fatalf("first resolve = %v, %v", r, err)
 	}
-	r, err = s2.Resolve(context.Background(), keel.Decision{ID: pending[1].ID, Allow: false})
+	r, err = s2.Resolve(t.Context(), keel.Decision{ID: pending[1].ID, Allow: false})
 	if err != nil || r == nil {
 		t.Fatalf("second resolve = %v, %v", r, err)
 	}
@@ -306,7 +302,7 @@ func TestParallelReadOnly(t *testing.T) {
 func TestCrashRecovery(t *testing.T) {
 	for _, idem := range []bool{false, true} {
 		t.Run(fmt.Sprint("idempotent=", idem), func(t *testing.T) {
-			ctx := context.Background()
+			ctx := t.Context()
 			store := keel.NewMemoryStore()
 			call := loom.ToolCall{ID: "c1", Name: "write", Args: jsontext.Value(`{"text":"q"}`)}
 			_ = store.Append(ctx, "c",
@@ -348,7 +344,7 @@ func TestCrashRecovery(t *testing.T) {
 }
 
 func TestResumeUnansweredInput(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := keel.NewMemoryStore()
 	_ = store.Append(ctx, "u",
 		keel.Entry{ID: "1", Kind: keel.KindRun, Run: &keel.RunMark{ID: "run_9"}},
@@ -393,7 +389,7 @@ func TestAbort(t *testing.T) {
 			}
 		}
 	})
-	r, err := s.Submit(context.Background(), keel.Input{Text: "x"})
+	r, err := s.Submit(t.Context(), keel.Input{Text: "x"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,13 +397,13 @@ func TestAbort(t *testing.T) {
 	if !s.Busy() {
 		t.Error("not busy")
 	}
-	if _, err := s.Resume(context.Background()); !errors.Is(err, keel.ErrBusy) {
+	if _, err := s.Resume(t.Context()); !errors.Is(err, keel.ErrBusy) {
 		t.Errorf("resume while busy: %v", err)
 	}
-	if err := s.Compact(context.Background(), ""); !errors.Is(err, keel.ErrBusy) {
+	if err := s.Compact(t.Context(), ""); !errors.Is(err, keel.ErrBusy) {
 		t.Errorf("compact while busy: %v", err)
 	}
-	if err := s.SetModel(context.Background(), m); !errors.Is(err, keel.ErrBusy) {
+	if err := s.SetModel(t.Context(), m); !errors.Is(err, keel.ErrBusy) {
 		t.Errorf("set model while busy: %v", err)
 	}
 	s.Abort()
@@ -442,7 +438,7 @@ func TestAbortDuringTool(t *testing.T) {
 	})
 	m := keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("slow", `{}`)}})
 	s := open(t, &keel.Agent{Model: m, Tools: []keel.Tool{slow}}, "at")
-	r, _ := s.Submit(context.Background(), keel.Input{Text: "x"})
+	r, _ := s.Submit(t.Context(), keel.Input{Text: "x"})
 	<-entered
 	s.Abort()
 	if out := wait(t, r); out.Status != keel.StatusAborted {
@@ -470,7 +466,7 @@ func TestSteeringAndFollowUp(t *testing.T) {
 		keeltest.Reply{Text: "followed"},
 	)
 	s := open(t, &keel.Agent{Model: m, Tools: []keel.Tool{tool}}, "st")
-	ctx := context.Background()
+	ctx := t.Context()
 	r, _ := s.Submit(ctx, keel.Input{Text: "start"})
 	<-entered
 	r2, _ := s.Submit(ctx, keel.Input{Text: "also this"})
@@ -510,9 +506,9 @@ func TestQueuedAfterEndStartsNewRun(t *testing.T) {
 			done <- *e.Outcome
 		}
 	})
-	r, _ := s.Submit(context.Background(), keel.Input{Text: "a"})
+	r, _ := s.Submit(t.Context(), keel.Input{Text: "a"})
 	<-streaming
-	_, _ = s.Submit(context.Background(), keel.Input{Text: "b"})
+	_, _ = s.Submit(t.Context(), keel.Input{Text: "b"})
 	close(block)
 	if out := wait(t, r); out.Text != "one" || out.Status != keel.StatusLimit {
 		t.Fatalf("first %+v", out)
@@ -553,7 +549,7 @@ func TestLimitsAndErrors(t *testing.T) {
 	if out := submit(t, s, "y"); out.Status != keel.StatusFailed || !strings.Contains(out.Error, "bad key") {
 		t.Fatalf("outcome %+v", out)
 	}
-	if _, err := s.Submit(context.Background(), keel.Input{}); err == nil {
+	if _, err := s.Submit(t.Context(), keel.Input{}); err == nil {
 		t.Error("empty input accepted")
 	}
 }
@@ -610,7 +606,7 @@ func TestHooks(t *testing.T) {
 		}},
 	}}
 	s := open(t, a, "h")
-	if _, err := s.Submit(context.Background(), keel.Input{Text: "forbidden"}); err == nil {
+	if _, err := s.Submit(t.Context(), keel.Input{Text: "forbidden"}); err == nil {
 		t.Error("prompt hook did not block")
 	}
 	out := submit(t, s, "go")
@@ -670,7 +666,7 @@ func TestSetModelDropsForeignThinking(t *testing.T) {
 		}}
 	s := open(t, a, "sw")
 	submit(t, s, "a")
-	if err := s.SetModel(context.Background(), m2); err != nil {
+	if err := s.SetModel(t.Context(), m2); err != nil {
 		t.Fatal(err)
 	}
 	// Reopening keeps the switched model.
@@ -701,7 +697,7 @@ func TestSetModelDropsForeignThinking(t *testing.T) {
 	}
 	// An unknown recorded model fails Open.
 	bad := &keel.Agent{Model: m1, Store: store, Resolve: func(string) (keel.Model, error) { return nil, errors.New("gone") }}
-	if _, err := bad.Open(context.Background(), "sw"); err == nil {
+	if _, err := bad.Open(t.Context(), "sw"); err == nil {
 		t.Error("expected error")
 	}
 }
@@ -710,7 +706,7 @@ func TestImagesForTextModels(t *testing.T) {
 	m := keeltest.New(keeltest.Reply{Text: "ok"})
 	m.ModelInfo.Images = false
 	s := open(t, &keel.Agent{Model: m}, "img")
-	r, _ := s.Submit(context.Background(), keel.Input{Text: "look", Parts: []loom.Part{{Kind: loom.PartImage, Media: &loom.Media{MIMEType: "image/png", Data: "AA=="}}}})
+	r, _ := s.Submit(t.Context(), keel.Input{Text: "look", Parts: []loom.Part{{Kind: loom.PartImage, Media: &loom.Media{MIMEType: "image/png", Data: "AA=="}}}})
 	wait(t, r)
 	p := m.Requests()[0].Messages[0].Parts[1]
 	if p.Kind != loom.PartText || !strings.Contains(p.Text, "omitted") {
@@ -719,7 +715,7 @@ func TestImagesForTextModels(t *testing.T) {
 }
 
 func TestFork(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	store := keel.NewFileStore(filepath.Join(t.TempDir(), "s"))
 	m := keeltest.New(keeltest.Reply{Text: "a1"}, keeltest.Reply{Text: "a2"}, keeltest.Reply{Text: "b2"})
 	a := &keel.Agent{Model: m, Store: store}
@@ -778,10 +774,10 @@ func TestFork(t *testing.T) {
 }
 
 func TestOpenErrors(t *testing.T) {
-	if _, err := (&keel.Agent{}).Open(context.Background(), "x"); !errors.Is(err, keel.ErrNoModel) {
+	if _, err := (&keel.Agent{}).Open(t.Context(), "x"); !errors.Is(err, keel.ErrNoModel) {
 		t.Error(err)
 	}
-	if _, err := (&keel.Agent{Model: keeltest.New()}).Open(context.Background(), "../x"); err == nil {
+	if _, err := (&keel.Agent{Model: keeltest.New()}).Open(t.Context(), "../x"); err == nil {
 		t.Error("bad id accepted")
 	}
 }
@@ -789,10 +785,10 @@ func TestOpenErrors(t *testing.T) {
 func TestAppendCustom(t *testing.T) {
 	m := keeltest.New(keeltest.Reply{Text: "ok"})
 	s := open(t, &keel.Agent{Model: m}, "cu")
-	if err := s.Append(context.Background(), "note", map[string]string{"k": "v"}); err != nil {
+	if err := s.Append(t.Context(), "note", map[string]string{"k": "v"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Append(context.Background(), "bad", func() {}); err == nil {
+	if err := s.Append(t.Context(), "bad", func() {}); err == nil {
 		t.Error("unmarshalable data accepted")
 	}
 	submit(t, s, "x")
@@ -816,7 +812,7 @@ func blockedSession(t *testing.T, st keel.Store, id string) *keel.Session {
 		return keeltest.Reply{Wait: never}
 	}})
 	s := open(t, &keel.Agent{Model: m, Store: st}, id)
-	r, err := s.Submit(context.Background(), keel.Input{Text: "a"})
+	r, err := s.Submit(t.Context(), keel.Input{Text: "a"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -835,7 +831,7 @@ func blockedSession(t *testing.T, st keel.Store, id string) *keel.Session {
 func TestQueuedInputSurvivesRestart(t *testing.T) {
 	st := keel.NewFileStore(t.TempDir())
 	s1 := blockedSession(t, st, "q")
-	ctx := context.Background()
+	ctx := t.Context()
 	var queuedEvents atomic.Int32
 	s1.Subscribe(func(e keel.Event) {
 		if e.Type == keel.EventInputQueued {
@@ -894,7 +890,7 @@ func TestQueuedInputSurvivesRestart(t *testing.T) {
 func TestQueuedRequestIDAfterRestart(t *testing.T) {
 	st := keel.NewFileStore(t.TempDir())
 	s1 := blockedSession(t, st, "qr")
-	ctx := context.Background()
+	ctx := t.Context()
 	if _, err := s1.Submit(ctx, keel.Input{Text: "b", RequestID: "req-b"}); err != nil {
 		t.Fatal(err)
 	}
@@ -917,7 +913,7 @@ func TestQueuedRequestIDAfterRestart(t *testing.T) {
 func TestAbortDropsQueueDurably(t *testing.T) {
 	st := keel.NewFileStore(t.TempDir())
 	s1 := blockedSession(t, st, "qa")
-	ctx := context.Background()
+	ctx := t.Context()
 	if _, err := s1.Submit(ctx, keel.Input{Text: "b"}); err != nil {
 		t.Fatal(err)
 	}
@@ -943,11 +939,11 @@ func TestSubmitStoresInputBeforeReturning(t *testing.T) {
 	gate := make(chan struct{})
 	m := keeltest.New(keeltest.Reply{Text: "hi", Wait: gate})
 	s := open(t, &keel.Agent{Model: m, Store: st}, "sb")
-	r, err := s.Submit(context.Background(), keel.Input{Text: "hello"})
+	r, err := s.Submit(t.Context(), keel.Input{Text: "hello"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries, _ := st.Load(context.Background(), "sb")
+	entries, _ := st.Load(t.Context(), "sb")
 	if len(entries) != 2 || entries[0].Kind != keel.KindRun || entries[1].Message.Text() != "hello" {
 		t.Fatalf("entries = %+v", entries)
 	}
@@ -963,7 +959,7 @@ func (f *failingStore) Append(context.Context, string, ...keel.Entry) error {
 
 func TestSubmitStoreFailure(t *testing.T) {
 	s := open(t, &keel.Agent{Model: keeltest.New(), Store: &failingStore{}}, "sf")
-	if _, err := s.Submit(context.Background(), keel.Input{Text: "x"}); err == nil || !strings.Contains(err.Error(), "disk full") {
+	if _, err := s.Submit(t.Context(), keel.Input{Text: "x"}); err == nil || !strings.Contains(err.Error(), "disk full") {
 		t.Fatal(err)
 	}
 	if s.Busy() {

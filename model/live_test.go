@@ -73,7 +73,7 @@ func liveTargets(t *testing.T) []liveTarget {
 func TestLiveAgent(t *testing.T) {
 	for _, target := range liveTargets(t) {
 		t.Run(target.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 			defer cancel()
 			dir := t.TempDir()
 			if err := os.WriteFile(filepath.Join(dir, "greeting.txt"), []byte("hello world\n"), 0o644); err != nil {

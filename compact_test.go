@@ -77,7 +77,7 @@ func TestManualCompactAndOverflow(t *testing.T) {
 	s := open(t, &keel.Agent{Model: m, Compaction: keel.CompactionConfig{KeepRecent: 1}}, "mc")
 	submit(t, s, "q1")
 	submit(t, s, "q2")
-	if err := s.Compact(context.Background(), "the API"); err != nil {
+	if err := s.Compact(t.Context(), "the API"); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(m.Requests()[2].System[0].Text, "Focus: the API") {
@@ -97,23 +97,23 @@ func TestManualCompactAndOverflow(t *testing.T) {
 func TestCompactErrors(t *testing.T) {
 	m := keeltest.New(keeltest.Reply{Text: "a1"}, keeltest.Reply{Text: "  "}, keeltest.Reply{Err: errors.New("down")})
 	s := open(t, &keel.Agent{Model: m}, "ce")
-	if err := s.Compact(context.Background(), ""); err == nil {
+	if err := s.Compact(t.Context(), ""); err == nil {
 		t.Error("empty session compacted")
 	}
 	submit(t, s, "q1")
 	m.Push()
 	// Only one user message: everything is kept, nothing to compact.
-	if err := s.Compact(context.Background(), ""); err == nil {
+	if err := s.Compact(t.Context(), ""); err == nil {
 		t.Error("compacted a single exchange")
 	}
 	m2 := keeltest.New(keeltest.Reply{Text: "a1"}, keeltest.Reply{Text: "a2"}, keeltest.Reply{Text: " "}, keeltest.Reply{Err: errors.New("down")})
 	s2 := open(t, &keel.Agent{Model: m2}, "ce2")
 	submit(t, s2, "q1")
 	submit(t, s2, "q2")
-	if err := s2.Compact(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "empty summary") {
+	if err := s2.Compact(t.Context(), ""); err == nil || !strings.Contains(err.Error(), "empty summary") {
 		t.Errorf("empty summary: %v", err)
 	}
-	if err := s2.Compact(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "down") {
+	if err := s2.Compact(t.Context(), ""); err == nil || !strings.Contains(err.Error(), "down") {
 		t.Errorf("model error: %v", err)
 	}
 }
@@ -184,7 +184,7 @@ func TestMessageJSON(t *testing.T) {
 }
 
 func TestFileStoreRepair(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dir := t.TempDir()
 	st := keel.NewFileStore(dir)
 	if es, err := st.Load(ctx, "none"); err != nil || es != nil {
@@ -240,7 +240,7 @@ func TestFileStoreRepair(t *testing.T) {
 }
 
 func TestSubagent(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	m := keeltest.New(
 		keeltest.Reply{Calls: []loom.ToolCall{
 			keeltest.Call("Task", `{"description":"look","prompt":"find x","subagent_type":"explore"}`),
@@ -314,7 +314,7 @@ func TestSubagentOutcomes(t *testing.T) {
 		t.Errorf("results = %q", texts)
 	}
 	// Outside a session the tool refuses.
-	if _, err := keel.TaskTool().Run(context.Background(), &keel.Call{Args: []byte(`{"description":"d","prompt":"p"}`)}); err == nil {
+	if _, err := keel.TaskTool().Run(t.Context(), &keel.Call{Args: []byte(`{"description":"d","prompt":"p"}`)}); err == nil {
 		t.Error("ran outside a session")
 	}
 }

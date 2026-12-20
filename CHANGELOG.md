@@ -6,6 +6,34 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
+Released as `v0.4.0`.
+
+### Security
+
+- tools: the Bash read-only classifier no longer lets these run without approval: commands after variable assignments such as `GIT_EXTERNAL_DIFF=x git diff`, `GIT_CONFIG_COUNT=…`, `PATH=…` or `LD_PRELOAD=…` (only `LANG`, `LC_*`, `TZ` and a few display variables stay harmless); substitutions inside `$((…))` and `${…}`; `git grep -O`/`--open-files-in-pager`; abbreviated long options such as `git diff --out=f` or `sort --compress=sh`; `git --git-dir`/`--work-tree`; commands named by a path outside `/bin`, `/usr/bin`, `/sbin` and `/usr/sbin`, such as `./ls`; `tree -o`/`-R`, `sort --compress-program`, `go list -toolexec`/`-exec`/`-export`/`-compiled`, `go doc -http`, `printf -v`, `file -C`, `date --set`; `cat <>file`, which creates the file; and, for commands other than plain readers such as `cat` and `grep`, words expanded from a glob or substitution, which could turn into options.
+- tools: assignments other than harmless ones stay in the command text that permission rules match, so `Bash(git diff *)` no longer covers `GIT_EXTERNAL_DIFF=x git diff`. `SplitCommands` returns them too.
+- tools: shell commands run with git's `safe.bareRepository=explicit`, so that a bare repository the agent wrote cannot configure programs for read-only git commands to run.
+- tools: Read, Write, Edit, apply_patch, Glob and Grep report the path a symbolic link leads to besides the path given, so a link inside the working directory to a file outside counts as outside, and deny rules for the real path apply.
+- Edits in `.git` and `.keel` directories ask for approval in every mode but `bypassPermissions`, even with allow rules or in `acceptEdits` mode; `plan` and `dontAsk` deny them.
+- sandbox: workspace-write keeps `.keel` read-only as well as `.git`.
+
+### Added
+
+- tools: `StopBackgroundShells` kills the background shells the process started; `keel` calls it on exit.
+
+### Fixed
+
+- Session writes are serialized: the run loop, `Submit`, `Abort` and parallel tools no longer append to the store at once, which made the SQL store fail on duplicate sequence numbers and could order the in-memory log differently from the store.
+- tools: Bash progress reports no longer buffer output without newlines without bound, or copy it on every write.
+- tools: ended background shells are forgotten once BashOutput reported their end, and at most 16 unreported ones are kept.
+- tools: apply_patch puts back the files it already wrote when a later write fails.
+- tools: Write, Edit and apply_patch write through a symbolic link instead of replacing it with a file.
+- tools: Read refuses FIFOs and devices instead of blocking.
+- model: streamed text is assembled in a builder instead of by repeated string concatenation.
+- keel: command hooks run in a process group that a timeout kills, and children that keep the output open no longer hold the hook past it.
+
 ## [0.3.2] - 2026-12-18
 
 Released as `v0.3.2`.

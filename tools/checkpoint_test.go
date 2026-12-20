@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -13,7 +12,7 @@ import (
 )
 
 func TestCheckpointsRewind(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dir := t.TempDir()
 	write(t, dir, map[string]string{"a.txt": "one\n"})
 	cp := NewCheckpoints(filepath.Join(t.TempDir(), "cp"))

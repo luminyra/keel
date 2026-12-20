@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"context"
 	"encoding/json/v2"
 	"os"
 	"path/filepath"
@@ -28,7 +27,7 @@ func newCall(t *testing.T, dir string, state *keel.State, v any) *keel.Call {
 // run runs tool with args and returns the result text and error.
 func run(t *testing.T, tool keel.Tool, dir string, state *keel.State, args any) (keel.Result, string, error) {
 	t.Helper()
-	res, err := tool.Run(context.Background(), newCall(t, dir, state, args))
+	res, err := tool.Run(t.Context(), newCall(t, dir, state, args))
 	var text strings.Builder
 	for _, p := range res.Content {
 		text.WriteString(p.Text)

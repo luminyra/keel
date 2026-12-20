@@ -120,7 +120,7 @@ func webServer(t *testing.T) *httptest.Server {
 func webFetch(t *testing.T, tool keel.Tool, args shArgs) (keel.Result, string, error) {
 	t.Helper()
 	c, _ := shCall(t, "", nil, args)
-	res, err := tool.Run(context.Background(), c)
+	res, err := tool.Run(t.Context(), c)
 	var b strings.Builder
 	for _, p := range res.Content {
 		b.WriteString(p.Text)

@@ -15,6 +15,13 @@ type shCommand struct {
 	// words are the command's words with quotes removed; redirection
 	// targets are not words.
 	words []string
+	// dynamic reports, for each word, that the shell expands it into text
+	// the line does not show: a parameter, a command substitution or an
+	// unquoted glob.
+	dynamic []bool
+	// assigns reports leading variable assignments other than harmless
+	// ones such as LANG, which can change what a command runs.
+	assigns bool
 	// writes reports an output redirection to a file other than
 	// /dev/null.
 	writes bool
@@ -22,10 +29,13 @@ type shCommand struct {
 
 // SplitCommands splits a shell command line into its simple commands, as
 // written, at the operators && || ; | & and newlines. Commands inside
-// $(...), backticks, <(...) and subshell parentheses are listed as commands
-// of their own; here-document bodies are skipped. Leading variable
-// assignments and keywords such as "if" and "do" are left out. It fails on
-// unterminated quotes and substitutions.
+// $(...), backticks, <(...), subshell parentheses and those nested in
+// ${...} and $((...)) are listed as commands of their own; here-document
+// bodies are skipped. Keywords such as "if" and "do" are left out, and so
+// are leading assignments of harmless variables such as LANG and TZ; other
+// assignments stay part of the command, so that a rule for "git diff" does
+// not cover "GIT_EXTERNAL_DIFF=x git diff". It fails on unterminated quotes
+// and substitutions.
 func SplitCommands(line string) ([]string, error) {
 	cmds, err := shSplit(line)
 	if err != nil {
@@ -50,7 +60,20 @@ var shKeywords = map[string]bool{
 // not commands.
 var shClosers = map[string]bool{"fi": true, "done": true, "esac": true, "}": true}
 
-var shAssignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?\+?=`)
+var shAssignment = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)(\[[^]]*\])?\+?=`)
+
+// shHarmlessVars are variables whose assignment before a command changes
+// nothing it runs or writes. LC_* variables count too.
+var shHarmlessVars = map[string]bool{
+	"LANG": true, "LANGUAGE": true, "TZ": true, "NO_COLOR": true, "FORCE_COLOR": true,
+	"CLICOLOR": true, "CLICOLOR_FORCE": true, "COLUMNS": true, "LINES": true,
+}
+
+// shHarmless reports whether an assignment word sets a harmless variable.
+func shHarmless(word string) bool {
+	m := shAssignment.FindStringSubmatch(word)
+	return m != nil && m[2] == "" && (shHarmlessVars[m[1]] || strings.HasPrefix(m[1], "LC_"))
+}
 
 // shLexer splits one line. Nested substitutions recurse with a new lexer.
 type shLexer struct {
@@ -63,8 +86,10 @@ type shLexer struct {
 	start    int         // source offset of the command's first byte
 	words    []string    // unquoted words
 	offsets  [][2]int    // source span of each word
+	dynamic  []bool      // each word is expanded by the shell
 	word     []byte      // the word being read, unquoted
 	inWord   bool        // a word is being read
+	dyn      bool        // the word being read is expanded by the shell
 	wordAt   int         // source offset of the word being read
 	redirect int         // 0 none, 1 output target expected, 2 input target expected
 	writes   bool        // output redirected to a file
@@ -131,6 +156,11 @@ func (l *shLexer) run() error {
 			if err != nil {
 				return err
 			}
+			// ${x:-$(cmd)} runs cmd.
+			if err := l.scan(l.src[l.i+2 : end]); err != nil {
+				return err
+			}
+			l.dyn = true
 			l.word = append(l.word, l.src[l.i:end+1]...)
 			l.i = end + 1
 		case (c == '<' || c == '>') && l.peek(1) == '(':
@@ -143,6 +173,7 @@ func (l *shLexer) run() error {
 			if err := l.nested(l.src[l.i+2 : end]); err != nil {
 				return err
 			}
+			l.dyn = true
 			l.word = append(l.word, l.src[l.i:end+1]...)
 			l.i = end + 1
 		case c == ' ' || c == '\t' || c == '\r':
@@ -186,12 +217,21 @@ func (l *shLexer) run() error {
 			l.redirIn()
 		default:
 			l.begin()
+			if c == '*' || c == '?' || c == '[' || c == '$' && shParamStart(l.peek(1)) {
+				l.dyn = true
+			}
 			l.word = append(l.word, c)
 			l.i++
 		}
 	}
 	l.endCommand()
 	return nil
+}
+
+// shParamStart reports whether c, after a "$", starts a parameter.
+func shParamStart(c byte) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+		strings.IndexByte("@*#?$!-", c) >= 0
 }
 
 func (l *shLexer) peek(n int) byte {
@@ -204,7 +244,7 @@ func (l *shLexer) peek(n int) byte {
 // begin starts a word at the current position if none is being read.
 func (l *shLexer) begin() {
 	if !l.inWord {
-		l.inWord, l.wordAt, l.word = true, l.i, l.word[:0]
+		l.inWord, l.wordAt, l.word, l.dyn = true, l.i, l.word[:0], false
 	}
 }
 
@@ -228,6 +268,7 @@ func (l *shLexer) endWord() {
 	}
 	l.words = append(l.words, w)
 	l.offsets = append(l.offsets, [2]int{l.wordAt, l.i})
+	l.dynamic = append(l.dynamic, l.dyn)
 }
 
 // fdPrefix turns a word of digits right before a redirection into its file
@@ -285,7 +326,11 @@ func (l *shLexer) redirIn() {
 		if delim != "" {
 			l.heredocs = append(l.heredocs, shHeredoc{delim: delim, tabs: tabs})
 		}
-	case l.peek(0) == '&' || l.peek(0) == '>':
+	case l.peek(0) == '>':
+		// <> opens the file for reading and writing, creating it.
+		l.i++
+		l.redirect = 1
+	case l.peek(0) == '&':
 		l.i++
 		l.redirect = 2
 	default:
@@ -344,6 +389,9 @@ func (l *shLexer) double() error {
 				return err
 			}
 		default:
+			if c == '$' && (l.peek(1) == '{' || shParamStart(l.peek(1))) {
+				l.dyn = true
+			}
 			l.word = append(l.word, c)
 			l.i++
 		}
@@ -366,31 +414,77 @@ func (l *shLexer) backtick() error {
 	if err := l.nested(inner); err != nil {
 		return err
 	}
+	l.dyn = true
 	l.word = append(l.word, l.src[l.i:j+1]...)
 	l.i = j + 1
 	return nil
 }
 
 func (l *shLexer) dollarParen() error {
-	if l.peek(2) == '(' {
-		// $(( arithmetic )) runs no command.
-		end, err := shMatch(l.src, l.i+2, '(', ')')
-		if err != nil {
-			return err
-		}
-		l.word = append(l.word, l.src[l.i:end+1]...)
-		l.i = end + 1
-		return nil
-	}
 	end, err := shMatch(l.src, l.i+2, '(', ')')
 	if err != nil {
 		return err
 	}
-	if err := l.nested(l.src[l.i+2 : end]); err != nil {
+	if l.peek(2) == '(' {
+		// $(( arithmetic )) is no command, but substitutions inside it run.
+		err = l.scan(l.src[l.i+3 : end])
+	} else {
+		err = l.nested(l.src[l.i+2 : end])
+	}
+	if err != nil {
 		return err
 	}
+	l.dyn = true
 	l.word = append(l.word, l.src[l.i:end+1]...)
 	l.i = end + 1
+	return nil
+}
+
+// scan finds the substitutions in text that is not itself a command, such
+// as an arithmetic expression or a parameter expansion, and keeps their
+// commands for the current command.
+func (l *shLexer) scan(s string) error {
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == '\\':
+			i++
+		case c == '\'':
+			end := strings.IndexByte(s[i+1:], '\'')
+			if end < 0 {
+				return errShUnterminated
+			}
+			i += end + 1
+		case c == '`':
+			j := i + 1
+			for j < len(s) && s[j] != '`' {
+				if s[j] == '\\' {
+					j++
+				}
+				j++
+			}
+			if j >= len(s) {
+				return errShUnterminated
+			}
+			if err := l.nested(strings.ReplaceAll(s[i+1:j], "\\`", "`")); err != nil {
+				return err
+			}
+			i = j
+		case (c == '$' || c == '<' || c == '>') && i+1 < len(s) && s[i+1] == '(':
+			end, err := shMatch(s, i+2, '(', ')')
+			if err != nil {
+				return err
+			}
+			if c == '$' && i+2 < len(s) && s[i+2] == '(' {
+				err = l.scan(s[i+3 : end])
+			} else {
+				err = l.nested(s[i+2 : end])
+			}
+			if err != nil {
+				return err
+			}
+			i = end
+		}
+	}
 	return nil
 }
 
@@ -446,17 +540,36 @@ func shMatch(s string, from int, open, close byte) (int, error) {
 // endCommand finishes the current command and its substitutions.
 func (l *shLexer) endCommand() {
 	l.endWord()
-	words, offsets := l.words, l.offsets
-	// Drop keywords and leading assignments.
-	for len(words) > 0 && (shKeywords[words[0]] || shAssignment.MatchString(words[0])) {
-		words, offsets = words[1:], offsets[1:]
+	words, offsets, dynamic := l.words, l.offsets, l.dynamic
+	// Drop keywords and harmless leading assignments. Other assignments
+	// stay in the text.
+	from, to, assigns := -1, 0, false
+	for len(words) > 0 {
+		if shAssignment.MatchString(words[0]) {
+			if !shHarmless(words[0]) {
+				assigns = true
+				if from < 0 {
+					from = offsets[0][0]
+				}
+				to = offsets[0][1]
+			}
+		} else if !shKeywords[words[0]] || from >= 0 {
+			break
+		}
+		words, offsets, dynamic = words[1:], offsets[1:], dynamic[1:]
 	}
-	if len(words) > 0 && !(len(words) == 1 && shClosers[words[0]]) {
-		text := strings.TrimSpace(l.src[offsets[0][0]:offsets[len(offsets)-1][1]])
-		l.out = append(l.out, shCommand{text: text, words: slices.Clone(words), writes: l.writes})
+	if len(words) > 0 && !(len(words) == 1 && shClosers[words[0]]) || assigns {
+		if from < 0 {
+			from = offsets[0][0]
+		}
+		if len(offsets) > 0 {
+			to = offsets[len(offsets)-1][1]
+		}
+		text := strings.TrimSpace(l.src[from:to])
+		l.out = append(l.out, shCommand{text: text, words: slices.Clone(words), dynamic: slices.Clone(dynamic), writes: l.writes, assigns: assigns})
 	}
 	l.out = append(l.out, l.cmds...)
-	l.words, l.offsets, l.cmds, l.writes, l.redirect = nil, nil, nil, false, 0
+	l.words, l.offsets, l.dynamic, l.cmds, l.writes, l.redirect = nil, nil, nil, nil, false, 0
 }
 
 // shSafe reports whether every command of a line only reads.
@@ -465,18 +578,19 @@ func shSafe(cmds []shCommand) bool {
 		return false
 	}
 	for _, c := range cmds {
-		if c.writes || !shReadOnly(c.words) {
+		if c.writes || c.assigns || !shReadOnly(c.words, c.dynamic) {
 			return false
 		}
 	}
 	return true
 }
 
-// shSimpleReaders are commands that only read whatever their arguments.
+// shSimpleReaders are commands that only read whatever their arguments,
+// even arguments the shell expands from a glob or substitution.
 var shSimpleReaders = map[string]bool{
 	"ls": true, "pwd": true, "cat": true, "head": true, "tail": true, "wc": true,
-	"echo": true, "printf": true, "which": true, "whereis": true, "type": true,
-	"file": true, "stat": true, "du": true, "df": true, "tree": true, "cut": true,
+	"echo": true, "which": true, "whereis": true, "type": true,
+	"stat": true, "du": true, "df": true, "cut": true,
 	"tr": true, "diff": true, "cmp": true, "grep": true, "egrep": true, "fgrep": true,
 	"true": true, "false": true, "whoami": true, "id": true, "uname": true,
 	"basename": true, "dirname": true, "realpath": true, "readlink": true,
@@ -495,16 +609,54 @@ var shVersionTools = map[string]bool{
 	"docker": true, "kubectl": true, "terraform": true, "swift": true, "dotnet": true,
 }
 
+// shSystemDirs are the directories a command named by its path may be in
+// and still count as the system's.
+var shSystemDirs = []string{"/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/"}
+
 var shSedScript = regexp.MustCompile(`^[0-9,$p;\s]+$`)
 
-// shReadOnly reports whether one command, as words, only reads.
-func shReadOnly(w []string) bool {
-	if len(w) == 0 {
+// shLong reports whether arg is a long option that getopt_long-style
+// parsers read as one of names, which they accept abbreviated: "--out=f"
+// is "--output=f".
+func shLong(arg string, names ...string) bool {
+	name, _, _ := strings.Cut(arg, "=")
+	if len(name) < 3 || !strings.HasPrefix(name, "--") {
+		return false
+	}
+	return slices.ContainsFunc(names, func(n string) bool { return strings.HasPrefix(n, name) })
+}
+
+// shShort reports whether arg is a group of short options, as in "-uo",
+// that includes one of letters.
+func shShort(arg, letters string) bool {
+	return len(arg) > 1 && arg[0] == '-' && arg[1] != '-' && strings.ContainsAny(arg[1:], letters)
+}
+
+// shGoFlag returns the name of a go command flag, which takes one or two
+// dashes: "-toolexec=x" and "--toolexec" are both "toolexec".
+func shGoFlag(arg string) string {
+	if !strings.HasPrefix(arg, "-") {
+		return ""
+	}
+	name, _, _ := strings.Cut(strings.TrimPrefix(arg[1:], "-"), "=")
+	return name
+}
+
+// shReadOnly reports whether one command, as words, only reads. dynamic
+// marks the words the shell expands.
+func shReadOnly(w []string, dynamic []bool) bool {
+	if len(w) == 0 || slices.Index(dynamic, true) == 0 {
 		return false
 	}
 	name := w[0]
-	if i := strings.LastIndexByte(name, '/'); i >= 0 {
-		name = name[i+1:]
+	if strings.Contains(name, "/") {
+		// A path names this program only in the system's directories:
+		// ./ls or bin/cat may be anything.
+		dir, base, _ := strings.CutLast(name, "/")
+		if !slices.Contains(shSystemDirs, dir+"/") {
+			return false
+		}
+		name = base
 	}
 	args := w[1:]
 	if len(args) == 1 && shVersionTools[name] {
@@ -516,9 +668,26 @@ func shReadOnly(w []string) bool {
 	if shSimpleReaders[name] {
 		return true
 	}
+	// The other commands have options that write or run programs, and an
+	// expanded word may turn out to be one: sort * with a file named
+	// --compress-program=sh.
+	if slices.Contains(dynamic, true) {
+		return false
+	}
 	switch name {
+	case "printf":
+		// -v assigns a variable, such as PATH for the next command.
+		return len(args) == 0 || !strings.HasPrefix(args[0], "-v")
+	case "file":
+		// -C compiles a magic file, writing it.
+		return !slices.ContainsFunc(args, func(a string) bool { return shShort(a, "C") || shLong(a, "--compile") })
+	case "tree":
+		// -o writes the listing to a file; -R writes one in every directory.
+		return !slices.ContainsFunc(args, func(a string) bool { return shShort(a, "oR") || shLong(a, "--output") })
 	case "sort":
-		return !slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "-o") || strings.HasPrefix(a, "--output") })
+		return !slices.ContainsFunc(args, func(a string) bool {
+			return shShort(a, "o") || shLong(a, "--output", "--compress-program")
+		})
 	case "uniq":
 		n := 0
 		for _, a := range args {
@@ -538,7 +707,7 @@ func shReadOnly(w []string) bool {
 		}
 		return true
 	case "date":
-		return !slices.ContainsFunc(args, func(a string) bool { return a == "-s" || strings.HasPrefix(a, "--set") })
+		return !slices.ContainsFunc(args, func(a string) bool { return shShort(a, "s") || shLong(a, "--set") })
 	case "env":
 		return len(args) == 0
 	case "hostname":
@@ -559,26 +728,43 @@ func shReadOnly(w []string) bool {
 	case "git":
 		return shGitReadOnly(args)
 	case "go":
-		if len(args) == 0 {
-			return false
-		}
-		switch args[0] {
-		case "version", "list", "doc":
-			return true
-		case "env":
-			return !slices.ContainsFunc(args[1:], func(a string) bool { return a == "-w" || a == "-u" })
-		}
+		return shGoReadOnly(args)
+	}
+	return false
+}
+
+// shGoReadOnly reports whether a go command only reads.
+func shGoReadOnly(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	flags := func(bad ...string) bool {
+		return !slices.ContainsFunc(args[1:], func(a string) bool { return slices.Contains(bad, shGoFlag(a)) })
+	}
+	switch args[0] {
+	case "version":
+		return true
+	case "list":
+		// -export and -compiled build packages, -toolexec and -exec run
+		// any program.
+		return flags("toolexec", "exec", "export", "compiled")
+	case "doc":
+		// -http downloads and runs a documentation server.
+		return flags("http")
+	case "env":
+		return flags("w", "u")
 	}
 	return false
 }
 
 func shGitReadOnly(args []string) bool {
-	// Global options before the subcommand.
+	// Global options before the subcommand. --git-dir and --work-tree are
+	// out: a repository the agent wrote can configure programs to run.
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
 		switch {
 		case args[0] == "-C" && len(args) > 1:
 			args = args[2:]
-		case args[0] == "--no-pager", strings.HasPrefix(args[0], "--git-dir="), strings.HasPrefix(args[0], "--work-tree="):
+		case args[0] == "--no-pager":
 			args = args[1:]
 		default:
 			return false // -c can set a pager or an alias that runs anything
@@ -589,13 +775,16 @@ func shGitReadOnly(args []string) bool {
 	}
 	sub, rest := args[0], args[1:]
 	if slices.ContainsFunc(rest, func(a string) bool {
-		return strings.HasPrefix(a, "--output") || strings.HasPrefix(a, "--ext-diff") || a == "-o"
+		return a == "-o" || shLong(a, "--output", "--ext-diff", "--open-files-in-pager")
 	}) {
 		return false
 	}
 	switch sub {
+	case "grep":
+		// -O runs the given program on the matching files.
+		return !slices.ContainsFunc(rest, func(a string) bool { return shShort(a, "O") })
 	case "status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "describe",
-		"shortlog", "grep", "ls-tree", "cat-file", "rev-list", "show-ref", "reflog", "merge-base":
+		"shortlog", "ls-tree", "cat-file", "rev-list", "show-ref", "reflog", "merge-base":
 		return sub != "reflog" || len(rest) == 0 || rest[0] == "show"
 	case "branch":
 		takesValue := false

@@ -116,7 +116,6 @@ func writeLine(w io.Writer, v any) {
 type renderer struct {
 	out, info io.Writer
 	midLine   bool
-	thinking  bool
 }
 
 func (r *renderer) newline() {

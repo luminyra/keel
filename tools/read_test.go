@@ -146,7 +146,7 @@ func TestReadRecords(t *testing.T) {
 func TestReadCanceled(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, map[string]string{"a.txt": "x\n"})
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := Read(Options{}).Run(ctx, newCall(t, dir, nil, m{"file_path": "a.txt"})); err == nil {
 		t.Fatal("no error")

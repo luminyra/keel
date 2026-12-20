@@ -99,11 +99,13 @@ func (h *commandHooks) run(ctx context.Context, hc HookConfig, input map[string]
 	cmd.Stdin = bytes.NewReader(data)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	hookGroup(cmd)
+	// Children that keep the output open must not hang the hook.
+	cmd.WaitDelay = 2 * time.Second
 	err := cmd.Run()
 	r := hookResult{stdout: strings.TrimSpace(stdout.String()), stderr: strings.TrimSpace(stderr.String())}
-	var exit *exec.ExitError
-	switch {
-	case errors.As(err, &exit):
+	switch exit, ok := errors.AsType[*exec.ExitError](err); {
+	case ok:
 		r.code = exit.ExitCode()
 	case err != nil:
 		r.code = 1

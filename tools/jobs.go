@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -20,7 +21,40 @@ const (
 	jobMaxRunning = 16
 	// jobBufferBytes is how much unread output a background shell keeps.
 	jobBufferBytes = 1 << 20
+	// jobMaxEnded caps the ended background shells a session keeps for
+	// BashOutput to report on.
+	jobMaxEnded = 16
 )
+
+// liveJobs are the background shells of this process that are running.
+var liveJobs sync.Map // *job → struct{}
+
+// StopBackgroundShells kills every background shell this process started
+// with Bash run_in_background, with everything they started, and waits up
+// to five seconds for them to end. Background shells run in process groups
+// of their own and outlive the program unless it calls this before it
+// exits.
+func StopBackgroundShells() {
+	var jobs []*job
+	liveJobs.Range(func(k, _ any) bool {
+		jobs = append(jobs, k.(*job))
+		return true
+	})
+	deadline := time.After(5 * time.Second)
+	for _, j := range jobs {
+		j.mu.Lock()
+		j.killed = true
+		j.mu.Unlock()
+		_ = bashKill(j.cmd)
+	}
+	for _, j := range jobs {
+		select {
+		case <-j.done:
+		case <-deadline:
+			return
+		}
+	}
+}
 
 // jobsKey is the key of a session's background shells in keel.State.
 type jobsKey struct{}
@@ -45,6 +79,8 @@ type job struct {
 	dropped int64  // unread output dropped for space
 	code    int
 	killed  bool
+	// reported is set once BashOutput has reported the shell ended.
+	reported bool
 }
 
 func (j *job) Write(p []byte) (int, error) {
@@ -76,7 +112,7 @@ func jobsOf(call *keel.Call) (*jobRegistry, error) {
 }
 
 // jobStart starts a command in the background. The process outlives the
-// call; KillShell or the end of the program stops it.
+// call; KillShell or [StopBackgroundShells] stops it.
 func jobStart(_ context.Context, o BashOptions, call *keel.Call, line string, unsandboxed bool) (keel.Result, error) {
 	reg, err := jobsOf(call)
 	if err != nil {
@@ -84,6 +120,7 @@ func jobStart(_ context.Context, o BashOptions, call *keel.Call, line string, un
 	}
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
+	reg.prune()
 	running := 0
 	for _, j := range reg.jobs {
 		if j.running() {
@@ -104,16 +141,43 @@ func jobStart(_ context.Context, o BashOptions, call *keel.Call, line string, un
 		return keel.Result{}, fmt.Errorf("start command: %w", err)
 	}
 	reg.jobs[j.id] = j
+	liveJobs.Store(j, struct{}{})
 	go func() {
 		err := cmd.Wait()
 		j.mu.Lock()
 		j.code = bashExitCode(cmd, err)
 		j.mu.Unlock()
+		liveJobs.Delete(j)
 		close(j.done)
 	}()
 	text := fmt.Sprintf("Started background shell %s (process %d). Read its output with BashOutput {\"bash_id\": %q}; stop it with KillShell {\"shell_id\": %q}.",
 		j.id, cmd.Process.Pid, j.id, j.id)
 	return keel.Result{Content: keel.Text(text).Content, Details: BashDetails{ShellID: j.id}}, nil
+}
+
+// prune forgets ended shells whose end BashOutput reported, and the oldest
+// ended ones beyond jobMaxEnded. reg.mu is held.
+func (reg *jobRegistry) prune() {
+	var ended []*job
+	for id, j := range reg.jobs {
+		if j.running() {
+			continue
+		}
+		j.mu.Lock()
+		reported := j.reported
+		j.mu.Unlock()
+		if reported {
+			delete(reg.jobs, id)
+		} else {
+			ended = append(ended, j)
+		}
+	}
+	if len(ended) > jobMaxEnded {
+		slices.SortFunc(ended, func(a, b *job) int { return a.started.Compare(b.started) })
+		for _, j := range ended[:len(ended)-jobMaxEnded] {
+			delete(reg.jobs, j.id)
+		}
+	}
 }
 
 func (reg *jobRegistry) get(id string) (*job, error) {
@@ -198,6 +262,7 @@ func (t *bashOutputTool) Run(_ context.Context, call *keel.Call) (keel.Result, e
 	j.mu.Lock()
 	out, dropped, code, killed := string(j.buf), j.dropped, j.code, j.killed
 	j.buf, j.dropped = nil, 0
+	j.reported = j.reported || !running
 	j.mu.Unlock()
 	if a.Filter != "" {
 		re := regexp.MustCompile(a.Filter)

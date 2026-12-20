@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -382,6 +383,30 @@ type pending struct {
 	mode   os.FileMode
 }
 
+// write puts the planned content of a file on disk.
+func (f *pending) write() error {
+	if f.after == nil {
+		if err := os.Remove(f.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if f.before == nil {
+		if err := os.MkdirAll(filepath.Dir(f.path), 0o755); err != nil {
+			return err
+		}
+	}
+	return writeAtomic(f.path, f.after, f.mode)
+}
+
+// undo restores the content a file had before write.
+func (f *pending) undo() error {
+	if f.before == nil {
+		return os.Remove(f.path)
+	}
+	return writeAtomic(f.path, f.before, f.mode)
+}
+
 func (t *patchTool) Run(_ context.Context, call *keel.Call) (keel.Result, error) {
 	var a patchArgs
 	if err := call.Decode(&a); err != nil {
@@ -482,33 +507,32 @@ func (t *patchTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 	}
 	var b strings.Builder
 	b.WriteString("Success. Updated the following files:\n")
+	var written []*pending
 	for _, p := range order {
 		f := plan[p]
-		switch {
-		case f.after == nil && f.before == nil:
+		if f.after == nil && f.before == nil {
 			continue
+		}
+		if err := f.write(); err != nil {
+			// Put back what was written, so that a failed patch changes
+			// nothing.
+			for _, w := range slices.Backward(written) {
+				err = errors.Join(err, w.undo())
+			}
+			return keel.Result{}, err
+		}
+		written = append(written, f)
+		switch {
 		case f.after == nil:
-			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return keel.Result{}, err
-			}
 			fmt.Fprintf(&b, "D %s\n", p)
+			continue
+		case f.before == nil:
+			fmt.Fprintf(&b, "A %s\n", p)
 		default:
-			if f.before == nil {
-				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-					return keel.Result{}, err
-				}
-			}
-			if err := writeAtomic(p, f.after, f.mode); err != nil {
-				return keel.Result{}, err
-			}
-			if info, err := os.Stat(p); err == nil {
-				remember(call, p, info, true)
-			}
-			if f.before == nil {
-				fmt.Fprintf(&b, "A %s\n", p)
-			} else {
-				fmt.Fprintf(&b, "M %s\n", p)
-			}
+			fmt.Fprintf(&b, "M %s\n", p)
+		}
+		if info, err := os.Stat(p); err == nil {
+			remember(call, p, info, true)
 		}
 	}
 	return keel.Result{Content: keel.Text(strings.TrimRight(b.String(), "\n")).Content, Details: PatchDetails{Files: files, Changes: changes}}, nil

@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -131,7 +130,7 @@ func (e *env) run(stdin string, args ...string) (code int, stdout, stderr string
 	if len(args) > 2 && (args[2] == "rpc" || args[2] == "sessions") {
 		args = append([]string{args[2], "--cwd", e.dir}, args[3:]...)
 	}
-	code = run(context.Background(), args, strings.NewReader(stdin), &out, &errb, e.getenv)
+	code = run(e.t.Context(), args, strings.NewReader(stdin), &out, &errb, e.getenv)
 	return code, out.String(), errb.String()
 }
 
@@ -293,7 +292,7 @@ func TestRPC(t *testing.T) {
 	done := make(chan int)
 	go func() {
 		var errb bytes.Buffer
-		done <- run(context.Background(), []string{"rpc", "--cwd", e.dir, "--session", "r1"}, inR, outW, &errb, e.getenv)
+		done <- run(t.Context(), []string{"rpc", "--cwd", e.dir, "--session", "r1"}, inR, outW, &errb, e.getenv)
 		outW.Close()
 	}()
 	var mu sync.Mutex
@@ -507,13 +506,13 @@ func TestErrorsAndUsage(t *testing.T) {
 		t.Error("empty prompt")
 	}
 	var out bytes.Buffer
-	if run(context.Background(), []string{"version"}, nil, &out, io.Discard, e.getenv) != 0 || !strings.HasPrefix(out.String(), "keel ") {
+	if run(t.Context(), []string{"version"}, nil, &out, io.Discard, e.getenv) != 0 || !strings.HasPrefix(out.String(), "keel ") {
 		t.Error("version")
 	}
-	if run(context.Background(), []string{"help"}, nil, io.Discard, io.Discard, e.getenv) != 0 {
+	if run(t.Context(), []string{"help"}, nil, io.Discard, io.Discard, e.getenv) != 0 {
 		t.Error("help")
 	}
-	if run(context.Background(), []string{"-h"}, nil, io.Discard, io.Discard, e.getenv) != 0 {
+	if run(t.Context(), []string{"-h"}, nil, io.Discard, io.Discard, e.getenv) != 0 {
 		t.Error("-h")
 	}
 	delete(e.vars, "ANTHROPIC_API_KEY")
@@ -628,7 +627,7 @@ func TestCommandHookMatchers(t *testing.T) {
 	if !h.matches(HookConfig{Matcher: "Edit|Write"}, "Write") || h.matches(HookConfig{Matcher: "Edit|Write"}, "Read") {
 		t.Error("list matcher")
 	}
-	ctx := context.Background()
+	ctx := t.Context()
 	dir := t.TempDir()
 	h, _ = newCommandHooks(HooksConfig{PreToolUse: []HookConfig{
 		{Command: `cat >/dev/null; echo '{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"check","updatedInput":{"command":"ls"}}}'`},
@@ -654,6 +653,13 @@ func TestCommandHookMatchers(t *testing.T) {
 	h, _ = newCommandHooks(HooksConfig{PreToolUse: []HookConfig{{Command: "sleep 5", Timeout: 50 * time.Millisecond}}}, dir, func(string) string { return "" })
 	if v := h.preToolUse(ctx, call); v.Effect != "" {
 		t.Errorf("timed out hook = %+v", v)
+	}
+	// A child that keeps the output open does not outlast the timeout.
+	h, _ = newCommandHooks(HooksConfig{PreToolUse: []HookConfig{{Command: "sleep 30 & sleep 30", Timeout: 50 * time.Millisecond}}}, dir, func(string) string { return "" })
+	start := time.Now()
+	h.preToolUse(ctx, call)
+	if d := time.Since(start); d > 10*time.Second {
+		t.Errorf("a hook with a lingering child took %s", d)
 	}
 }
 

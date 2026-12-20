@@ -158,6 +158,23 @@ func TestPolicyCheck(t *testing.T) {
 		{ModeDontAsk, nil, bash, Scope{Commands: []string{"ls"}, Unsandboxed: true}, Deny},
 		{ModePlan, nil, bash, Scope{Commands: []string{"ls"}, Unsandboxed: true}, Deny},
 		{ModeDefault, rules(Deny, "Bash(rm *)"), bash, Scope{Commands: []string{"rm x"}, Unsandboxed: true}, Deny},
+		// .git and .keel edits always ask, except in bypass mode.
+		{ModeAcceptEdits, nil, edit, Scope{Paths: []string{"/work/.git/config"}}, Ask},
+		{ModeAcceptEdits, nil, edit, Scope{Paths: []string{"/work/.git/hooks/pre-commit"}}, Ask},
+		{ModeAcceptEdits, nil, edit, Scope{Paths: []string{"/work/.keel/config.toml"}}, Ask},
+		{ModeAcceptEdits, nil, edit, Scope{Paths: []string{"/work/sub/.git"}}, Ask},
+		{ModeAcceptEdits, nil, edit, Scope{Paths: []string{"/work/link", "/work/.git/config"}}, Ask},
+		{ModeAcceptEdits, rules(Allow, "Edit"), edit, Scope{Paths: []string{"/work/.keel/config.toml"}}, Ask},
+		{ModeDontAsk, rules(Allow, "Edit"), edit, Scope{Paths: []string{"/work/.git/config"}}, Deny},
+		{ModeBypass, nil, edit, Scope{Paths: []string{"/work/.git/config"}}, Allow},
+		{ModeDefault, rules(Deny, "Edit(.git/**)"), edit, Scope{Paths: []string{"/work/.git/config"}}, Deny},
+		{ModeAcceptEdits, nil, edit, Scope{Paths: []string{"/work/.github/x.yml", "/work/.gitignore", "/work/a.keel"}}, Allow},
+		{ModeDefault, nil, read, Scope{Paths: []string{"/work/.git/config"}}, Allow},
+		// A link inside the directory to a file outside it is outside.
+		{ModeAcceptEdits, nil, edit, Scope{Paths: []string{"/work/link", "/elsewhere/a"}}, Ask},
+		{ModeDefault, nil, read, Scope{Paths: []string{"/work/link", "/elsewhere/a"}}, Ask},
+		{ModeDefault, rules(Deny, "Read(//elsewhere/**)"), read, Scope{Paths: []string{"/work/link", "/elsewhere/a"}}, Deny},
+		{ModeDefault, rules(Allow, "Read(link)"), read, Scope{Paths: []string{"/work/link", "/elsewhere/a"}}, Ask},
 	} {
 		p := Policy{Mode: tc.mode}
 		v := p.check(tc.spec, call, tc.sc, tc.rules)

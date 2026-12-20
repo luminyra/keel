@@ -2,9 +2,9 @@ package tools
 
 import (
 	"context"
-	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -51,11 +51,12 @@ func TestBackgroundShell(t *testing.T) {
 
 func TestKillShell(t *testing.T) {
 	dir := t.TempDir()
-	marker := filepath.Join(dir, "marker")
+	pidFile := filepath.Join(dir, "pid")
 	state := &keel.State{}
 	o := BashOptions{}
-	res, _ := shRun(t, Bash(o), dir, state, shArgs{"command": "(sleep 1; touch " + marker + ") & sleep 30", "run_in_background": true})
+	res, _ := shRun(t, Bash(o), dir, state, shArgs{"command": "sleep 30 & echo $! > " + pidFile + "; sleep 30", "run_in_background": true})
 	id := res.Details.(BashDetails).ShellID
+	child := childPID(t, pidFile)
 	_, text := shRun(t, KillShell(o), dir, state, shArgs{"shell_id": id})
 	if !strings.Contains(text, "Killed shell "+id) {
 		t.Errorf("kill: %s", text)
@@ -64,9 +65,42 @@ func TestKillShell(t *testing.T) {
 	if d := res.Details.(BashOutputDetails); d.Running || !strings.Contains(text, "killed") {
 		t.Errorf("after kill: %+v %s", d, text)
 	}
-	time.Sleep(1500 * time.Millisecond)
-	if _, err := os.Stat(marker); err == nil {
-		t.Error("a child survived KillShell")
+	waitGone(t, child)
+}
+
+func TestStopBackgroundShells(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "pid")
+	state := &keel.State{}
+	o := BashOptions{}
+	res, _ := shRun(t, Bash(o), dir, state, shArgs{"command": "sleep 30 & echo $! > " + pidFile + "; sleep 30", "run_in_background": true})
+	id := res.Details.(BashDetails).ShellID
+	child := childPID(t, pidFile)
+	StopBackgroundShells()
+	waitGone(t, child)
+	res, text := shRun(t, BashOutput(o), dir, state, shArgs{"bash_id": id})
+	if d := res.Details.(BashOutputDetails); d.Running || !strings.Contains(text, "killed") {
+		t.Errorf("after stop: %+v %s", d, text)
+	}
+	StopBackgroundShells() // nothing left
+}
+
+func TestJobsPruned(t *testing.T) {
+	reg := &jobRegistry{jobs: map[string]*job{}}
+	ended := func(id string, at time.Time, reported bool) {
+		j := &job{id: id, started: at, done: make(chan struct{}), reported: reported}
+		close(j.done)
+		reg.jobs[id] = j
+	}
+	now := time.Now()
+	ended("read", now, true)
+	for i := range jobMaxEnded + 2 {
+		ended("bash_"+strconv.Itoa(i), now.Add(time.Duration(i)*time.Second), false)
+	}
+	reg.jobs["running"] = &job{id: "running", started: now, done: make(chan struct{})}
+	reg.prune()
+	if len(reg.jobs) != jobMaxEnded+1 || reg.jobs["read"] != nil || reg.jobs["bash_0"] != nil || reg.jobs["bash_1"] != nil || reg.jobs["running"] == nil {
+		t.Errorf("kept %d jobs", len(reg.jobs))
 	}
 }
 
@@ -86,7 +120,7 @@ func TestBackgroundLimitsAndErrors(t *testing.T) {
 		}
 	})
 	c, _ := shCall(t, dir, state, shArgs{"command": "sleep 1", "run_in_background": true})
-	if _, err := Bash(o).Run(context.Background(), c); err == nil || !strings.Contains(err.Error(), "already running") {
+	if _, err := Bash(o).Run(t.Context(), c); err == nil || !strings.Contains(err.Error(), "already running") {
 		t.Errorf("17th shell: %v", err)
 	}
 	for _, tc := range []struct {
@@ -107,11 +141,11 @@ func TestBackgroundLimitsAndErrors(t *testing.T) {
 		{Bash(BashOptions{Shell: "/nonexistent/sh"}), &keel.State{}, shArgs{"command": "true", "run_in_background": true}, "start command"},
 	} {
 		c, _ := shCall(t, dir, tc.state, tc.args)
-		if _, err := tc.tool.Run(context.Background(), c); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if _, err := tc.tool.Run(t.Context(), c); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s %v: %v, want %q", tc.tool.Spec().Name, tc.args, err, tc.want)
 		}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	c, _ = shCall(t, dir, state, shArgs{"shell_id": ids[0]})
 	// A canceled kill still kills; it may or may not wait.
@@ -145,7 +179,7 @@ func TestKillShellStuck(t *testing.T) {
 	j := &job{id: "bash_1", started: time.Now(), done: make(chan struct{}), cmd: exec.Command("true")}
 	state := &keel.State{}
 	state.Store(jobsKey{}, &jobRegistry{jobs: map[string]*job{"bash_1": j}})
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 	c, _ := shCall(t, "", state, shArgs{"shell_id": "bash_1"})
 	if _, err := KillShell(BashOptions{}).Run(ctx, c); err == nil {

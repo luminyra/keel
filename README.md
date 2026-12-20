@@ -203,11 +203,14 @@ agent.Policy = keel.Policy{Mode: keel.ModeDefault, Rules: append(rules, deny), A
 The decision for each call, in order:
 
 1. A matching deny rule denies; a matching ask rule asks.
-2. `bypassPermissions` allows everything; `plan` allows only read-only tools; `acceptEdits` allows edits inside the working directory.
-3. The call is allowed when every command, path and domain it touches is covered by an allow rule, or when the tool is read-only and stays inside the working directory.
-4. `dontAsk` denies the rest; the other modes ask.
+2. Edits inside a `.git` or `.keel` directory ask, whatever the rules, except in `bypassPermissions` mode; `plan` and `dontAsk` deny them. Hooks, git configuration and project configuration run programs or grant permissions later.
+3. `bypassPermissions` allows everything; `plan` allows only read-only tools; `acceptEdits` allows edits inside the working directory.
+4. The call is allowed when every command, path and domain it touches is covered by an allow rule, or when the tool is read-only and stays inside the working directory.
+5. `dontAsk` denies the rest; the other modes ask.
 
-Paths follow gitignore: `src/**` and `/src/**` are relative to the working directory, `//etc/**` is absolute, `~/` is your home, and a bare name such as `.env` matches at any depth. `Bash(npm run *)` matches `npm run test` and also `npm run`; a command line joined with `&&`, `;` or `|` must have every part allowed. Hooks run first and may allow, deny, ask or rewrite the arguments.
+Paths follow gitignore: `src/**` and `/src/**` are relative to the working directory, `//etc/**` is absolute, `~/` is your home, and a bare name such as `.env` matches at any depth. A path reached through a symbolic link counts as both the link and where it leads: a link inside the project to a file outside is outside, and deny rules for either path apply. `Bash(npm run *)` matches `npm run test` and also `npm run`; a command line joined with `&&`, `;` or `|` must have every part allowed. Variable assignments before a command stay part of it, except harmless ones such as `LANG`, `LC_*` and `TZ`: `Bash(git diff *)` does not cover `GIT_EXTERNAL_DIFF=x git diff`. Hooks run first and may allow, deny, ask or rewrite the arguments.
+
+Shell commands that only read, such as `ls`, `git status` or `go list`, run without approval. Keel refuses that shortcut for commands with options that write or run programs (`sort --compress-program`, `git grep -O`, `go list -toolexec`, `tree -o`), commands named by a path outside `/bin` and `/usr/bin`, commands after variable assignments, and, for commands other than plain readers like `cat` and `grep`, words the shell expands from a glob or substitution, which could turn into such options. Shell commands run with git's `safe.bareRepository` set to `explicit`, so that a repository the agent wrote cannot configure programs for git to run.
 
 ### Approve calls
 
@@ -273,11 +276,13 @@ prompt, skills, err := project.Load(dir)
 shell := tools.Shell(tools.BashOptions{Dir: dir, Sandbox: &sandbox.Policy{Mode: sandbox.WorkspaceWrite}})
 ```
 
-Commands can then write only to `dir`, the temporary directory and `Writable` paths, never to `.git`. They have no network unless `Network` is true, or `Domains` lists hosts: then keel starts a filtering HTTP proxy, points `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` at it, and lets the sandbox reach that proxy and nothing else. Requests for other hosts get a 403 that says `blocked by the keel sandbox`. `*.example.com` covers the names beneath example.com. On Linux the proxy is reached through `socat`, which must be installed.
+Commands can then write only to `dir`, the temporary directory and `Writable` paths, never to the `.git` and `.keel` directories beneath them. They have no network unless `Network` is true, or `Domains` lists hosts: then keel starts a filtering HTTP proxy, points `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` at it, and lets the sandbox reach that proxy and nothing else. Requests for other hosts get a 403 that says `blocked by the keel sandbox`. `*.example.com` covers the names beneath example.com. On Linux the proxy is reached through `socat`, which must be installed.
 
 `sandbox.Available` reports whether the platform supports it; on other systems, or without `bwrap` on Linux, commands fail with `sandbox.ErrUnavailable` rather than run unconfined.
 
 When a sandboxed command fails with output that looks like a sandbox denial, such as `Operation not permitted` or a failed host lookup, the result says so, and the model can run it again with `dangerously_disable_sandbox: true`. Such a call has `Scope.Unsandboxed` set: no allow rule or mode covers it, so it always asks a person, even in `bypassPermissions` mode, and plan and dontAsk modes deny it. Approving it once adds no rule. `BashOptions.Strict` removes the option.
+
+Background shells, started with `run_in_background`, run in process groups of their own and outlive the call. Call `tools.StopBackgroundShells()` before the program exits to kill them and everything they started.
 
 ### Store sessions in SQL
 
@@ -312,7 +317,7 @@ With checkpoints, Write, Edit and apply_patch store each file's content before a
 
 ### Edit with patches
 
-`tools.ApplyPatch(o)` takes Codex's patch format, which GPT models are trained on: add, delete, update and rename any number of files in one call. Every file is computed before any is written, so a patch that does not apply changes nothing. Hunks match exactly, then ignoring trailing or surrounding whitespace, then typographic punctuation; context lines keep the file's own text.
+`tools.ApplyPatch(o)` takes Codex's patch format, which GPT models are trained on: add, delete, update and rename any number of files in one call. Every file is computed before any is written, so a patch that does not apply changes nothing, and if writing fails part way, the files already written are put back. Hunks match exactly, then ignoring trailing or surrounding whitespace, then typographic punctuation; context lines keep the file's own text.
 
 ### Limit spending
 
@@ -370,7 +375,7 @@ Requests are assembled for the model in use: results are placed right after thei
 | Sessions | `Session`, `Input`, `Run`, `Outcome`, `Status`, `Submit`, `Resume`, `Resolve`, `Abort`, `Compact`, `SetModel`, `Subscribe`, `Pending`, `Queue`, `Queued`, `Entries`, `Messages`, `ErrBusy`, `ErrNotPending` |
 | Models | `Model`, `ModelInfo`, `IsContextOverflow`; `model.Provider`, `model.New`, `model.Anthropic`, `model.OpenAI`, `model.OpenAIResponses`, `model.Gemini`, `model.Compatible`, `model.Lookup` |
 | Tools | `Tool`, `ToolSpec`, `Func`, `Call`, `Result`, `Text`, `Errorf`, `Scoper`, `Scope`, `State`, `TaskTool`, `Subagent`, `GeneralPurpose` |
-| Coding tools | `tools.Files`, `tools.Shell`, `tools.WebFetch`, `tools.Read`, `tools.Write`, `tools.Edit`, `tools.ApplyPatch`, `tools.Glob`, `tools.Grep`, `tools.Bash`, `tools.TodoWrite`, `tools.Todos` |
+| Coding tools | `tools.Files`, `tools.Shell`, `tools.WebFetch`, `tools.Read`, `tools.Write`, `tools.Edit`, `tools.ApplyPatch`, `tools.Glob`, `tools.Grep`, `tools.Bash`, `tools.StopBackgroundShells`, `tools.TodoWrite`, `tools.Todos` |
 | Undo | `tools.Checkpoints`, `tools.NewCheckpoints`, `tools.FileChange`, `tools.Changes`, `Checkpoints.Restore`, `Checkpoints.Rewind`, `tools.LastPrompt`, `tools.ErrConflict` |
 | Cost | `Agent.Prices`, `Agent.MaxCost`, `Message.Cost`, `Outcome.Cost`, `Session.Cost` |
 | Permissions | `Policy`, `Mode`, `Rule`, `ParseRule`, `Effect`, `Approver`, `ApproverFunc`, `ApprovalRequest`, `Approval`, `Decision`, `ErrPending`, `Glob` |

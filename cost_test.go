@@ -1,7 +1,6 @@
 package keel_test
 
 import (
-	"context"
 	"strings"
 	"testing"
 
@@ -89,7 +88,7 @@ func TestCompactionCost(t *testing.T) {
 	m := keeltest.New(keeltest.Reply{Text: "a"}, keeltest.Reply{Text: "summary"})
 	s := open(t, &keel.Agent{Model: m, Prices: prices(t)}, "cc")
 	submit(t, s, "hello")
-	if err := s.Compact(context.Background(), ""); err != nil {
+	if err := s.Compact(t.Context(), ""); err != nil {
 		t.Fatal(err)
 	}
 	if s.Cost() != 2*reply {

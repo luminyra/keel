@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -19,7 +20,8 @@ const (
 	// ModeDefault asks before anything that is not read-only inside the
 	// working directory or allowed by a rule.
 	ModeDefault Mode = "default"
-	// ModeAcceptEdits also allows file edits inside the working directory.
+	// ModeAcceptEdits also allows file edits inside the working directory,
+	// except in .git and .keel directories.
 	ModeAcceptEdits Mode = "acceptEdits"
 	// ModePlan allows only read-only tools and denies the rest.
 	ModePlan Mode = "plan"
@@ -355,6 +357,15 @@ func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdic
 		}
 	}
 	inside := len(sc.Paths) > 0 && allInside(sc.Paths, call.Dir)
+	if spec.Edits && mode != ModeBypass && slices.ContainsFunc(sc.Paths, protected) {
+		// Hooks, git configuration and keel's project configuration run
+		// programs or grant permissions later; neither the accept-edits
+		// mode nor allow rules cover editing them.
+		if mode == ModePlan || mode == ModeDontAsk {
+			return verdict{Deny, "edits to .git and .keel directories need approval, and the agent runs without asking"}
+		}
+		return verdict{Ask, "edits a .git or .keel directory"}
+	}
 	switch mode {
 	case ModeBypass:
 		return verdict{Allow, ""}
@@ -425,6 +436,16 @@ func allowed(rules []Rule, name string, sc Scope, dir string) bool {
 		}
 	}
 	return items > 0
+}
+
+// protected reports whether a path is in a .git or .keel directory.
+func protected(p string) bool {
+	for seg := range strings.SplitSeq(filepath.ToSlash(p), "/") {
+		if seg == ".git" || seg == ".keel" {
+			return true
+		}
+	}
+	return false
 }
 
 func allInside(paths []string, dir string) bool {

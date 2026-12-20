@@ -1,7 +1,6 @@
 package tools
 
 import (
-	"context"
 	"encoding/json/v2"
 	"strings"
 	"testing"
@@ -49,18 +48,18 @@ func TestTodosFromLog(t *testing.T) {
 		keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("TodoWrite", `{"todos":[{"content":"bad","status":"x"}]}`)}},
 		keeltest.Reply{Text: "done"},
 	)
-	s, err := (&keel.Agent{Model: m, Tools: []keel.Tool{TodoWrite()}}).Open(context.Background(), "todo")
+	s, err := (&keel.Agent{Model: m, Tools: []keel.Tool{TodoWrite()}}).Open(t.Context(), "todo")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if Todos(s.Entries()) != nil {
 		t.Fatal("todos before any call")
 	}
-	r, err := s.Submit(context.Background(), keel.Input{Text: "go"})
+	r, err := s.Submit(t.Context(), keel.Input{Text: "go"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out, _ := r.Wait(context.Background()); out.Status != keel.StatusDone {
+	if out, _ := r.Wait(t.Context()); out.Status != keel.StatusDone {
 		t.Fatal(out)
 	}
 	got := Todos(s.Entries())

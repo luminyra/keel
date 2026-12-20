@@ -179,6 +179,7 @@ func (a *app) setup() error {
 		bash.Strict = cfg.Sandbox.Strict
 	}
 	ts = append(ts, tools.Shell(bash)...)
+	a.closers = append(a.closers, func() error { tools.StopBackgroundShells(); return nil })
 	ts = append(ts, tools.WebFetch(tools.WebOptions{}))
 
 	docs, derr := project.Instructions(dir, project.InstructionOptions{})

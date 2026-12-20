@@ -81,7 +81,7 @@ func TestGlob(t *testing.T) {
 	if _, _, err := run(t, Glob(Options{}), dir, nil, m{}); err == nil {
 		t.Fatal("no pattern")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if _, err := Glob(Options{}).Run(ctx, newCall(t, dir, nil, m{"pattern": "**"})); err == nil {
 		t.Fatal("canceled walk")

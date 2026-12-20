@@ -200,7 +200,7 @@ func TestProxyForIsShared(t *testing.T) {
 func TestCommandDomainsDarwin(t *testing.T) {
 	exe, _ := os.Executable()
 	stub(t, "darwin", noBwrap, exe)
-	cmd, err := Command(context.Background(), Policy{Mode: WorkspaceWrite, Domains: []string{"darwin.test"}}, t.TempDir(), []string{"true"})
+	cmd, err := Command(t.Context(), Policy{Mode: WorkspaceWrite, Domains: []string{"darwin.test"}}, t.TempDir(), []string{"true"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +214,7 @@ func TestCommandDomainsDarwin(t *testing.T) {
 		t.Errorf("env lacks the proxy: %q", cmd.Env)
 	}
 	// With the network allowed, there is no proxy.
-	cmd, err = Command(context.Background(), Policy{Mode: WorkspaceWrite, Network: true, Domains: []string{"darwin.test"}}, t.TempDir(), []string{"true"})
+	cmd, err = Command(t.Context(), Policy{Mode: WorkspaceWrite, Network: true, Domains: []string{"darwin.test"}}, t.TempDir(), []string{"true"})
 	if err != nil || cmd.Env != nil {
 		t.Fatalf("network: env %q, %v", cmd.Env, err)
 	}
@@ -230,11 +230,11 @@ func TestCommandDomainsLinux(t *testing.T) {
 	}, "")
 	dir := t.TempDir()
 	pol := Policy{Mode: WorkspaceWrite, Domains: []string{"linux.test"}}
-	if _, err := Command(context.Background(), pol, dir, []string{"curl", "x"}); err != errNoBridge {
+	if _, err := Command(t.Context(), pol, dir, []string{"curl", "x"}); err != errNoBridge {
 		t.Fatalf("without socat: %v", err)
 	}
 	socat = "yes"
-	cmd, err := Command(context.Background(), pol, dir, []string{"curl", "x"})
+	cmd, err := Command(t.Context(), pol, dir, []string{"curl", "x"})
 	if err != nil {
 		t.Fatal(err)
 	}

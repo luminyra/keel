@@ -1,7 +1,6 @@
 package project
 
 import (
-	"context"
 	"encoding/json/jsontext"
 	"os"
 	"path/filepath"
@@ -358,7 +357,7 @@ func TestSkills(t *testing.T) {
 
 func runSkill(t *testing.T, tool keel.Tool, args string) keel.Result {
 	t.Helper()
-	res, err := tool.Run(context.Background(), &keel.Call{Args: jsontext.Value(args)})
+	res, err := tool.Run(t.Context(), &keel.Call{Args: jsontext.Value(args)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -408,7 +407,7 @@ func TestSkillTool(t *testing.T) {
 	if r := runSkill(t, tool, `{"skill":"nope"}`); !r.IsError || !strings.Contains(text(r), "pdf, plain") {
 		t.Errorf("unknown = %q", text(r))
 	}
-	if _, err := tool.Run(context.Background(), &keel.Call{Args: jsontext.Value(`{"skill":"pdf","x":1}`)}); err == nil {
+	if _, err := tool.Run(t.Context(), &keel.Call{Args: jsontext.Value(`{"skill":"pdf","x":1}`)}); err == nil {
 		t.Error("unknown member accepted")
 	}
 	if d := SkillTool(nil).Spec().Description; strings.Contains(d, "Available skills") {

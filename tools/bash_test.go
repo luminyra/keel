@@ -42,7 +42,7 @@ func shCall(t *testing.T, dir string, state *keel.State, args any) (*keel.Call, 
 func shRun(t *testing.T, tool keel.Tool, dir string, state *keel.State, args any) (keel.Result, string) {
 	t.Helper()
 	c, _ := shCall(t, dir, state, args)
-	res, err := tool.Run(context.Background(), c)
+	res, err := tool.Run(t.Context(), c)
 	if err != nil {
 		t.Fatalf("%s: %v", tool.Spec().Name, err)
 	}
@@ -91,7 +91,7 @@ func TestBashArgs(t *testing.T) {
 		{"command": "ls", "bogus": 1},
 	} {
 		c, _ := shCall(t, "", nil, args)
-		if _, err := tool.Run(context.Background(), c); err == nil {
+		if _, err := tool.Run(t.Context(), c); err == nil {
 			t.Errorf("%v accepted", args)
 		}
 		if _, err := tool.(keel.Scoper).Scope(c); err == nil {
@@ -102,7 +102,7 @@ func TestBashArgs(t *testing.T) {
 	if _, err := tool.(keel.Scoper).Scope(c); err == nil {
 		t.Error("unterminated quote scoped")
 	}
-	if _, err := Bash(BashOptions{Shell: "/nonexistent/shell"}).Run(context.Background(), c); err == nil {
+	if _, err := Bash(BashOptions{Shell: "/nonexistent/shell"}).Run(t.Context(), c); err == nil {
 		t.Error("missing shell ran")
 	}
 }
@@ -126,10 +126,10 @@ func TestBashScope(t *testing.T) {
 
 func TestBashTimeoutKillsGroup(t *testing.T) {
 	dir := t.TempDir()
-	marker := filepath.Join(dir, "marker")
+	pidFile := filepath.Join(dir, "pid")
 	start := time.Now()
 	res, text := shRun(t, Bash(BashOptions{}), dir, nil, shArgs{
-		"command": "(sleep 2; touch " + marker + ") & echo started; sleep 30",
+		"command": "sleep 30 & echo $! > " + pidFile + "; echo started; sleep 30",
 		"timeout": 300,
 	})
 	if time.Since(start) > 10*time.Second {
@@ -139,14 +139,11 @@ func TestBashTimeoutKillsGroup(t *testing.T) {
 	if !res.IsError || !d.TimedOut || !strings.Contains(text, "timed out") || !strings.Contains(text, "started") {
 		t.Errorf("timeout: %+v\n%s", d, text)
 	}
-	time.Sleep(2500 * time.Millisecond)
-	if _, err := os.Stat(marker); err == nil {
-		t.Error("a child survived the timeout")
-	}
+	waitGone(t, childPID(t, pidFile))
 }
 
 func TestBashAbort(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	c, _ := shCall(t, t.TempDir(), nil, shArgs{"command": "echo begun; sleep 30"})
 	go func() { time.Sleep(300 * time.Millisecond); cancel() }()
 	res, err := Bash(BashOptions{}).Run(ctx, c)
@@ -214,9 +211,40 @@ func TestBashOutputBuffer(t *testing.T) {
 	os.Remove(o.spill.Name())
 }
 
+func TestBashOutputWithoutNewlines(t *testing.T) {
+	var reported int
+	o := &bashOutput{progress: func(s string) { reported += len(s) }}
+	chunk := []byte(strings.Repeat("#", 1000))
+	for range 1000 {
+		o.Write(chunk)
+		if len(o.partial) > bashProgressMax || len(o.pending) > 2*bashProgressMax {
+			t.Fatalf("buffers grew to %d and %d bytes", len(o.partial), len(o.pending))
+		}
+	}
+	o.flushProgress()
+	if reported == 0 {
+		t.Error("output without newlines was never reported")
+	}
+}
+
+func TestBashGitHardened(t *testing.T) {
+	env := gitHardened([]string{"A=1", "GIT_CONFIG_COUNT=2"})
+	want := []string{"A=1", "GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_2=safe.bareRepository", "GIT_CONFIG_VALUE_2=explicit", "GIT_CONFIG_COUNT=3"}
+	if !slices.Equal(env, want) {
+		t.Errorf("env = %q", env)
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	_, text := shRun(t, Bash(BashOptions{}), t.TempDir(), nil, shArgs{"command": "git config --get safe.bareRepository"})
+	if !strings.Contains(text, "explicit") {
+		t.Errorf("git sees:\n%s", text)
+	}
+}
+
 func TestBashProgress(t *testing.T) {
 	c, progress := shCall(t, t.TempDir(), nil, shArgs{"command": "echo first; sleep 0.7; echo second"})
-	if _, err := Bash(BashOptions{}).Run(context.Background(), c); err != nil {
+	if _, err := Bash(BashOptions{}).Run(t.Context(), c); err != nil {
 		t.Fatal(err)
 	}
 	got := strings.Join(progress(), "")
@@ -228,7 +256,7 @@ func TestBashProgress(t *testing.T) {
 func TestBashSandbox(t *testing.T) {
 	if _, ok := sandbox.Available(); !ok {
 		c, _ := shCall(t, t.TempDir(), nil, shArgs{"command": "true"})
-		if _, err := Bash(BashOptions{Sandbox: &sandbox.Policy{}}).Run(context.Background(), c); err == nil {
+		if _, err := Bash(BashOptions{Sandbox: &sandbox.Policy{}}).Run(t.Context(), c); err == nil {
 			t.Error("sandboxed run without a sandbox succeeded")
 		}
 		return

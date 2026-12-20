@@ -1,12 +1,14 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -217,11 +219,32 @@ func (o BashOptions) command(ctx context.Context, call *keel.Call, line string, 
 	}
 	cmd.Env = append(base, "PAGER=cat", "GIT_PAGER=cat", "GIT_TERMINAL_PROMPT=0", "TERM=dumb")
 	cmd.Env = append(cmd.Env, o.Env...)
+	cmd.Env = gitHardened(cmd.Env)
 	bashGroup(cmd)
 	cmd.Cancel = func() error { return bashKill(cmd) }
 	// Children that keep the output pipe open must not hang the call.
 	cmd.WaitDelay = 2 * time.Second
 	return cmd, nil
+}
+
+// gitHardened adds git configuration to env that keeps git from using a
+// bare repository it was not pointed at explicitly: one the agent wrote
+// could configure programs, such as core.fsmonitor, that read-only git
+// commands run. Configuration from the environment ranks as command-line
+// configuration, the only kind besides the user's own that git trusts with
+// this setting.
+func gitHardened(env []string) []string {
+	n := 0
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "GIT_CONFIG_COUNT="); ok {
+			n, _ = strconv.Atoi(v)
+		}
+	}
+	n = max(n, 0)
+	return append(env,
+		fmt.Sprintf("GIT_CONFIG_KEY_%d=safe.bareRepository", n),
+		fmt.Sprintf("GIT_CONFIG_VALUE_%d=explicit", n),
+		fmt.Sprintf("GIT_CONFIG_COUNT=%d", n+1))
 }
 
 func (t *bashTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error) {
@@ -378,9 +401,18 @@ func (o *bashOutput) Write(p []byte) (int, error) {
 	}
 	if o.progress != nil {
 		o.partial = append(o.partial, p...)
-		if i := strings.LastIndexByte(string(o.partial), '\n'); i >= 0 {
+		if i := bytes.LastIndexByte(o.partial, '\n'); i >= 0 {
 			o.pending = append(o.pending, o.partial[:i+1]...)
 			o.partial = append(o.partial[:0], o.partial[i+1:]...)
+		}
+		// Output without newlines, such as a progress bar, is reported as
+		// it comes rather than kept until a line ends.
+		if len(o.partial) > bashProgressMax {
+			o.pending = append(o.pending, o.partial...)
+			o.partial = o.partial[:0]
+		}
+		if len(o.pending) > 2*bashProgressMax {
+			o.pending = append(o.pending[:0], o.pending[len(o.pending)-bashProgressMax:]...)
 		}
 		if len(o.pending) > 0 && time.Since(o.last) >= bashProgressEvery {
 			o.report()
@@ -389,11 +421,15 @@ func (o *bashOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// report sends pending lines, at most 4 KiB of their end. o.mu is held.
+// bashProgressMax is the most output one progress report carries.
+const bashProgressMax = 4096
+
+// report sends pending lines, at most bashProgressMax bytes of their end.
+// o.mu is held.
 func (o *bashOutput) report() {
 	text := o.pending
-	if len(text) > 4096 {
-		text = text[len(text)-4096:]
+	if len(text) > bashProgressMax {
+		text = text[len(text)-bashProgressMax:]
 	}
 	o.progress(string(text))
 	o.pending = o.pending[:0]
