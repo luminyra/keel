@@ -6,6 +6,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-21
+
+Released as `v0.4.1`.
+
+### Changed
+
+- Built against the latest Luminyra libraries: loom v0.6.1, cask v0.7.0, codec v0.6.0, conc v0.5.1, memo v0.9.2, resil v0.7.1, toll v0.4.4 and veto v0.3.3.
+
+### Fixed
+
+- Thinking turned off is sent as effort `none` to Chat Completions and Responses models, so they no longer think at their default effort (loom v0.6.0).
+
 ## [0.4.0] - 2026-12-20
 
 Released as `v0.4.0`.
