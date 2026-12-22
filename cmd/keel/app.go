@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -83,6 +85,80 @@ func (a *app) warn(format string, args ...any) {
 
 // setup reads the configuration and builds the agent.
 func (a *app) setup() error {
+	if err := a.configure(); err != nil {
+		return err
+	}
+	m, err := a.newModel(a.modelRef())
+	if err != nil {
+		return err
+	}
+	policy, err := a.policy()
+	if err != nil {
+		return err
+	}
+	effort, err := reasoning(a.cfg.Reasoning)
+	if err != nil {
+		return err
+	}
+	sessions := filepath.Join(orDefault(a.cfg.Sessions, filepath.Join(a.keelHome, "sessions")), slug(a.root))
+	a.store = keel.NewFileStore(sessions)
+
+	ts, err := a.localTools(m.Info().Dialect)
+	if err != nil {
+		return err
+	}
+	docs, skills := a.projectFiles()
+	if len(skills) > 0 {
+		ts = append(ts, project.SkillTool(skills))
+	}
+	mcpTools, mcpPrompt := a.connectMCP()
+	ts = append(ts, mcpTools...)
+	subagents, err := a.subagents()
+	if err != nil {
+		return err
+	}
+	ts = append(ts, keel.TaskTool(subagents...))
+
+	toolNames := make([]string, len(ts))
+	for i, t := range ts {
+		toolNames[i] = t.Spec().Name
+	}
+	appendText := strings.TrimSpace(strings.TrimSpace(a.cfg.SystemAppend+"\n\n"+a.opts.appendSystem) + mcpPrompt)
+	system := project.SystemPrompt(project.PromptOptions{Dir: a.dir, Append: appendText, Docs: docs, Skills: skills, ToolNames: toolNames})
+
+	hooks, err := newCommandHooks(a.cfg.Hooks, a.dir, func(id string) string { return filepath.Join(sessions, id+".jsonl") })
+	if err != nil {
+		return err
+	}
+	prices, maxCost, err := a.costs()
+	if err != nil {
+		return err
+	}
+	maxTurns := a.cfg.MaxTurns
+	if a.opts.maxTurns > 0 {
+		maxTurns = a.opts.maxTurns
+	}
+	a.agent = &keel.Agent{
+		Model:     m,
+		Resolve:   a.newModel,
+		System:    system,
+		Tools:     ts,
+		Policy:    policy,
+		Hooks:     hooks.hooks(),
+		Store:     a.store,
+		Dir:       a.dir,
+		MaxTurns:  maxTurns,
+		Prices:    prices,
+		MaxCost:   maxCost,
+		Reasoning: effort,
+		Compaction: keel.CompactionConfig{Disabled: a.cfg.Compaction.Disabled, Reserve: a.cfg.Compaction.Reserve,
+			KeepRecent: a.cfg.Compaction.KeepRecent},
+	}
+	return nil
+}
+
+// configure finds the project and reads the configuration for it.
+func (a *app) configure() error {
 	dir := a.opts.cwd
 	if dir == "" {
 		var err error
@@ -107,172 +183,149 @@ func (a *app) setup() error {
 	if a.newModel == nil {
 		a.newModel = func(ref string) (keel.Model, error) { return resolveModel(a.cfg, ref, a.env, a.client) }
 	}
-	ref := a.opts.model
-	if ref == "" {
-		ref = a.env("KEEL_MODEL")
-	}
-	if ref == "" {
-		ref = cfg.Model
-	}
-	if ref == "" {
-		ref = defaultModel(a.env)
-	}
-	m, err := a.newModel(ref)
-	if err != nil {
-		return err
-	}
+	return nil
+}
 
-	modeName := a.opts.mode
-	if modeName == "" {
-		modeName = cfg.Permissions.Mode
+// modelRef names the model to use: that of --model, KEEL_MODEL, the
+// configuration, or the first provider with a key.
+func (a *app) modelRef() string {
+	if ref := cmp.Or(a.opts.model, a.env("KEEL_MODEL"), a.cfg.Model); ref != "" {
+		return ref
 	}
-	mode, err := keel.ParseMode(modeName)
+	return defaultModel(a.env)
+}
+
+// policy combines the configured permissions with those of the flags.
+func (a *app) policy() (keel.Policy, error) {
+	mode, err := keel.ParseMode(orDefault(a.opts.mode, a.cfg.Permissions.Mode))
 	if err != nil {
-		return err
+		return keel.Policy{}, err
 	}
+	cfg := a.cfg
 	cfg.Permissions.Allow = append(cfg.Permissions.Allow, a.opts.allow...)
 	cfg.Permissions.Deny = append(cfg.Permissions.Deny, a.opts.deny...)
 	rules, err := cfg.rules()
 	if err != nil {
-		return err
+		return keel.Policy{}, err
 	}
-	effort, err := reasoning(cfg.Reasoning)
-	if err != nil {
-		return err
-	}
+	return keel.Policy{Mode: mode, Rules: rules}, nil
+}
 
-	sessions := cfg.Sessions
-	if sessions == "" {
-		sessions = filepath.Join(a.keelHome, "sessions")
-	}
-	sessions = filepath.Join(sessions, slug(a.root))
-	a.store = keel.NewFileStore(sessions)
-
+// localTools returns the file, todo, shell and web tools for a model that
+// speaks dialect.
+func (a *app) localTools(dialect string) ([]keel.Tool, error) {
 	a.checkpoints = tools.NewCheckpoints(filepath.Join(a.keelHome, "checkpoints"))
-	files := tools.Options{Dir: dir, Checkpoints: a.checkpoints}
-	var ts []keel.Tool
-	ts = append(ts, tools.Files(files)...)
-	patch := cfg.ApplyPatch
-	if patch == nil {
-		// GPT models are trained on apply_patch.
-		d := m.Info().Dialect
-		patch = new(d == "openai" || d == "responses")
+	files := tools.Options{Dir: a.dir, Checkpoints: a.checkpoints}
+	ts := tools.Files(files)
+	// GPT models are trained on apply_patch.
+	patch := dialect == "openai" || dialect == "responses"
+	if a.cfg.ApplyPatch != nil {
+		patch = *a.cfg.ApplyPatch
 	}
-	if *patch {
+	if patch {
 		ts = append(ts, tools.ApplyPatch(files))
 	}
 	ts = append(ts, tools.TodoWrite())
-	bash := tools.BashOptions{Dir: dir}
-	sbMode := a.opts.sandbox
-	if sbMode == "" {
-		sbMode = cfg.Sandbox.Mode
-	}
-	if sbMode != "" && sbMode != "off" {
-		sm, err := sandbox.ParseMode(sbMode)
-		if err != nil {
-			return err
-		}
-		if _, ok := sandbox.Available(); !ok && sm != sandbox.FullAccess {
-			return fmt.Errorf("sandbox %s requested, but this system has no sandbox (sandbox-exec or bwrap)", sbMode)
-		}
-		bash.Sandbox = &sandbox.Policy{Mode: sm, Network: cfg.Sandbox.Network, Domains: cfg.Sandbox.Domains, Writable: cfg.Sandbox.Writable}
-		bash.Strict = cfg.Sandbox.Strict
+	bash, err := a.bashOptions()
+	if err != nil {
+		return nil, err
 	}
 	ts = append(ts, tools.Shell(bash)...)
 	a.closers = append(a.closers, func() error { tools.StopBackgroundShells(); return nil })
-	ts = append(ts, tools.WebFetch(tools.WebOptions{}))
+	return append(ts, tools.WebFetch(tools.WebOptions{})), nil
+}
 
-	docs, derr := project.Instructions(dir, project.InstructionOptions{})
-	if derr != nil {
-		a.warn("instructions: %v", derr)
+// bashOptions confines the shell to the sandbox that was asked for. It
+// fails when the system has none.
+func (a *app) bashOptions() (tools.BashOptions, error) {
+	bash := tools.BashOptions{Dir: a.dir}
+	sb := a.cfg.Sandbox
+	name := orDefault(a.opts.sandbox, sb.Mode)
+	if name == "" || name == "off" {
+		return bash, nil
 	}
-	skills, serr := project.Skills(project.DefaultSkillDirs(dir)...)
-	if serr != nil {
-		a.warn("skills: %v", serr)
+	mode, err := sandbox.ParseMode(name)
+	if err != nil {
+		return bash, err
 	}
-	if len(skills) > 0 {
-		ts = append(ts, project.SkillTool(skills))
+	if _, ok := sandbox.Available(); !ok && mode != sandbox.FullAccess {
+		return bash, fmt.Errorf("sandbox %s requested, but this system has no sandbox (sandbox-exec or bwrap)", name)
 	}
+	bash.Sandbox = &sandbox.Policy{Mode: mode, Network: sb.Network, Domains: sb.Domains, Writable: sb.Writable}
+	bash.Strict = sb.Strict
+	return bash, nil
+}
 
-	appendText := strings.TrimSpace(cfg.SystemAppend + "\n\n" + a.opts.appendSystem)
-	if !a.opts.noMCP {
-		if servers := cfg.mcpServers(a.env); len(servers) > 0 {
-			mts, clients, closeAll, errs := mcp.ConnectAll(a.ctx, servers)
-			a.closers = append(a.closers, closeAll)
-			for name, err := range errs {
-				a.warn("MCP server %s: %v", name, err)
-			}
-			ts = append(ts, mts...)
-			for _, c := range clients {
-				if ins := strings.TrimSpace(c.Instructions()); ins != "" {
-					appendText += "\n\n<mcp-server name=\"" + c.ServerInfo().Name + "\">\n" + ins + "\n</mcp-server>"
-				}
-			}
+// projectFiles reads the instruction files and skills. Files that cannot
+// be read are left out with a warning.
+func (a *app) projectFiles() ([]project.Doc, []project.Skill) {
+	docs, err := project.Instructions(a.dir, project.InstructionOptions{})
+	if err != nil {
+		a.warn("instructions: %v", err)
+	}
+	skills, err := project.Skills(project.DefaultSkillDirs(a.dir)...)
+	if err != nil {
+		a.warn("skills: %v", err)
+	}
+	return docs, skills
+}
+
+// connectMCP connects to the configured MCP servers and returns their tools
+// and their instructions for the system prompt. A server that cannot be
+// reached is left out with a warning.
+func (a *app) connectMCP() (ts []keel.Tool, prompt string) {
+	if a.opts.noMCP {
+		return nil, ""
+	}
+	servers := a.cfg.mcpServers(a.env)
+	if len(servers) == 0 {
+		return nil, ""
+	}
+	ts, clients, closeAll, errs := mcp.ConnectAll(a.ctx, servers)
+	a.closers = append(a.closers, closeAll)
+	for name, err := range errs {
+		a.warn("MCP server %s: %v", name, err)
+	}
+	for _, c := range clients {
+		if ins := strings.TrimSpace(c.Instructions()); ins != "" {
+			prompt += "\n\n<mcp-server name=\"" + c.ServerInfo().Name + "\">\n" + ins + "\n</mcp-server>"
 		}
 	}
+	return ts, prompt
+}
 
-	subagents := []keel.Subagent{keel.GeneralPurpose}
-	names := make([]string, 0, len(cfg.Agents))
-	for n := range cfg.Agents {
-		names = append(names, n)
-	}
-	slices.Sort(names)
-	for _, n := range names {
-		ac := cfg.Agents[n]
+// subagents returns the general-purpose subagent and the configured ones in
+// order of their names.
+func (a *app) subagents() ([]keel.Subagent, error) {
+	out := []keel.Subagent{keel.GeneralPurpose}
+	for _, n := range slices.Sorted(maps.Keys(a.cfg.Agents)) {
+		ac := a.cfg.Agents[n]
 		sa := keel.Subagent{Name: n, Description: ac.Description, System: ac.System, Tools: ac.Tools, MaxTurns: ac.MaxTurns}
 		if ac.Model != "" {
+			var err error
 			if sa.Model, err = a.newModel(ac.Model); err != nil {
-				return fmt.Errorf("agent %s: %w", n, err)
+				return nil, fmt.Errorf("agent %s: %w", n, err)
 			}
 		}
-		subagents = append(subagents, sa)
+		out = append(out, sa)
 	}
-	ts = append(ts, keel.TaskTool(subagents...))
+	return out, nil
+}
 
-	toolNames := make([]string, len(ts))
-	for i, t := range ts {
-		toolNames[i] = t.Spec().Name
+// costs returns the configured prices and the most a run may spend.
+func (a *app) costs() (prices *toll.Catalog, limit toll.Amount, err error) {
+	if prices, err = a.cfg.catalog(a.keelHome); err != nil {
+		return nil, 0, err
 	}
-	system := project.SystemPrompt(project.PromptOptions{Dir: dir, Append: strings.TrimSpace(appendText), Docs: docs, Skills: skills, ToolNames: toolNames})
-
-	hooks, err := newCommandHooks(cfg.Hooks, dir, func(id string) string { return filepath.Join(sessions, id+".jsonl") })
-	if err != nil {
-		return err
-	}
-	maxTurns := cfg.MaxTurns
-	if a.opts.maxTurns > 0 {
-		maxTurns = a.opts.maxTurns
-	}
-	prices, err := cfg.catalog(a.keelHome)
-	if err != nil {
-		return err
-	}
-	var maxCost toll.Amount
-	if limit := orDefault(a.opts.maxCost, cfg.MaxCost); limit != "" {
-		if maxCost, err = toll.ParseAmount(limit); err != nil {
-			return fmt.Errorf("max cost %q: %w", limit, err)
+	if s := orDefault(a.opts.maxCost, a.cfg.MaxCost); s != "" {
+		if limit, err = toll.ParseAmount(s); err != nil {
+			return nil, 0, fmt.Errorf("max cost %q: %w", s, err)
 		}
 		if prices == nil {
-			a.warn("max cost $%s has no effect: no prices are configured", maxCost)
+			a.warn("max cost $%s has no effect: no prices are configured", limit)
 		}
 	}
-	a.agent = &keel.Agent{
-		Model:     m,
-		Resolve:   a.newModel,
-		System:    system,
-		Tools:     ts,
-		Policy:    keel.Policy{Mode: mode, Rules: rules},
-		Hooks:     hooks.hooks(),
-		Store:     a.store,
-		Dir:       dir,
-		MaxTurns:  maxTurns,
-		Prices:    prices,
-		MaxCost:   maxCost,
-		Reasoning: effort,
-		Compaction: keel.CompactionConfig{Disabled: cfg.Compaction.Disabled, Reserve: cfg.Compaction.Reserve,
-			KeepRecent: cfg.Compaction.KeepRecent},
-	}
-	return nil
+	return prices, limit, nil
 }
 
 // openSession opens the session the flags ask for: --resume, --session,
