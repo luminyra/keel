@@ -12,6 +12,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `keel` picks a default model, `kimi-k3.1-pro`, when `MOONSHOT_API_KEY` is the only key set. It said that no model was configured.
 - `keel` honors `"continue": false` and `stopReason` in the output of command hooks, as Claude Code does. They were read and ignored, so the run went on. A `pre_tool_use` or `post_tool_use` hook ends the run, `user_prompt_submit` rejects the prompt, and `stop` lets the run finish whatever other stop hooks want.
 
 ### Security

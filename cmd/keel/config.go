@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -273,46 +274,61 @@ func mergeMap[V any](a, b map[string]V) map[string]V {
 	return a
 }
 
-// builtinProviders are available without configuration.
-var builtinProviders = map[string]ProviderConfig{
-	"anthropic": {Dialect: "anthropic", APIKeyEnv: "ANTHROPIC_API_KEY"},
-	"openai":    {Dialect: "responses", APIKeyEnv: "OPENAI_API_KEY"},
-	"gemini":    {Dialect: "gemini", APIKeyEnv: "GEMINI_API_KEY"},
-	"deepseek":  {Dialect: "openai", BaseURL: "https://api.deepseek.com/v1", APIKeyEnv: "DEEPSEEK_API_KEY"},
-	"moonshot":  {Dialect: "openai", BaseURL: "https://api.moonshot.cn/v1", APIKeyEnv: "MOONSHOT_API_KEY"},
-	"ollama":    {Dialect: "openai", BaseURL: "http://localhost:11434/v1"},
+// provider is a provider available without configuration.
+type provider struct {
+	name string
+	ProviderConfig
+	// baseURLEnv names the variable that points the provider at a gateway.
+	baseURLEnv string
+	// prefixes are how the names of its models start.
+	prefixes []string
+	// defaultModel is used when no model is configured and the key is set.
+	defaultModel string
+}
+
+// builtinProviders is ordered: the first provider whose key is set gives
+// the default model.
+var builtinProviders = []provider{
+	{"anthropic", ProviderConfig{Dialect: "anthropic", APIKeyEnv: "ANTHROPIC_API_KEY"}, "ANTHROPIC_BASE_URL",
+		[]string{"claude"}, "claude-sonnet-5-5"},
+	{"openai", ProviderConfig{Dialect: "responses", APIKeyEnv: "OPENAI_API_KEY"}, "OPENAI_BASE_URL",
+		[]string{"gpt", "o3", "o4", "codex"}, "gpt-5"},
+	{"gemini", ProviderConfig{Dialect: "gemini", APIKeyEnv: "GEMINI_API_KEY"}, "",
+		[]string{"gemini"}, "gemini-2.5-pro"},
+	{"deepseek", ProviderConfig{Dialect: "openai", BaseURL: "https://api.deepseek.com/v1", APIKeyEnv: "DEEPSEEK_API_KEY"}, "",
+		[]string{"deepseek"}, "deepseek-chat"},
+	{"moonshot", ProviderConfig{Dialect: "openai", BaseURL: "https://api.moonshot.cn/v1", APIKeyEnv: "MOONSHOT_API_KEY"}, "",
+		[]string{"kimi", "moonshot"}, "kimi-k3.1-pro"},
+	{"ollama", ProviderConfig{Dialect: "openai", BaseURL: "http://localhost:11434/v1"}, "", nil, ""},
+}
+
+// builtinProvider returns the built-in provider called name.
+func builtinProvider(name string) (p provider, ok bool) {
+	i := slices.IndexFunc(builtinProviders, func(p provider) bool { return p.name == name })
+	if i < 0 {
+		return provider{}, false
+	}
+	return builtinProviders[i], true
 }
 
 // providerFor guesses the provider of a model name.
-func providerFor(name string) string {
-	n := strings.ToLower(name)
-	switch {
-	case strings.HasPrefix(n, "claude"):
-		return "anthropic"
-	case strings.HasPrefix(n, "gpt"), strings.HasPrefix(n, "o3"), strings.HasPrefix(n, "o4"), strings.HasPrefix(n, "codex"):
-		return "openai"
-	case strings.HasPrefix(n, "gemini"):
-		return "gemini"
-	case strings.HasPrefix(n, "deepseek"):
-		return "deepseek"
-	case strings.HasPrefix(n, "kimi"), strings.HasPrefix(n, "moonshot"):
-		return "moonshot"
+func providerFor(model string) string {
+	model = strings.ToLower(model)
+	for _, p := range builtinProviders {
+		if slices.ContainsFunc(p.prefixes, func(prefix string) bool { return strings.HasPrefix(model, prefix) }) {
+			return p.name
+		}
 	}
 	return ""
 }
 
-// defaultModel picks a model when none is configured: the first provider
-// whose key is set.
+// defaultModel picks a model when none is configured: that of the first
+// provider whose key is set.
 func defaultModel(env func(string) string) string {
-	switch {
-	case env("ANTHROPIC_API_KEY") != "":
-		return "claude-sonnet-5-5"
-	case env("OPENAI_API_KEY") != "":
-		return "gpt-5"
-	case env("GEMINI_API_KEY") != "":
-		return "gemini-2.5-pro"
-	case env("DEEPSEEK_API_KEY") != "":
-		return "deepseek-chat"
+	for _, p := range builtinProviders {
+		if p.defaultModel != "" && env(p.APIKeyEnv) != "" {
+			return p.defaultModel
+		}
 	}
 	return ""
 }
@@ -327,9 +343,8 @@ func resolveModel(cfg Config, ref string, env func(string) string, client *http.
 	if !ok {
 		mc = ModelConfig{Name: ref}
 		if prov, name, found := strings.Cut(ref, "/"); found {
-			if _, known := cfg.Providers[prov]; known {
-				mc = ModelConfig{Provider: prov, Name: name}
-			} else if _, known := builtinProviders[prov]; known {
+			_, configured := cfg.Providers[prov]
+			if _, builtin := builtinProvider(prov); configured || builtin {
 				mc = ModelConfig{Provider: prov, Name: name}
 			}
 		}
@@ -340,42 +355,28 @@ func resolveModel(cfg Config, ref string, env func(string) string, client *http.
 	if mc.Provider == "" {
 		mc.Provider = providerFor(mc.Name)
 	}
-	pc, ok := cfg.Providers[mc.Provider]
-	if !ok {
-		pc, ok = builtinProviders[mc.Provider]
-	}
-	if !ok {
+	// What the configuration leaves out comes from the built-in provider of
+	// the same name.
+	pc, configured := cfg.Providers[mc.Provider]
+	builtin, ok := builtinProvider(mc.Provider)
+	if !configured && !ok {
 		return nil, fmt.Errorf("model %q: unknown provider %q; configure it under [providers.%s]", ref, mc.Provider, mc.Provider)
 	}
-	if pc.Dialect == "" {
-		if b, ok := builtinProviders[mc.Provider]; ok {
-			pc.Dialect = b.Dialect
-		}
-	}
-	dialect, ok := model.Dialects[pc.Dialect]
+	dialectName := cmp.Or(pc.Dialect, builtin.Dialect)
+	dialect, ok := model.Dialects[dialectName]
 	if !ok {
-		return nil, fmt.Errorf("provider %q: unknown dialect %q (anthropic, openai, responses or gemini)", mc.Provider, pc.Dialect)
-	}
-	keyEnv := pc.APIKeyEnv
-	if keyEnv == "" {
-		keyEnv = builtinProviders[mc.Provider].APIKeyEnv
+		return nil, fmt.Errorf("provider %q: unknown dialect %q (anthropic, openai, responses or gemini)", mc.Provider, dialectName)
 	}
 	key := ""
-	if keyEnv != "" {
+	if keyEnv := cmp.Or(pc.APIKeyEnv, builtin.APIKeyEnv); keyEnv != "" {
 		key = env(keyEnv)
 		if key == "" {
 			return nil, fmt.Errorf("model %q: the environment variable %s is not set", ref, keyEnv)
 		}
 	}
-	base := pc.BaseURL
-	if base == "" {
-		base = builtinProviders[mc.Provider].BaseURL
-	}
-	if base == "" && mc.Provider == "anthropic" {
-		base = env("ANTHROPIC_BASE_URL")
-	}
-	if base == "" && mc.Provider == "openai" {
-		base = env("OPENAI_BASE_URL")
+	base := cmp.Or(pc.BaseURL, builtin.BaseURL)
+	if base == "" && builtin.baseURLEnv != "" {
+		base = env(builtin.baseURLEnv)
 	}
 	p := &model.Provider{Dialect: dialect, BaseURL: base, APIKey: key, Client: client}
 	if len(pc.Headers) > 0 {

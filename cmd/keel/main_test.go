@@ -601,16 +601,6 @@ func TestResolveModel(t *testing.T) {
 	if _, err := resolveModel(cfg, "bad/x", env, nil); err == nil {
 		t.Error("bad dialect accepted")
 	}
-	for _, k := range []string{"OPENAI_API_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY"} {
-		if defaultModel(func(s string) string {
-			if s == k {
-				return "x"
-			}
-			return ""
-		}) == "" {
-			t.Errorf("no default for %s", k)
-		}
-	}
 	for _, r := range []string{"", "off", "high"} {
 		if _, err := reasoning(r); err != nil {
 			t.Error(r, err)
@@ -637,6 +627,34 @@ func TestResolveModel(t *testing.T) {
 		MaxTurns: 3, Reasoning: "low", Compaction: CompactionConfig{Reserve: 1}, Permissions: PermissionConfig{Mode: "plan", Deny: []string{"Bash"}}})
 	if c.Model != "m" || c.MaxTurns != 3 || c.Permissions.Mode != "plan" || len(c.Permissions.Deny) != 1 || c.Sandbox.Mode != "read-only" {
 		t.Errorf("merge = %+v", c)
+	}
+}
+
+// Every provider that needs a key gives a default model when only its key
+// is set, and that model resolves to the same provider.
+func TestDefaultModel(t *testing.T) {
+	for key, want := range map[string]string{
+		"ANTHROPIC_API_KEY": "claude-sonnet-5-5", "OPENAI_API_KEY": "gpt-5", "GEMINI_API_KEY": "gemini-2.5-pro",
+		"DEEPSEEK_API_KEY": "deepseek-chat", "MOONSHOT_API_KEY": "kimi-k3.1-pro", "OTHER_API_KEY": "",
+	} {
+		env := func(k string) string {
+			if k == key {
+				return "x"
+			}
+			return ""
+		}
+		got := defaultModel(env)
+		if got != want {
+			t.Errorf("only %s set: default model %q, want %q", key, got, want)
+		}
+		if got != "" {
+			if _, err := resolveModel(Config{}, got, env, nil); err != nil {
+				t.Errorf("only %s set: %v", key, err)
+			}
+		}
+	}
+	if got := defaultModel(func(string) string { return "x" }); got != "claude-sonnet-5-5" {
+		t.Errorf("all keys set: default model %q", got)
 	}
 }
 
