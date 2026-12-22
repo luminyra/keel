@@ -297,7 +297,7 @@ for _, stmt := range store.Schema() {
 agent.Store = store
 ```
 
-Each entry is a row keyed by session and sequence number, with its JSON in a text column; an append is one transaction, and it joins a transaction already in `ctx`. `List` returns the sessions with titles, newest first. Like the file store, it expects one writer per session at a time.
+Each entry is a row keyed by session and sequence number, with its JSON in a text column; an append is one transaction, and it joins a transaction already in `ctx`. `List` returns the 1,000 most recently updated sessions with titles, newest first. Like the file store, it expects one writer per session at a time.
 
 ### Keep a task list
 

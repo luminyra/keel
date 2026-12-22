@@ -12,6 +12,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `sqlstore.Store.List` returns the 1,000 most recently updated sessions instead of all of them, and reads them with their titles in one query instead of one query per session.
 - The sandbox's network proxy keeps connections for plain HTTP requests instead of dialing for each one. HTTPS goes through tunnels and is not affected.
 
 ### Removed

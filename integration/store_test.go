@@ -52,6 +52,7 @@ func (d database) store(t *testing.T) (*sqlstore.Store, *cask.DB) {
 func (d database) suite(t *testing.T) {
 	t.Run("entries", d.testEntries)
 	t.Run("list", d.testList)
+	t.Run("list many", d.testListMany)
 	t.Run("session", d.testSession)
 	t.Run("errors", d.testErrors)
 }
@@ -118,6 +119,75 @@ func (d database) testList(t *testing.T) {
 	}
 	if infos[2].Title != "fix the build" || !strings.HasSuffix(infos[0].Title, "…") || infos[1].Title != "" || !infos[2].Updated.Equal(t0) {
 		t.Fatalf("titles %+v", infos)
+	}
+}
+
+// testListMany lists more sessions than List returns, with one statement.
+func (d database) testListMany(t *testing.T) {
+	ctx := t.Context()
+	s, db := d.store(t)
+	msg := func(role keel.Role, meta, text string, at time.Time) keel.Entry {
+		return keel.Entry{Kind: keel.KindMessage, Time: at, Message: &keel.Message{Role: role, Meta: meta, Parts: []loom.Part{loom.Text(text)}}}
+	}
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	const sessions = 1003
+	err := db.Tx(ctx, func(ctx context.Context) error {
+		for i := range sessions {
+			at := t0.Add(time.Duration(i/2) * time.Second) // pairs share a time
+			entries := []keel.Entry{{Kind: keel.KindRun, Time: at, Run: &keel.RunMark{ID: "r"}}, msg(keel.User, "", fmt.Sprint("title ", i), at), msg(keel.Assistant, "", "answer", at)}
+			switch i {
+			case sessions - 1: // the title is the eighth message
+				entries = nil
+				for range 7 {
+					entries = append(entries, msg(keel.User, "summary", "s", at))
+				}
+				entries = append(entries, msg(keel.User, "", "eighth", at), msg(keel.User, "", "ninth", at))
+			case sessions - 2: // no title in the first eight messages
+				entries = nil
+				for range 8 {
+					entries = append(entries, msg(keel.User, "summary", "s", at))
+				}
+				entries = append(entries, msg(keel.User, "", "ninth", at))
+			}
+			if err := s.Append(ctx, fmt.Sprintf("s%04d", i), entries...); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	statements := 0
+	counted, err := cask.New(db.Pool(), cask.Config{Dialect: d.dialect, Hook: func(ctx context.Context, _ cask.Statement) (context.Context, func(error)) {
+		statements++
+		return ctx, func(error) {}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = sqlstore.New(counted, sqlstore.Config{Table: tableOf(t, s)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	infos, err := s.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statements != 1 {
+		t.Errorf("%d statements", statements)
+	}
+	if len(infos) != 1000 {
+		t.Fatalf("%d sessions", len(infos))
+	}
+	// Newest first, then by ID: s1002 is alone, then s1000 and s1001.
+	for i, want := range []keel.SessionInfo{{ID: "s1002", Title: "eighth"}, {ID: "s1000", Title: "title 1000"}, {ID: "s1001"}, {ID: "s0998", Title: "title 998"}} {
+		if infos[i].ID != want.ID || infos[i].Title != want.Title {
+			t.Errorf("session %d = %+v, want %+v", i, infos[i], want)
+		}
+	}
+	if last := infos[999]; last.ID != "s0002" || last.Title != "title 2" || !last.Updated.Equal(t0.Add(time.Second)) {
+		t.Errorf("last session %+v", last)
 	}
 }
 

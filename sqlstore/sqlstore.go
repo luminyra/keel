@@ -21,6 +21,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -182,39 +183,45 @@ func (s *Store) Append(ctx context.Context, id string, entries ...keel.Entry) er
 }
 
 type sessionRow struct {
-	SessionID string `db:"session_id"`
-	Updated   int64  `db:"updated"`
+	SessionID string  `db:"session_id"`
+	Updated   int64   `db:"updated"`
+	Data      *string `db:"data"` // nil for a session without messages
 }
 
-// titleScan bounds how many messages of a session List reads to find its
-// title.
-const titleScan = 8
+const (
+	// listLimit bounds how many sessions List returns.
+	listLimit = 1000
+	// titleScan bounds how many messages of a session List reads to find
+	// its title.
+	titleScan = 8
+)
 
-// List returns the sessions, most recently updated first, titled with
-// their first user message.
+// List returns the 1,000 most recently updated sessions, newest first,
+// titled with their first user message.
 func (s *Store) List(ctx context.Context) ([]keel.SessionInfo, error) {
-	sessions, err := s.db.List[sessionRow](ctx, `SELECT session_id, MAX(created) AS updated FROM `+s.table+` GROUP BY session_id ORDER BY updated DESC, session_id`)
-	if err != nil {
-		return nil, fmt.Errorf("sqlstore: list sessions: %w", err)
-	}
-	out := make([]keel.SessionInfo, 0, len(sessions))
-	for _, r := range sessions {
-		info := keel.SessionInfo{ID: r.SessionID, Updated: time.UnixMicro(r.Updated).UTC()}
-		msgs, err := s.db.List[row](ctx, `SELECT seq, data FROM `+s.table+` WHERE session_id = @id AND kind = @kind ORDER BY seq LIMIT `+fmt.Sprint(titleScan),
-			cask.Args{"id": r.SessionID, "kind": string(keel.KindMessage)})
+	// One row per session and message, up to the session's eighth message.
+	query := fmt.Sprintf(`SELECT s.session_id, s.updated, m.data FROM (
+	SELECT g.session_id, g.updated, COALESCE((SELECT seq FROM %[1]s WHERE session_id = g.session_id AND kind = @kind ORDER BY seq LIMIT 1 OFFSET %[3]d), %[4]d) AS last
+	FROM (SELECT session_id, MAX(created) AS updated FROM %[1]s GROUP BY session_id ORDER BY updated DESC, session_id LIMIT %[2]d) g
+	ORDER BY g.updated DESC, g.session_id LIMIT %[2]d
+) s LEFT JOIN %[1]s m ON m.session_id = s.session_id AND m.seq <= s.last AND m.kind = @kind
+ORDER BY s.updated DESC, s.session_id, m.seq`, s.table, listLimit, titleScan-1, math.MaxInt64)
+	out := []keel.SessionInfo{}
+	for r, err := range s.db.All[sessionRow](ctx, query, cask.Args{"kind": string(keel.KindMessage)}) {
 		if err != nil {
 			return nil, fmt.Errorf("sqlstore: list sessions: %w", err)
 		}
-		for _, m := range msgs {
-			var e keel.Entry
-			if json.Unmarshal([]byte(m.Data), &e) == nil {
-				if t := keel.Title(e); t != "" {
-					info.Title = t
-					break
-				}
-			}
+		if len(out) == 0 || out[len(out)-1].ID != r.SessionID {
+			out = append(out, keel.SessionInfo{ID: r.SessionID, Updated: time.UnixMicro(r.Updated).UTC()})
 		}
-		out = append(out, info)
+		info := &out[len(out)-1]
+		if info.Title != "" || r.Data == nil {
+			continue
+		}
+		var e keel.Entry
+		if json.Unmarshal([]byte(*r.Data), &e) == nil {
+			info.Title = keel.Title(e)
+		}
 	}
 	return out, nil
 }
