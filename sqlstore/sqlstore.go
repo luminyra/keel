@@ -10,7 +10,7 @@
 //
 //	db, err := cask.New(pool, cask.Config{Dialect: cask.Postgres})
 //	store, err := sqlstore.New(db, sqlstore.Config{})
-//	// put store.Schema() in a migration
+//	err = store.CreateTables(ctx) // or put store.Schema() in a migration
 //	agent := &keel.Agent{Store: store, ...}
 package sqlstore
 
@@ -50,7 +50,8 @@ var (
 // ErrInvalid is returned by [New] for an unusable configuration.
 var ErrInvalid = errors.New("sqlstore: invalid configuration")
 
-// New returns a store on db. Apply [Store.Schema] before use.
+// New returns a store on db. Create its table with [Store.CreateTables], or
+// add [Store.Schema] to your migrations.
 func New(db *cask.DB, cfg Config) (*Store, error) {
 	if db == nil {
 		return nil, fmt.Errorf("%w: nil cask DB", ErrInvalid)
@@ -71,7 +72,8 @@ func New(db *cask.DB, cfg Config) (*Store, error) {
 }
 
 // Schema returns the statements that create the entry table and its index
-// if they do not exist, one per element. Put them in a migration.
+// if they do not exist, one per element. Put them in a migration, or run
+// [Store.CreateTables].
 func (s *Store) Schema() []string {
 	// The index on (session_id, created) serves listing sessions by their
 	// latest entry. MySQL has no CREATE INDEX IF NOT EXISTS, so there it
@@ -94,6 +96,19 @@ func (s *Store) Schema() []string {
 		stmts = append(stmts, `CREATE INDEX IF NOT EXISTS `+s.index+`_created ON `+s.table+` (session_id, created)`)
 	}
 	return stmts
+}
+
+// CreateTables runs the statements of [Store.Schema], in the transaction in
+// ctx if there is one, which MySQL commits. Prefer a migration in
+// production: processes that create the table at the same moment can fail on
+// PostgreSQL.
+func (s *Store) CreateTables(ctx context.Context) error {
+	for _, stmt := range s.Schema() {
+		if _, err := s.db.Exec(ctx, stmt); err != nil {
+			return fmt.Errorf("sqlstore: create tables: %w", err)
+		}
+	}
+	return nil
 }
 
 type row struct {

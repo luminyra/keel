@@ -8,10 +8,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `sqlstore.Store.CreateTables` creates the tables and indexes that do not exist, in the transaction in its context if there is one, for programs that do not add `Schema` to their migrations.
 - `Call.EndRun` lets a `BeforeTool` or `AfterTool` hook, or a tool, end the run: calls that have not started are not run, the model is not asked again, and the run ends as `StatusAborted` with the reason in `Outcome.Error`. In a subagent it ends the parent's run too.
 
 ### Changed
 
+- `sqlstore` requires the cask release after v0.7.0, for `cask.SplitName`.
 - `sqlstore.Store.List` returns the 1,000 most recently updated sessions instead of all of them, and reads them with their titles in one query instead of one query per session.
 - The sandbox's network proxy keeps connections for plain HTTP requests instead of dialing for each one. HTTPS goes through tunnels and is not affected.
 

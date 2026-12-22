@@ -289,10 +289,8 @@ Background shells, started with `run_in_background`, run in process groups of th
 ```go
 db, err := cask.New(pool, cask.Config{Dialect: cask.Postgres}) // or cask.SQLite, or the cask/mysql dialect
 store, err := sqlstore.New(db, sqlstore.Config{})              // table keel_entry
-for _, stmt := range store.Schema() {
-	if _, err := db.Exec(ctx, stmt); err != nil {
-		return err
-	}
+if err := store.CreateTables(ctx); err != nil {               // or add store.Schema() to your migrations
+	return err
 }
 agent.Store = store
 ```

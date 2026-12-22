@@ -39,10 +39,8 @@ func (d database) store(t *testing.T) (*sqlstore.Store, *cask.DB) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		for _, stmt := range s.Schema() {
-			if _, err := db.Exec(t.Context(), stmt); err != nil {
-				t.Fatalf("%s: %v", stmt, err)
-			}
+		if err := s.CreateTables(t.Context()); err != nil {
+			t.Fatal(err)
 		}
 	}
 	t.Cleanup(func() { _, _ = db.Exec(context.Background(), "DROP TABLE "+table) })
