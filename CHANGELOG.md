@@ -6,6 +6,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-22
+
+Released as `v0.4.3`.
+
+### Fixed
+
+- OpenAI's 12-hour cache writes are charged at a price's `cache_write_1h` instead of `cache_write` (loom v0.7.1, toll v0.4.6).
+- Requests to Claude leave out the sampling settings and forced tool choices that the newest models answer with status 400 (loom v0.7.1).
+
 ## [0.4.2] - 2026-12-22
 
 Released as `v0.4.2`.
