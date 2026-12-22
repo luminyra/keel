@@ -117,9 +117,9 @@ func (r Rule) matchTool(name string) bool {
 	return false
 }
 
-// match reports whether the rule covers the call. For a call with several
-// commands it reports whether the rule covers any (any=true) or all of them.
-func (r Rule) match(name string, sc Scope, dir string, any bool) bool {
+// match reports whether the rule covers the call, or any of its commands,
+// paths or domains.
+func (r Rule) match(name string, sc Scope, dir string) bool {
 	if !r.matchTool(name) {
 		return false
 	}
@@ -127,27 +127,15 @@ func (r Rule) match(name string, sc Scope, dir string, any bool) bool {
 		return true
 	}
 	if domain, ok := strings.CutPrefix(r.Pattern, "domain:"); ok {
-		return matchEach(sc.Domains, any, func(d string) bool { return matchDomain(domain, d) })
+		return slices.ContainsFunc(sc.Domains, func(d string) bool { return matchDomain(domain, d) })
 	}
 	switch {
 	case len(sc.Commands) > 0:
-		return matchEach(sc.Commands, any, func(c string) bool { return matchCommand(r.Pattern, c) })
+		return slices.ContainsFunc(sc.Commands, func(c string) bool { return matchCommand(r.Pattern, c) })
 	case len(sc.Paths) > 0:
-		return matchEach(sc.Paths, any, func(p string) bool { return matchPath(r.Pattern, p, dir) })
+		return slices.ContainsFunc(sc.Paths, func(p string) bool { return matchPath(r.Pattern, p, dir) })
 	}
 	return false
-}
-
-func matchEach(items []string, any bool, f func(string) bool) bool {
-	if len(items) == 0 {
-		return false
-	}
-	for _, it := range items {
-		if f(it) == any {
-			return any
-		}
-	}
-	return !any
 }
 
 func matchDomain(pattern, host string) bool {
@@ -344,7 +332,7 @@ type verdict struct {
 func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdict {
 	rules := append(p.Rules[:len(p.Rules):len(p.Rules)], extra...)
 	for _, r := range rules {
-		if r.Effect == Deny && r.match(spec.Name, sc, call.Dir, true) {
+		if r.Effect == Deny && r.match(spec.Name, sc, call.Dir) {
 			return verdict{Deny, "denied by rule " + r.String()}
 		}
 	}
@@ -359,7 +347,7 @@ func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdic
 		return verdict{Ask, "wants to run outside the sandbox"}
 	}
 	for _, r := range rules {
-		if r.Effect == Ask && r.match(spec.Name, sc, call.Dir, true) {
+		if r.Effect == Ask && r.match(spec.Name, sc, call.Dir) {
 			return verdict{Ask, "rule " + r.String() + " asks for approval"}
 		}
 	}
@@ -414,12 +402,7 @@ func allowed(rules []Rule, name string, sc Scope, dir string) bool {
 		return false
 	}
 	covered := func(one Scope) bool {
-		for _, r := range allows {
-			if r.match(name, one, dir, true) {
-				return true
-			}
-		}
-		return false
+		return slices.ContainsFunc(allows, func(r Rule) bool { return r.match(name, one, dir) })
 	}
 	items := 0
 	for _, c := range sc.Commands {
