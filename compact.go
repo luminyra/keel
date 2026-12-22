@@ -223,7 +223,7 @@ func writeTranscript(b *strings.Builder, entries []Entry) {
 				case loom.PartImage:
 					fmt.Fprintf(b, "[%s]: (image)\n\n", role)
 				case loom.PartToolCall:
-					fmt.Fprintf(b, "[Assistant called %s]: %s\n\n", p.ToolCall.Name, clip(string(p.ToolCall.Args), 2000))
+					fmt.Fprintf(b, "[Assistant called %s]: %s\n\n", p.ToolCall.Name, clipBytes(string(p.ToolCall.Args), 2000))
 				}
 			}
 		case e.Kind == KindToolResult && e.Result != nil:
@@ -231,12 +231,14 @@ func writeTranscript(b *strings.Builder, entries []Entry) {
 			if e.Result.IsError {
 				label = "Error"
 			}
-			fmt.Fprintf(b, "[%s of %s]: %s\n\n", label, e.Result.Name, clip(e.Result.Text(), 2000))
+			fmt.Fprintf(b, "[%s of %s]: %s\n\n", label, e.Result.Name, clipBytes(e.Result.Text(), 2000))
 		}
 	}
 }
 
-func clip(s string, n int) string {
+// clipBytes cuts s to at most n bytes at a rune boundary and says how much
+// it left out.
+func clipBytes(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}

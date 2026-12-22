@@ -196,7 +196,7 @@ func (t *webTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error)
 	}
 	text = strings.ToValidUTF8(text, "�")
 	if resp.StatusCode >= 400 {
-		return keel.Result{Content: keel.Text(fmt.Sprintf("%s returned HTTP %d.\n\n%s", u, resp.StatusCode, webClip(text, 2000))).Content,
+		return keel.Result{Content: keel.Text(fmt.Sprintf("%s returned HTTP %d.\n\n%s", u, resp.StatusCode, clipRunes(text, 2000))).Content,
 			IsError: true, Details: d}, nil
 	}
 	d.Chars = utf8.RuneCountInString(text)
@@ -230,7 +230,7 @@ func (t *webTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error)
 	return keel.Result{Content: keel.Text(b.String()).Content, Details: d}, nil
 }
 
-func webClip(s string, n int) string {
+func clipRunes(s string, n int) string {
 	r := []rune(s)
 	if len(r) <= n {
 		return s

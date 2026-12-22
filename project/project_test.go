@@ -485,8 +485,8 @@ func TestSkillsBudget(t *testing.T) {
 	if skillsBlock(skills[:0], true) != "" || skillsBlock(skills, false) != "" {
 		t.Error("empty block")
 	}
-	if clipRunes("abcdef", 2) != "a…" || clipRunes("ab", 5) != "ab" {
-		t.Errorf("clipRunes = %q", clipRunes("abcdef", 2))
+	if clipBytes("abcdef", 2) != "a…" || clipBytes("ab", 5) != "ab" {
+		t.Errorf("clipBytes = %q", clipBytes("abcdef", 2))
 	}
 }
 

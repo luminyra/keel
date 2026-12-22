@@ -268,7 +268,7 @@ func skillsBlock(skills []Skill, withTool bool) string {
 	if total > skillsBudget {
 		each := skillsBudget / len(shown)
 		for i, d := range descs {
-			descs[i] = clipRunes(d, each)
+			descs[i] = clipBytes(d, each)
 		}
 	}
 	var b strings.Builder
@@ -284,8 +284,8 @@ func skillsBlock(skills []Skill, withTool bool) string {
 	return b.String()
 }
 
-// clipRunes cuts s to at most n bytes at a rune boundary, marking the cut.
-func clipRunes(s string, n int) string {
+// clipBytes cuts s to at most n bytes at a rune boundary, marking the cut.
+func clipBytes(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}

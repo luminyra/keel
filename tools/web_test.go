@@ -225,8 +225,8 @@ func TestWebFetchArgsAndScope(t *testing.T) {
 	if s := tool.Spec(); s.Name != "WebFetch" || !s.ReadOnly {
 		t.Errorf("spec %+v", s)
 	}
-	if webClip("abcdef", 3) != "abc…" || webClip("ab", 3) != "ab" {
-		t.Error("webClip")
+	if clipRunes("abcdef", 3) != "abc…" || clipRunes("ab", 3) != "ab" {
+		t.Error("clipRunes")
 	}
 	if (&webRedirect{to: "x"}).Error() != "redirect to x" {
 		t.Error("redirect error")
