@@ -966,3 +966,89 @@ func TestSubmitStoreFailure(t *testing.T) {
 		t.Fatal("still busy")
 	}
 }
+
+// texts returns the tool results of the session's log by call order.
+func texts(s *keel.Session) []string {
+	var out []string
+	for _, e := range s.Entries() {
+		if e.Kind == keel.KindToolResult {
+			out = append(out, e.Result.Text())
+		}
+	}
+	return out
+}
+
+func TestEndRunBeforeTool(t *testing.T) {
+	var n atomic.Int32
+	calls := 0
+	m := keeltest.New(
+		keeltest.Reply{Calls: []loom.ToolCall{
+			keeltest.Call("write", `{"text":"1"}`), keeltest.Call("write", `{"text":"2"}`), keeltest.Call("write", `{"text":"3"}`)}},
+		keeltest.Reply{Text: "back"})
+	a := &keel.Agent{Model: m, Tools: []keel.Tool{counter(&n, false)},
+		// The first call is left waiting; the hook ends the run at the second.
+		Policy: keel.Policy{Approver: keel.ApproverFunc(func(context.Context, keel.ApprovalRequest) (keel.Decision, error) {
+			return keel.Decision{}, keel.ErrPending
+		})},
+		Hooks: keel.Hooks{BeforeTool: []func(context.Context, *keel.Call) keel.ToolVerdict{func(_ context.Context, c *keel.Call) keel.ToolVerdict {
+			if calls++; calls == 2 {
+				c.EndRun("over budget")
+				c.EndRun("a later reason")
+			}
+			return keel.ToolVerdict{}
+		}}}}
+	s := open(t, a, "end")
+	out := submit(t, s, "go")
+	if out.Status != keel.StatusAborted || out.Error != "over budget" || len(out.Pending) != 0 || len(s.Pending()) != 0 {
+		t.Fatalf("outcome %+v, pending %v", out, s.Pending())
+	}
+	if n.Load() != 0 || calls != 2 || len(m.Requests()) != 1 || len(texts(s)) != 3 {
+		t.Fatalf("%d runs, %d hook calls, %d requests, results %q", n.Load(), calls, len(m.Requests()), texts(s))
+	}
+	if r, err := s.Resume(t.Context()); r != nil || err != nil {
+		t.Fatalf("resume = %v, %v", r, err)
+	}
+	// The next input starts a run that does not pick up the calls.
+	if out := submit(t, s, "go on"); out.Status != keel.StatusDone || out.Text != "back" || n.Load() != 0 {
+		t.Fatalf("next run %+v, %d runs", out, n.Load())
+	}
+	if strings.Contains(fmt.Sprint(m.Requests()[1].Messages), "over budget") {
+		t.Error("the model sees the reason")
+	}
+}
+
+func TestEndRunAfterTool(t *testing.T) {
+	var n atomic.Int32
+	m := keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{
+		keeltest.Call("write", `{"text":"1"}`), keeltest.Call("write", `{"text":"2"}`)}})
+	a := &keel.Agent{Model: m, Tools: []keel.Tool{counter(&n, false)}, Policy: keel.Policy{Mode: keel.ModeBypass},
+		Hooks: keel.Hooks{AfterTool: []func(context.Context, *keel.Call, *keel.Result){func(_ context.Context, c *keel.Call, _ *keel.Result) {
+			c.EndRun("enough")
+		}}}}
+	s := open(t, a, "end")
+	out := submit(t, s, "go")
+	if out.Status != keel.StatusAborted || out.Error != "enough" || n.Load() != 1 || len(m.Requests()) != 1 {
+		t.Fatalf("outcome %+v, %d runs", out, n.Load())
+	}
+	if got := texts(s); len(got) != 2 || got[0] != "wrote 1" || !strings.Contains(got[1], "ended before") {
+		t.Errorf("results = %q", got)
+	}
+	(&keel.Call{}).EndRun("outside a run")
+}
+
+func TestEndRunInSubagent(t *testing.T) {
+	m := keeltest.New(
+		keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("Task", `{"description":"d","prompt":"p"}`)}},
+		keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("echo", `{"text":"x"}`)}})
+	a := &keel.Agent{Model: m, Tools: []keel.Tool{echo(), keel.TaskTool()},
+		Hooks: keel.Hooks{BeforeTool: []func(context.Context, *keel.Call) keel.ToolVerdict{func(_ context.Context, c *keel.Call) keel.ToolVerdict {
+			if c.Name == "echo" {
+				c.EndRun("stop all")
+			}
+			return keel.ToolVerdict{}
+		}}}}
+	out := submit(t, open(t, a, "end"), "go")
+	if out.Status != keel.StatusAborted || out.Error != "stop all" || len(m.Requests()) != 2 {
+		t.Fatalf("outcome %+v, %d requests", out, len(m.Requests()))
+	}
+}

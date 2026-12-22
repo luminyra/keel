@@ -89,8 +89,8 @@ const (
 	// StatusWaiting is a run stopped at tool calls that wait for
 	// [Session.Resolve].
 	StatusWaiting Status = "waiting"
-	// StatusAborted is a run stopped by [Session.Abort] or a canceled
-	// context.
+	// StatusAborted is a run stopped by [Session.Abort], [Call.EndRun] or a
+	// canceled context.
 	StatusAborted Status = "aborted"
 	// StatusLimit is a run stopped at Agent.MaxTurns.
 	StatusLimit Status = "limit"
@@ -103,7 +103,8 @@ type Outcome struct {
 	Status Status `json:"status"`
 	// Text is the text of the last assistant message.
 	Text string `json:"text,omitzero"`
-	// Error describes the failure of a failed run.
+	// Error describes the failure of a failed run, or says why a run was
+	// stopped by [Call.EndRun] or a limit.
 	Error string `json:"error,omitzero"`
 	// Turns counts the model requests of the run.
 	Turns int `json:"turns,omitzero"`

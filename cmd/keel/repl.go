@@ -106,7 +106,7 @@ func (a *app) repl(first string) int {
 				case keel.StatusLimit:
 					fmt.Fprintf(a.stdout, "· %s; say \"go on\" to continue\n", orDefault(out.Error, "stopped at the turn limit"))
 				case keel.StatusAborted:
-					fmt.Fprintln(a.stdout, "· interrupted")
+					fmt.Fprintf(a.stdout, "· %s\n", orDefault(out.Error, "interrupted"))
 				}
 				return true
 			case ask := <-asks:

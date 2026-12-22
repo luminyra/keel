@@ -87,6 +87,19 @@ type Call struct {
 	Progress func(text string)
 
 	session *Session
+	run     *Run
+}
+
+// EndRun ends the run the call belongs to, for hooks and tools that find it
+// must not go on. Calls that have not started are not run, those under way
+// finish, and the model is not asked again. The run ends with
+// [StatusAborted] and the first reason given as its Outcome.Error; the
+// model does not see the reason. In a subagent it ends the parent's run
+// too. Queued input waits for the next run.
+func (c *Call) EndRun(reason string) {
+	if c.run != nil {
+		c.run.ended.CompareAndSwap(nil, &reason)
+	}
 }
 
 // Decode unmarshals the call's arguments into v, rejecting unknown members.

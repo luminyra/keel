@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `Call.EndRun` lets a `BeforeTool` or `AfterTool` hook, or a tool, end the run: calls that have not started are not run, the model is not asked again, and the run ends as `StatusAborted` with the reason in `Outcome.Error`. In a subagent it ends the parent's run too.
+
+### Fixed
+
+- `keel` honors `"continue": false` and `stopReason` in the output of command hooks, as Claude Code does. They were read and ignored, so the run went on. A `pre_tool_use` or `post_tool_use` hook ends the run, `user_prompt_submit` rejects the prompt, and `stop` lets the run finish whatever other stop hooks want.
+
 ### Security
 
 - Path rules with a leading `./` or `/` apply to dotfiles. `Read(./.env)`, `Edit(/.env)` or `Write(./.github/**)` lost the dot along with the prefix and matched nothing, so a deny or ask rule was skipped without a word, and `./.env` matched a file named `env` instead.

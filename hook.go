@@ -15,10 +15,11 @@ type Hooks struct {
 	// input or return an error to reject it.
 	Prompt []func(ctx context.Context, s *Session, in *Input) error
 	// BeforeTool sees each tool call before the permission policy. It can
-	// deny the call, demand approval, allow it (deny rules still apply) or
-	// replace its arguments.
+	// deny the call, demand approval, allow it (deny rules still apply),
+	// replace its arguments or end the run with [Call.EndRun].
 	BeforeTool []func(ctx context.Context, call *Call) ToolVerdict
-	// AfterTool sees each result before the model does and may change it.
+	// AfterTool sees each result before the model does and may change it, or
+	// end the run with [Call.EndRun].
 	AfterTool []func(ctx context.Context, call *Call, res *Result)
 	// BeforeRequest sees each model request before it is sent, for example
 	// to add cache breakpoints or provider options.

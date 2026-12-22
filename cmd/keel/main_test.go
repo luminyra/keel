@@ -467,6 +467,38 @@ tools = ["Read", "Grep"]
 	}
 }
 
+func TestHookContinueFalse(t *testing.T) {
+	const stop = `echo '{"continue":false,"stopReason":"budget spent"}'`
+	for _, tc := range []struct {
+		name, hooks string
+		code        int
+		requests    int
+		ran, reason bool
+	}{
+		{"pre_tool_use", "[[hooks.pre_tool_use]]\ncommand = %q\n", exitAborted, 1, false, true},
+		{"post_tool_use", "[[hooks.post_tool_use]]\ncommand = %q\n", exitAborted, 1, true, true},
+		{"user_prompt_submit", "[[hooks.user_prompt_submit]]\ncommand = %q\n", exitFailed, 0, false, true},
+		// It wins over another stop hook that wants the run to go on.
+		{"stop", "[[hooks.stop]]\ncommand = \"echo more >&2; exit 2\"\n[[hooks.stop]]\ncommand = %q\n", exitOK, 2, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, turn{calls: [][2]string{{"Bash", `{"command":"touch ran"}`}}},
+				turn{text: "two"}, turn{text: "three"}, turn{text: "four"})
+			cfg := "max_turns = 4\n[permissions]\nallow = [\"Bash\"]\n" + fmt.Sprintf(tc.hooks, stop)
+			if err := os.WriteFile(filepath.Join(e.home, "config.toml"), []byte(cfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, _, errs := e.run("", "-p", "hello")
+			if n := len(e.fake.requests()); code != tc.code || n != tc.requests || strings.Contains(errs, "budget spent") != tc.reason {
+				t.Errorf("code %d, %d requests, stderr %q", code, n, errs)
+			}
+			if _, err := os.Stat(filepath.Join(e.dir, "ran")); (err == nil) != tc.ran {
+				t.Errorf("command ran: %v, want %v", err == nil, tc.ran)
+			}
+		})
+	}
+}
+
 func TestProjectConfigTrust(t *testing.T) {
 	e := newEnv(t, turn{text: "a"}, turn{text: "b"})
 	e.write(".keel/config.toml", "system_append = \"PROJECT RULES\"\n")

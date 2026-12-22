@@ -98,7 +98,8 @@ func (in Input) message() *Message {
 // or the run waits, is aborted, or fails.
 type Run struct {
 	ID      string
-	cost    atomic.Int64 // toll.Amount spent so far
+	cost    atomic.Int64           // toll.Amount spent so far
+	ended   atomic.Pointer[string] // the reason given to Call.EndRun
 	done    chan struct{}
 	outcome Outcome
 	ctx     context.Context
@@ -654,7 +655,11 @@ func (s *Session) drive(rs *runState, input *Message) Outcome {
 				return failed(err)
 			}
 			if status != "" {
-				return Outcome{Status: status, Pending: approvalIDs(s.Pending())}
+				out := Outcome{Status: status, Pending: approvalIDs(s.Pending())}
+				if reason := rs.run.ended.Load(); reason != nil {
+					out.Error = *reason
+				}
+				return out
 			}
 		}
 		if ctx.Err() != nil {
@@ -832,10 +837,10 @@ func (s *Session) execute(rs *runState, last *Message, calls []loom.ToolCall) (S
 	waiting := false
 	var batch []*prepared
 	for _, tc := range calls {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || rs.run.ended.Load() != nil {
 			break
 		}
-		call := &Call{ID: tc.ID, Name: tc.Name, Args: tc.Args, Session: s.id, Dir: s.agent.Dir, State: s.state, session: s}
+		call := &Call{ID: tc.ID, Name: tc.Name, Args: tc.Args, Session: s.id, Dir: s.agent.Dir, State: s.state, session: s, run: rs.run}
 		run := rs.run.ID
 		call.Progress = func(text string) {
 			s.emit(Event{Type: EventToolProgress, Run: run, Call: &CallInfo{ID: tc.ID, Name: tc.Name}, Text: text})
@@ -890,10 +895,36 @@ func (s *Session) execute(rs *runState, last *Message, calls []loom.ToolCall) (S
 	if ctx.Err() != nil {
 		return StatusAborted, nil
 	}
+	if rs.run.ended.Load() != nil {
+		return StatusAborted, s.settle(rs)
+	}
 	if waiting {
 		return StatusWaiting, nil
 	}
 	return "", nil
+}
+
+// settle gives the calls left when a hook or tool ended the run a result,
+// so that the next run does not start them.
+func (s *Session) settle(rs *runState) error {
+	const reason = "The run was ended before this call finished."
+	s.mu.Lock()
+	calls, _ := s.unfinishedLocked()
+	pending := s.pendingLocked()
+	s.mu.Unlock()
+	for _, a := range pending {
+		d := Decision{ID: a.ID, Reason: reason}
+		if err := s.commit(rs.ctx, Entry{Kind: KindDecision, Decision: &d}); err != nil {
+			return err
+		}
+		s.emit(Event{Type: EventApprovalResolved, Approval: &a, Decision: &d})
+	}
+	for _, tc := range calls {
+		if err := s.finish(rs, &prepared{call: &Call{ID: tc.ID, Name: tc.Name}}, *errResult(tc, reason)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func errResult(tc loom.ToolCall, text string) *ToolResult {
@@ -924,6 +955,9 @@ func (s *Session) permit(ctx context.Context, p *prepared, rules []Rule) (Status
 	}
 	if hook.Effect == Deny {
 		p.result = errResult(tc, denial(hook.Reason))
+		return "", nil
+	}
+	if call.run.ended.Load() != nil {
 		return "", nil
 	}
 	var sc Scope
@@ -1005,7 +1039,7 @@ func (s *Session) runBatch(rs *runState, batch []*prepared) error {
 			i++
 			continue
 		}
-		if p.tool == nil { // waiting for approval
+		if p.tool == nil || rs.run.ended.Load() != nil { // waiting for approval, or not to run
 			i++
 			continue
 		}

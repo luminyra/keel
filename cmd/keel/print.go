@@ -96,6 +96,9 @@ func (a *app) exitCode(sess *keel.Session, out keel.Outcome) int {
 		a.warn("%s; continue with: keel --resume %s -p 'go on'", orDefault(out.Error, "stopped at the turn limit"), sess.ID())
 		return exitLimit
 	case keel.StatusAborted:
+		if out.Error != "" {
+			a.warn("%s", out.Error)
+		}
 		return exitAborted
 	}
 	a.warn("%s", out.Error)

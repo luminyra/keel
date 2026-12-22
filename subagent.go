@@ -199,6 +199,9 @@ func (t *taskTool) Run(ctx context.Context, call *Call) (Result, error) {
 		text = "The subagent reached its turn limit. Its last message: " + text
 	case StatusAborted:
 		text = "The subagent was aborted."
+		if reason := run.ended.Load(); reason != nil {
+			call.EndRun(*reason)
+		}
 	default:
 		text = "The subagent failed: " + out.Error
 	}

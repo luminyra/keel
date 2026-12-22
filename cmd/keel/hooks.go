@@ -20,7 +20,7 @@ import (
 // commandHooks turns command hooks into keel hooks. A hook command gets a
 // JSON object on stdin and answers with its exit status and output, as in
 // Claude Code: exit 2 blocks with stderr as the reason; exit 0 may print a
-// JSON object with a decision.
+// JSON object with a decision, or with "continue": false to end the run.
 type commandHooks struct {
 	cfg        HooksConfig
 	dir        string
@@ -46,6 +46,14 @@ type hookResult struct {
 	stdout string
 	stderr string
 	out    *hookOutput
+}
+
+// stopped reports whether the hook ends the run, and why.
+func (r hookResult) stopped() (string, bool) {
+	if r.out == nil || r.out.Continue == nil || *r.out.Continue {
+		return "", false
+	}
+	return "stopped by a hook: " + orDefault(r.out.StopReason, "no reason given"), true
 }
 
 func newCommandHooks(cfg HooksConfig, dir string, transcript func(string) string) (*commandHooks, error) {
@@ -150,6 +158,10 @@ func (h *commandHooks) preToolUse(ctx context.Context, call *keel.Call) keel.Too
 		in := h.base("PreToolUse", call.Session)
 		in["tool_name"], in["tool_input"], in["tool_use_id"] = call.Name, call.Args, call.ID
 		r := h.run(ctx, hc, in)
+		if reason, ok := r.stopped(); ok {
+			call.EndRun(reason)
+			return keel.ToolVerdict{Effect: keel.Deny, Reason: "a hook ended the run"}
+		}
 		switch {
 		case r.code == 2:
 			return keel.ToolVerdict{Effect: keel.Deny, Reason: orDefault(r.stderr, "blocked by a hook")}
@@ -192,6 +204,9 @@ func (h *commandHooks) postToolUse(ctx context.Context, call *keel.Call, res *ke
 		in["tool_name"], in["tool_input"], in["tool_use_id"] = call.Name, call.Args, call.ID
 		in["tool_response"] = map[string]any{"content": text.String(), "is_error": res.IsError}
 		r := h.run(ctx, hc, in)
+		if reason, ok := r.stopped(); ok {
+			call.EndRun(reason)
+		}
 		var feedback string
 		switch {
 		case r.code == 2:
@@ -212,6 +227,9 @@ func (h *commandHooks) userPromptSubmit(ctx context.Context, s *keel.Session, in
 		data := h.base("UserPromptSubmit", s.ID())
 		data["prompt"] = in.Text
 		r := h.run(ctx, hc, data)
+		if reason, ok := r.stopped(); ok {
+			return errors.New(reason)
+		}
 		switch {
 		case r.code == 2:
 			return fmt.Errorf("blocked by a hook: %s", orDefault(r.stderr, "no reason given"))
@@ -241,6 +259,9 @@ func (h *commandHooks) stop(ctx context.Context, s *keel.Session, last *keel.Mes
 		data["stop_hook_active"] = active
 		data["last_assistant_message"] = last.Text()
 		r := h.run(ctx, hc, data)
+		if _, ok := r.stopped(); ok {
+			return "" // The run is over anyway, whatever other hooks want.
+		}
 		switch {
 		case r.code == 2 && r.stderr != "":
 			more = append(more, r.stderr)
