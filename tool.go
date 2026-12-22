@@ -174,10 +174,6 @@ func (s *State) LoadOrStore(key, value any) (actual any, loaded bool) {
 	return s.m.LoadOrStore(key, value)
 }
 
-// ErrToolNotFound is the error result of a call to a tool the agent does
-// not have.
-var ErrToolNotFound = errors.New("keel: no such tool")
-
 // argsError rewrites a decoding error in terms the model can act on: the
 // argument at fault and the arguments the tool takes, never Go type names.
 func argsError(err error, v any) error {

@@ -1062,9 +1062,6 @@ func (s *Session) runBatch(rs *runState, batch []*prepared) error {
 			wg.Go(func() {
 				results[k] = s.invoke(rs.ctx, g)
 			})
-			if len(group) == 1 {
-				break
-			}
 		}
 		wg.Wait()
 		for k, g := range group {
