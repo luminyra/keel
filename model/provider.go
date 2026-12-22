@@ -170,14 +170,10 @@ func (p *Provider) wait(ctx context.Context, d time.Duration) error {
 	if p.sleep != nil {
 		return p.sleep(ctx, d)
 	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return nil
-	case <-ctx.Done():
+	if !resil.Sleep(ctx, d) {
 		return ctx.Err()
 	}
+	return nil
 }
 
 // maxBackoff caps the wait between retries.
