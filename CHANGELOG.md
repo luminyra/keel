@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- Path rules with a leading `./` or `/` apply to dotfiles. `Read(./.env)`, `Edit(/.env)` or `Write(./.github/**)` lost the dot along with the prefix and matched nothing, so a deny or ask rule was skipped without a word, and `./.env` matched a file named `env` instead.
+- Path rules also hold when they contain `../`, `.//` or `/./`, when they end in `/` after a `./`, `/`, `~/` or `//` prefix, such as `Read(~/.ssh/)`, and when the name of the working directory contains `*`, `?`, `[` or `\`. Such rules matched nothing, or `./../x` a file inside the working directory. Allow rules written this way now take effect too, so review them.
+
 ## [0.4.3] - 2026-12-22
 
 Released as `v0.4.3`.

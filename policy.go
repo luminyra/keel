@@ -69,7 +69,9 @@ const (
 // trailing " *" also matches the bare command. A shell line made of several
 // commands is allowed only when each of them is, and denied when any is.
 // A path pattern is a gitignore-style glob: relative to the working
-// directory, "~/" for the home directory, "//" for the file system root.
+// directory, with or without a leading "/" or "./", "~/" for the home
+// directory, "//" for the file system root. A trailing "/" covers what is
+// beneath a directory.
 type Rule struct {
 	Effect  Effect
 	Tool    string
@@ -191,8 +193,12 @@ func wildcard(pattern, s string) bool {
 	return strings.HasSuffix(s, parts[len(parts)-1])
 }
 
-// matchPath matches an absolute path against a gitignore-style pattern.
+// matchPath matches an absolute, clean path against a gitignore-style
+// pattern.
 func matchPath(pattern, p, dir string) bool {
+	if strings.HasSuffix(pattern, "/") {
+		pattern += "**"
+	}
 	switch {
 	case strings.HasPrefix(pattern, "//"):
 		pattern = pattern[1:]
@@ -201,22 +207,23 @@ func matchPath(pattern, p, dir string) bool {
 		if err != nil {
 			return false
 		}
-		pattern = filepath.ToSlash(home) + pattern[1:]
-	case strings.HasPrefix(pattern, "/"), strings.HasPrefix(pattern, "./"):
-		pattern = filepath.ToSlash(dir) + "/" + strings.TrimLeft(pattern, "./")
+		pattern = literal(home) + pattern[1:]
+	case !strings.Contains(strings.TrimSuffix(strings.TrimSuffix(pattern, "**"), "/"), "/"):
+		// A bare name matches at any depth, as in gitignore.
+		pattern = literal(dir) + "/**/" + pattern
 	default:
-		if strings.HasSuffix(pattern, "/") {
-			pattern += "**"
-		}
-		if !strings.Contains(strings.TrimSuffix(strings.TrimSuffix(pattern, "**"), "/"), "/") {
-			// A bare name matches at any depth, as in gitignore.
-			pattern = filepath.ToSlash(dir) + "/**/" + pattern
-		} else {
-			pattern = filepath.ToSlash(dir) + "/" + pattern
-		}
+		pattern = literal(dir) + "/" + pattern
 	}
-	return Glob(pattern, filepath.ToSlash(p))
+	// Clean drops "./" and repeated slashes and resolves "..", which the
+	// path to match no longer has.
+	return Glob(path.Clean(pattern), filepath.ToSlash(p))
 }
+
+var globEscaper = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`)
+
+// literal returns a pattern that matches the directory itself, whatever
+// characters its name has.
+func literal(dir string) string { return globEscaper.Replace(filepath.ToSlash(dir)) }
 
 // Glob reports whether name matches a slash-separated pattern where "*"
 // matches within one segment, "**" matches any number of segments, and a

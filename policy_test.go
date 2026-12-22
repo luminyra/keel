@@ -95,6 +95,37 @@ func TestMatchPath(t *testing.T) {
 		{"a/*/c", "/work/proj/a/b/c", true},
 		{"a/*/c", "/work/proj/a/b/x/c", false},
 		{"a/**/c", "/work/proj/a/b/x/c", true},
+		// Only the prefix goes, not the dot of a dotfile.
+		{"./.env", "/work/proj/.env", true},
+		{"/.env", "/work/proj/.env", true},
+		{"./.env", "/work/proj/env", false},
+		{"/.env", "/work/proj/deep/.env", false},
+		{"./.github/**", "/work/proj/.github/workflows/ci.yml", true},
+		{"/.git/", "/work/proj/.git/config", true},
+		{"./..data", "/work/proj/..data", true},
+		{"./.*", "/work/proj/.env", true},
+		// Repeated prefixes and dot segments are cleaned, as call paths are.
+		{".//.env", "/work/proj/.env", true},
+		{"././.env", "/work/proj/.env", true},
+		{"././src/**", "/work/proj/src/a.go", true},
+		{"src/./.env", "/work/proj/src/.env", true},
+		{"../.env", "/work/.env", true},
+		{"../.env", "/work/proj/.env", false},
+		{"./../.env", "/work/.env", true},
+		{"./../.env", "/work/proj/.env", false},
+		{"../../.ssh/**", "/.ssh/id", true},
+		{"//work/./proj/.env", "/work/proj/.env", true},
+		{"~/./.ssh/**", filepath.Join(home, ".ssh", "id_ed25519"), true},
+		// A trailing slash covers what is beneath, whatever the prefix.
+		{"./.ssh/", "/work/proj/.ssh/id", true},
+		{"~/.ssh/", filepath.Join(home, ".ssh", "id_ed25519"), true},
+		{"//etc/", "/etc/passwd", true},
+		{"./", "/work/proj/a/b", true},
+		{"/", "/work/proj/a/b", true},
+		{"/", "/work/other", false},
+		{"/**", "/work/proj/.env", true},
+		{"//", "/etc/passwd", true},
+		{"//**", "/etc/passwd", true},
 	} {
 		if got := matchPath(tc.pattern, tc.path, dir); got != tc.want {
 			t.Errorf("matchPath(%q, %q) = %v", tc.pattern, tc.path, got)
@@ -181,6 +212,45 @@ func TestPolicyCheck(t *testing.T) {
 		if v.effect != tc.want {
 			t.Errorf("case %d: %s %+v = %v (%s), want %v", i, tc.spec.Name, tc.sc, v.effect, v.reason, tc.want)
 		}
+	}
+}
+
+// Rules naming a dotfile with a prefix must hold for every path tool, also
+// in the mode where a missed deny rule lets the call run.
+func TestPolicyDotfiles(t *testing.T) {
+	for _, tool := range []ToolSpec{
+		{Name: "Read", ReadOnly: true}, {Name: "Glob", ReadOnly: true}, {Name: "Grep", ReadOnly: true},
+		{Name: "Edit", Edits: true}, {Name: "Write", Edits: true}, {Name: "apply_patch", Edits: true},
+	} {
+		for pattern, file := range map[string]string{
+			"./.env": "/work/.env", "/.env": "/work/.env", ".//.env": "/work/.env", "././.env": "/work/.env",
+			"./.github/**": "/work/.github/workflows/ci.yml", "/.github/": "/work/.github/workflows/ci.yml",
+			"../.env": "/.env",
+		} {
+			for _, mode := range []Mode{ModeDefault, ModeBypass} {
+				for _, effect := range []Effect{Deny, Ask} {
+					p := Policy{Mode: mode, Rules: []Rule{{Effect: effect, Tool: tool.Name, Pattern: pattern}}}
+					v := p.check(tool, &Call{Dir: "/work"}, Scope{Paths: []string{file}}, nil)
+					if v.effect != effect || v.reason == "needs approval" {
+						t.Errorf("%s: %s %s on %s = %s (%s)", mode, effect, p.Rules[0], file, v.effect, v.reason)
+					}
+				}
+			}
+		}
+	}
+}
+
+// The working directory is a path, not a pattern.
+func TestMatchPathDirWithWildcards(t *testing.T) {
+	for _, dir := range []string{"/work/[app]", "/work/a*b", "/work/what?", `/work/a\b`} {
+		for _, pattern := range []string{".env", "./.env", "x/../.env"} {
+			if !matchPath(pattern, dir+"/.env", dir) {
+				t.Errorf("matchPath(%q) misses .env in %s", pattern, dir)
+			}
+		}
+	}
+	if matchPath("./.env", "/work/axb/.env", "/work/a*b") {
+		t.Error("the directory matched as a wildcard")
 	}
 }
 
