@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAllowsDomain(t *testing.T) {
@@ -48,18 +49,18 @@ func TestProxyEnv(t *testing.T) {
 
 // testProxy starts a proxy for domains whose dialer sends every
 // connection to target, so tests need no DNS.
-func testProxy(t *testing.T, target string, domains ...string) *url.URL {
+func testProxy(t testing.TB, target string, domains ...string) (*proxy, *url.URL) {
 	t.Helper()
 	p, err := startProxy(domains)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = p.srv.Close() })
+	t.Cleanup(p.close)
 	d := &net.Dialer{}
 	p.dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return d.DialContext(ctx, network, target)
 	}
-	return &url.URL{Scheme: "http", Host: p.tcp.Addr().String()}
+	return p, &url.URL{Scheme: "http", Host: p.tcp.Addr().String()}
 }
 
 func TestProxyForwardsAllowedHosts(t *testing.T) {
@@ -68,7 +69,7 @@ func TestProxyForwardsAllowedHosts(t *testing.T) {
 		fmt.Fprint(w, "hello from ", r.URL.Path)
 	}))
 	defer backend.Close()
-	pu := testProxy(t, backend.Listener.Addr().String(), "allowed.test")
+	_, pu := testProxy(t, backend.Listener.Addr().String(), "allowed.test")
 	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
 
 	resp, err := client.Get("http://allowed.test/x")
@@ -102,11 +103,63 @@ func TestProxyForwardsAllowedHosts(t *testing.T) {
 	}
 }
 
+// Plain HTTP requests to one host share a connection to it, and closing the
+// proxy closes that connection.
+func TestProxyReusesConnections(t *testing.T) {
+	states := make(chan http.ConnState, 100)
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") }))
+	backend.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew || s == http.StateClosed {
+			states <- s
+		}
+	}
+	backend.Start()
+	defer backend.Close()
+	p, pu := testProxy(t, backend.Listener.Addr().String(), "allowed.test")
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
+	for range 5 {
+		resp, err := client.Get("http://allowed.test/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+	if s := <-states; s != http.StateNew || len(states) != 0 {
+		t.Fatalf("5 requests did not share a connection: %v and %d more state changes", s, len(states))
+	}
+	p.close()
+	select {
+	case s := <-states:
+		if s != http.StateClosed {
+			t.Fatalf("connection state %v after close", s)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connection outlived the proxy")
+	}
+}
+
+func BenchmarkProxyHTTP(b *testing.B) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") }))
+	defer backend.Close()
+	_, pu := testProxy(b, backend.Listener.Addr().String(), "allowed.test")
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
+	b.ReportAllocs()
+	for b.Loop() {
+		resp, err := client.Get("http://allowed.test/")
+		if err != nil {
+			b.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+}
+
 func TestProxyUpstreamFailure(t *testing.T) {
 	ln, _ := net.Listen("tcp", "127.0.0.1:0")
 	addr := ln.Addr().String()
 	ln.Close() // nothing listens there now
-	pu := testProxy(t, addr, "allowed.test")
+	_, pu := testProxy(t, addr, "allowed.test")
 	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pu)}}
 	resp, err := client.Get("http://allowed.test/")
 	if err != nil {
@@ -146,7 +199,7 @@ func TestProxyTunnels(t *testing.T) {
 			}()
 		}
 	}()
-	pu := testProxy(t, echo.Addr().String(), "*.allowed.test")
+	_, pu := testProxy(t, echo.Addr().String(), "*.allowed.test")
 
 	connect := func(target, early string) (*bufio.Reader, net.Conn, *http.Response) {
 		conn, err := net.Dial("tcp", pu.Host)

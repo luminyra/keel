@@ -57,6 +57,8 @@ type proxy struct {
 	sock    string
 	srv     *http.Server
 	dial    func(ctx context.Context, network, addr string) (net.Conn, error)
+	// forward carries the plain HTTP requests, over connections it keeps.
+	forward *http.Transport
 }
 
 var (
@@ -86,6 +88,10 @@ func proxyFor(domains []string) (*proxy, error) {
 func startProxy(domains []string) (*proxy, error) {
 	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 	p := &proxy{domains: domains, dial: d.DialContext}
+	p.forward = &http.Transport{
+		DialContext:     func(ctx context.Context, network, addr string) (net.Conn, error) { return p.dial(ctx, network, addr) },
+		IdleConnTimeout: 90 * time.Second,
+	}
 	tcp, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: start network proxy: %w", err)
@@ -96,19 +102,25 @@ func startProxy(domains []string) (*proxy, error) {
 	if goos == "linux" {
 		dir, err := os.MkdirTemp("", "keel-proxy-")
 		if err != nil {
-			_ = p.srv.Close()
+			p.close()
 			return nil, fmt.Errorf("sandbox: start network proxy: %w", err)
 		}
 		p.sock = filepath.Join(dir, "proxy.sock")
 		unix, err := net.Listen("unix", p.sock)
 		if err != nil {
-			_ = p.srv.Close()
+			p.close()
 			return nil, fmt.Errorf("sandbox: start network proxy: %w", err)
 		}
 		p.unix = unix
 		go func() { _ = p.srv.Serve(unix) }()
 	}
 	return p, nil
+}
+
+// close stops the proxy and drops the connections it keeps to hosts.
+func (p *proxy) close() {
+	_ = p.srv.Close()
+	p.forward.CloseIdleConnections()
 }
 
 // port returns the loopback TCP port of the proxy.
@@ -154,9 +166,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for _, h := range hopHeaders {
 		out.Header.Del(h)
 	}
-	t := &http.Transport{DialContext: p.dial, Proxy: nil, ForceAttemptHTTP2: false}
-	defer t.CloseIdleConnections()
-	resp, err := t.RoundTrip(out)
+	resp, err := p.forward.RoundTrip(out)
 	if err != nil {
 		http.Error(w, "keel sandbox proxy: "+err.Error(), http.StatusBadGateway)
 		return
