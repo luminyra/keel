@@ -6,6 +6,20 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-22
+
+Released as `v0.4.2`.
+
+### Changed
+
+- Claude 4.6 and later get adaptive thinking with an effort instead of a token budget, which the newest models reject, and JSON schemas go to Anthropic as `output_config.format` (loom v0.7.0).
+- An event of a model's stream may be up to 64 MiB, so that a generated image does not break it.
+
+### Fixed
+
+- Images that a Gemini model generates are kept in the answer.
+- Usage counts one-hour Claude cache writes, cache writes of the Responses API and xAI's separate reasoning tokens in full, parallel tool calls sent at one index stay apart, and a Responses stream with an unknown item keeps its usage (loom v0.7.0).
+
 ## [0.4.1] - 2026-12-21
 
 Released as `v0.4.1`.

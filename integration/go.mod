@@ -10,7 +10,7 @@ require (
 	github.com/luminyra/cask v0.7.0
 	github.com/luminyra/cask/mysql v0.2.2
 	github.com/luminyra/keel v0.0.0-00010101000000-000000000000
-	github.com/luminyra/loom v0.6.1
+	github.com/luminyra/loom v0.7.0
 	modernc.org/sqlite v1.64.0
 )
 
@@ -26,8 +26,8 @@ require (
 	github.com/luminyra/errs v0.2.0 // indirect
 	github.com/luminyra/fp v0.3.0 // indirect
 	github.com/luminyra/memo v0.9.2 // indirect
-	github.com/luminyra/resil v0.7.1 // indirect
-	github.com/luminyra/toll v0.4.4 // indirect
+	github.com/luminyra/resil v0.7.2 // indirect
+	github.com/luminyra/toll v0.4.5 // indirect
 	github.com/luminyra/trans/sse v0.3.1 // indirect
 	github.com/luminyra/veto v0.3.3 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect

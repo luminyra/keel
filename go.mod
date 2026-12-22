@@ -5,9 +5,9 @@ go 1.27
 require (
 	github.com/luminyra/cask v0.7.0
 	github.com/luminyra/codec v0.6.0
-	github.com/luminyra/loom v0.6.1
-	github.com/luminyra/resil v0.7.1
-	github.com/luminyra/toll v0.4.4
+	github.com/luminyra/loom v0.7.0
+	github.com/luminyra/resil v0.7.2
+	github.com/luminyra/toll v0.4.5
 	github.com/luminyra/trans/sse v0.3.1
 )
 

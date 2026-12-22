@@ -104,6 +104,10 @@ func retryable(err error) bool {
 	return true
 }
 
+// maxEvent bounds one event of a stream, as in loom: an event can hold a
+// whole generated image.
+const maxEvent = 64 << 20
+
 // once sends one request. started reports whether an event reached emit;
 // hint is the server's retry hint.
 func (m *Model) once(ctx context.Context, body []byte, emit func(loom.Event) error) (resp *loom.Response, started bool, hint time.Duration, err error) {
@@ -160,6 +164,7 @@ func (m *Model) once(ctx context.Context, body []byte, emit func(loom.Event) err
 		return emit(e)
 	}
 	reader := sse.NewReader(hres.Body)
+	reader.MaxEventSize = maxEvent
 	dec := m.p.Dialect.NewStreamDecoder()
 	for {
 		ev, err := reader.Next()
@@ -236,7 +241,7 @@ func (a *assembler) add(e loom.Event) {
 		a.resp.ID, a.resp.Model, a.resp.Created = e.ID, e.Model, e.Created
 	case loom.EventPartStart:
 		p := a.part(e.Index)
-		p.Kind = e.Part
+		p.Kind, p.Media = e.Part, e.Media
 		if !e.Signature.IsZero() {
 			p.Signature = e.Signature
 		}

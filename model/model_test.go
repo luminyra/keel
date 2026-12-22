@@ -331,6 +331,21 @@ func TestRetryTruncatedBeforeOutput(t *testing.T) {
 	}
 }
 
+// A generated image comes whole in one event, which may be larger than the
+// default limit of an event.
+func TestGeneratedImage(t *testing.T) {
+	data := strings.Repeat("QUJD", 3<<20)
+	srv := sseServer(t, `data: {"candidates":[{"content":{"role":"model","parts":[{"inlineData":{"mimeType":"image/png","data":"`+data+`"}}]},"finishReason":"STOP"}]}`+"\n\n")
+	m := New(&Provider{Dialect: gemini.Dialect, BaseURL: srv.URL}, keel.ModelInfo{Name: "gemini-3-pro-image"})
+	resp, err := m.Stream(t.Context(), request(), func(loom.Event) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Parts) != 1 || resp.Parts[0].Kind != loom.PartImage || resp.Parts[0].Media == nil || resp.Parts[0].Media.Data != data {
+		t.Fatalf("%d parts", len(resp.Parts))
+	}
+}
+
 func TestStreamErrorEvent(t *testing.T) {
 	srv, n := sequence(t, stream(head+textStart+"event: error\ndata: "+overloaded+"\n\n"))
 	var ns noSleep
