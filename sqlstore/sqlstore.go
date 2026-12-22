@@ -10,19 +10,17 @@
 //
 //	db, err := cask.New(pool, cask.Config{Dialect: cask.Postgres})
 //	store, err := sqlstore.New(db, sqlstore.Config{})
-//	for _, stmt := range store.Schema() {
-//		_, err = db.Exec(ctx, stmt) // or put the statements in a migration
-//	}
+//	// put store.Schema() in a migration
 //	agent := &keel.Agent{Store: store, ...}
 package sqlstore
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/luminyra/cask"
@@ -31,8 +29,8 @@ import (
 
 // Config configures a [Store].
 type Config struct {
-	// Table is the name of the entry table, optionally with a schema, such
-	// as "agents.keel_entry". Empty means "keel_entry".
+	// Table is the name of the entry table, up to 48 bytes, optionally with a
+	// schema, such as "agents.keel_entry". Empty means "keel_entry".
 	Table string
 }
 
@@ -63,38 +61,17 @@ func New(db *cask.DB, cfg Config) (*Store, error) {
 	default:
 		return nil, fmt.Errorf("%w: unsupported dialect %q", ErrInvalid, s.dialect)
 	}
-	table := cfg.Table
-	if table == "" {
-		table = "keel_entry"
+	table := cmp.Or(cfg.Table, "keel_entry")
+	_, base, err := cask.SplitName(table, 48)
+	if err != nil {
+		return nil, fmt.Errorf("%w: table: %w", ErrInvalid, err)
 	}
-	parts := strings.Split(table, ".")
-	if len(parts) > 2 {
-		return nil, fmt.Errorf("%w: table name %q", ErrInvalid, table)
-	}
-	for _, p := range parts {
-		if !identifier(p) {
-			return nil, fmt.Errorf("%w: table name %q", ErrInvalid, table)
-		}
-	}
-	s.table, s.index = table, parts[len(parts)-1]
+	s.table, s.index = table, base
 	return s, nil
 }
 
-func identifier(s string) bool {
-	if s == "" || len(s) > 48 {
-		return false
-	}
-	for i, c := range s {
-		if c != '_' && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (i == 0 || c < '0' || c > '9') {
-			return false
-		}
-	}
-	return true
-}
-
 // Schema returns the statements that create the entry table and its index
-// if they do not exist. Run them one at a time, or put them in a
-// migration.
+// if they do not exist, one per element. Put them in a migration.
 func (s *Store) Schema() []string {
 	// The index on (session_id, created) serves listing sessions by their
 	// latest entry. MySQL has no CREATE INDEX IF NOT EXISTS, so there it
