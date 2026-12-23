@@ -32,6 +32,7 @@ type Config struct {
 	Models      map[string]ModelConfig    `toml:"models"`
 	Permissions PermissionConfig          `toml:"permissions"`
 	Sandbox     SandboxConfig             `toml:"sandbox"`
+	Web         WebConfig                 `toml:"web"`
 	MCP         map[string]MCPConfig      `toml:"mcp"`
 	Hooks       HooksConfig               `toml:"hooks"`
 	Agents      map[string]AgentConfig    `toml:"agents"`
@@ -115,6 +116,14 @@ type SandboxConfig struct {
 	// Strict never lets the model ask to run a command outside the
 	// sandbox.
 	Strict bool `toml:"strict"`
+}
+
+// WebConfig configures WebFetch.
+type WebConfig struct {
+	// AllowInternal are the internal hosts, addresses and networks it may
+	// fetch from, such as "localhost" or "10.0.0.0/8". By default it
+	// refuses all of them.
+	AllowInternal []string `toml:"allow_internal"`
 }
 
 // MCPConfig is an MCP server: a command for stdio or a URL.
@@ -218,8 +227,8 @@ func readTOML(path string, v any) error {
 }
 
 // merge lays a project config over the user config: values it sets win,
-// maps are merged and permission rules, hooks and the sandbox's deny_read
-// are added.
+// maps are merged and permission rules, hooks, the sandbox's deny_read and
+// the web's allow_internal are added.
 func merge(c *Config, p Config) {
 	if p.Model != "" {
 		c.Model = p.Model
@@ -239,6 +248,7 @@ func merge(c *Config, p Config) {
 		c.Sandbox = p.Sandbox
 	}
 	c.Sandbox.DenyRead = denyRead
+	c.Web.AllowInternal = append(c.Web.AllowInternal, p.Web.AllowInternal...)
 	c.Hooks.PreToolUse = append(c.Hooks.PreToolUse, p.Hooks.PreToolUse...)
 	c.Hooks.PostToolUse = append(c.Hooks.PostToolUse, p.Hooks.PostToolUse...)
 	c.Hooks.UserPromptSubmit = append(c.Hooks.UserPromptSubmit, p.Hooks.UserPromptSubmit...)

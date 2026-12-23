@@ -73,6 +73,9 @@ func TestWebHTMLToText(t *testing.T) {
 	}
 }
 
+// local allows the servers of the tests.
+var local = []string{"127.0.0.1"}
+
 func webServer(t *testing.T) *httptest.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/page", func(w http.ResponseWriter, r *http.Request) {
@@ -130,12 +133,12 @@ func webFetch(t *testing.T, tool keel.Tool, args shArgs) (keel.Result, string, e
 
 func TestWebFetch(t *testing.T) {
 	srv := webServer(t)
-	tool := WebFetch(WebOptions{MaxBytes: 100, MaxChars: 100})
+	tool := WebFetch(WebOptions{AllowInternal: local, MaxBytes: 100, MaxChars: 100})
 	res, text, err := webFetch(t, tool, shArgs{"url": srv.URL + "/page"})
 	if err == nil {
 		t.Fatalf("page over MaxBytes fetched: %s", text)
 	}
-	tool = WebFetch(WebOptions{MaxChars: 100, UserAgent: "test"})
+	tool = WebFetch(WebOptions{AllowInternal: local, MaxChars: 100, UserAgent: "test"})
 	res, text, err = webFetch(t, tool, shArgs{"url": srv.URL + "/page"})
 	if err != nil || !strings.Contains(text, "# Main Title") || !strings.Contains(text, "offset=100") {
 		t.Fatalf("page: %v\n%s", err, text)
@@ -172,7 +175,7 @@ func TestWebFetch(t *testing.T) {
 	if err != nil || !res.IsError || !strings.Contains(text, "HTTP 404") || !strings.Contains(text, "# Not here") {
 		t.Errorf("404: %v %s", err, text)
 	}
-	if _, _, err := webFetch(t, WebFetch(WebOptions{}), shArgs{"url": "http://127.0.0.1:1/x"}); err == nil {
+	if _, _, err := webFetch(t, WebFetch(WebOptions{AllowInternal: local}), shArgs{"url": "http://127.0.0.1:1/x"}); err == nil {
 		t.Error("unreachable host fetched")
 	}
 }
@@ -180,7 +183,7 @@ func TestWebFetch(t *testing.T) {
 func TestWebFetchSummarize(t *testing.T) {
 	srv := webServer(t)
 	var gotPrompt string
-	tool := WebFetch(WebOptions{Client: &http.Client{}, Summarize: func(_ context.Context, text, prompt string) (string, error) {
+	tool := WebFetch(WebOptions{AllowInternal: local, Client: &http.Client{}, Summarize: func(_ context.Context, text, prompt string) (string, error) {
 		gotPrompt = prompt
 		if strings.Contains(text, "Main Title") {
 			return "The title is Main Title.", nil

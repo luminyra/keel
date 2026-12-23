@@ -10,13 +10,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `sqlstore.Store.CreateTables` creates the tables and indexes that do not exist, in the transaction in its context if there is one, for programs that do not add `Schema` to their migrations.
 - `Call.EndRun` lets a `BeforeTool` or `AfterTool` hook, or a tool, end the run: calls that have not started are not run, the model is not asked again, and the run ends as `StatusAborted` with the reason in `Outcome.Error`. In a subagent it ends the parent's run too.
-
 - `Policy.ReadDenied` and `Call.ReadDenied` report whether a deny rule keeps a file from being read, for tools that walk directories and programs that build prompts. `project.InstructionOptions.Skip` leaves files out of the instructions.
-
 - `sandbox.Policy.DenyRead`, and `deny_read` under `[sandbox]`, keep files and directories from sandboxed commands, which could read everything until now: no reading, writing, renaming, deleting or hard-linking, and no renaming of the directories above. The list is empty by default. It takes paths, not patterns, and entries that cannot be enforced are errors. Deny rules such as `Read(.env)` do not cover Bash and are not added to it.
+- `tools.WebOptions.AllowInternal`, `allow_internal` under `[web]` and the flag `--allow-internal` name internal hosts, IP addresses and networks that WebFetch may fetch from.
 
 ### Changed
 
+- **Behavior change:** WebFetch refuses internal addresses: loopback, private, link-local, carrier-grade NAT, multicast, unspecified and reserved ones. To fetch from a development server, allow it, for example with `--allow-internal localhost`. The error says how. See Security.
 - **Behavior change:** deny rules for `Read` with a path, such as `Read(.env)` or `Read(secrets/**)`, cover every read-only tool that reports paths. Grep and Glob leave out denied files and return the rest; a call that names a denied file or directory is denied. Deny rules for `Grep` and `Glob` filter their results the same way. See Security.
 - **Behavior change:** deny and ask rules ignore case where the file system does. A rule such as `Read(Makefile)` now also covers `makefile` on a Mac.
 - `sqlstore` requires the cask release after v0.7.0, for `cask.SplitName`.
@@ -36,6 +36,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+- WebFetch fetched whatever address the model gave it, such as `http://169.254.169.254/` or an admin port on localhost. It now checks the address of each connection, with the guard of trans, so that DNS names and redirects do not lead inside either. Behind a proxy it checks what names resolve to locally; the README says what is left to the proxy.
 - `Read` deny rules could be passed by: Grep on the file or a directory above it; Glob, for names; another case, such as `.ENV`, or another Unicode form of the name, on file systems that take them for the same file; `/private/tmp/…` for a file beneath `/tmp` on macOS, and the like, when the working directory or the rule was reached through a symbolic link; links whose target has `..` after another link; `*** Move to:` in apply_patch; `@path` imports in instruction files and skills, whose text went into the system prompt. Edit, Write and apply_patch rules had the same gaps with case and links.
 - Edits in `.GIT` or `.Keel` ask for approval, as those in `.git` and `.keel` do, where the file system takes them for the same directory.
 - Path rules with a leading `./` or `/` apply to dotfiles. `Read(./.env)`, `Edit(/.env)` or `Write(./.github/**)` lost the dot along with the prefix and matched nothing, so a deny or ask rule was skipped without a word, and `./.env` matched a file named `env` instead.

@@ -19,8 +19,24 @@ import (
 // WebOptions configure the WebFetch tool.
 type WebOptions struct {
 	// Client sends the requests. Nil uses a client with Timeout. Its
-	// CheckRedirect is replaced.
+	// CheckRedirect is replaced, and its Transport wrapped to refuse
+	// internal addresses; see AllowInternal.
 	Client *http.Client
+	// AllowInternal lists the internal hosts that may be fetched: host
+	// names, "*.example.com" for the names beneath example.com, IP
+	// addresses, or networks such as "10.0.0.0/8". Without an entry,
+	// WebFetch refuses loopback, private, link-local (which has the
+	// metadata services of clouds), carrier-grade NAT, multicast,
+	// unspecified and reserved addresses, IPv4 and IPv6. A name entry
+	// allows whatever the name resolves to.
+	//
+	// The address is checked when the connection is made, so a name that
+	// resolves to an internal address is refused, too. With a proxy, as
+	// HTTP_PROXY and HTTPS_PROXY set it, or a Client whose Transport dials
+	// by itself, keel does not make that connection: it checks what the
+	// name resolves to here, and leaves names that do not resolve to the
+	// proxy, which must have a policy of its own to rule out the rest.
+	AllowInternal []string
 	// Timeout limits one fetch. Zero is 30 seconds.
 	Timeout time.Duration
 	// MaxBytes caps the response body. Zero is 10 MB.
@@ -36,12 +52,20 @@ type WebOptions struct {
 	Summarize func(ctx context.Context, text, prompt string) (string, error)
 }
 
+// Validate reports an entry of AllowInternal that is not a host, address or
+// network. [WebFetch] fails every call with the same error.
+func (o WebOptions) Validate() error {
+	_, _, err := parseInternal(o.AllowInternal)
+	return err
+}
+
 const webMaxRedirects = 5
 
 const webFetchDescription = `Fetches a web page or file over HTTP(S) and returns its content as text; HTML is converted to Markdown-like text.
 
 - Use it for documentation, issues and other pages you have a URL for.
 - Redirects to another host are not followed; the result names the new URL so you can fetch it.
+- Internal addresses, such as localhost and private networks, are refused unless the user allowed them.
 - Long pages come in pieces: call again with the offset the result gives.
 - prompt says what you are looking for; when the runtime can, it answers it instead of returning the whole page.`
 
@@ -95,11 +119,25 @@ type WebFetchDetails struct {
 	Truncated bool `json:"truncated,omitzero"`
 }
 
-type webTool struct{ o WebOptions }
+type webTool struct {
+	o         WebOptions
+	transport *webTransport
+	err       error // of the options
+}
 
 // WebFetch returns the WebFetch tool. Its scope names the URL's host for
 // rules such as WebFetch(domain:go.dev).
-func WebFetch(o WebOptions) keel.Tool { return &webTool{o} }
+// It refuses internal addresses that [WebOptions].AllowInternal does not
+// list.
+func WebFetch(o WebOptions) keel.Tool {
+	t := &webTool{o: o}
+	var base http.RoundTripper
+	if o.Client != nil {
+		base = o.Client.Transport
+	}
+	t.transport, t.err = newWebTransport(base, o.AllowInternal)
+	return t
+}
 
 func (t *webTool) Spec() keel.ToolSpec {
 	return keel.ToolSpec{Name: "WebFetch", Description: webFetchDescription, Schema: webSchema, ReadOnly: true, Idempotent: true}
@@ -124,6 +162,7 @@ func (t *webTool) client() *http.Client {
 	if t.o.Client != nil {
 		*c = *t.o.Client
 	}
+	c.Transport = t.transport
 	if c.Timeout == 0 {
 		c.Timeout = t.o.Timeout
 		if c.Timeout == 0 {
@@ -143,6 +182,9 @@ func (t *webTool) client() *http.Client {
 }
 
 func (t *webTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error) {
+	if t.err != nil {
+		return keel.Result{}, t.err
+	}
 	var a webArgs
 	if err := call.Decode(&a); err != nil {
 		return keel.Result{}, err
@@ -163,7 +205,7 @@ func (t *webTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error)
 		if r, ok := errors.AsType[*webRedirect](err); ok {
 			return keel.Text(fmt.Sprintf("%s redirects to another host: %s\nFetch that URL to follow the redirect.", u, r.to)), nil
 		}
-		return keel.Result{}, fmt.Errorf("fetch %s: %w", u, err)
+		return keel.Result{}, fmt.Errorf("fetch %s: %w", u, internalError(u, err))
 	}
 	defer resp.Body.Close()
 	limit := t.o.MaxBytes

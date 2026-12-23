@@ -740,6 +740,35 @@ func TestDenyReadConfig(t *testing.T) {
 	}
 }
 
+// WebFetch reaches internal hosts that the config or a flag allows.
+func TestAllowInternalConfig(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "dev server") }))
+	defer srv.Close()
+	call := `{"url":"` + srv.URL + `"}`
+	for _, tc := range []struct {
+		cfg  string
+		args []string
+		want string
+	}{
+		{"", nil, "does not connect to internal addresses"},
+		{"[web]\nallow_internal = [\"127.0.0.1\"]\n", nil, "dev server"},
+		{"", []string{"--allow-internal", "127.0.0.1"}, "dev server"},
+	} {
+		e := newEnv(t, turn{calls: [][2]string{{"WebFetch", call}}}, turn{text: "ok"})
+		if err := os.WriteFile(filepath.Join(e.home, "config.toml"), []byte(tc.cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, _, errs := e.run("", append(tc.args, "-p", "--allow", "WebFetch", "hi")...)
+		if code != 0 || len(e.fake.requests()) != 2 || !strings.Contains(fmt.Sprint(e.fake.requests()[1]), tc.want) {
+			t.Errorf("%q %q: %d %s", tc.cfg, tc.args, code, errs)
+		}
+	}
+	e := newEnv(t)
+	if code, _, errs := e.run("", "-p", "--allow-internal", "http://localhost", "hi"); code == 0 || !strings.Contains(errs, "without a scheme") {
+		t.Errorf("a URL: %d %s", code, errs)
+	}
+}
+
 func TestSandboxConfig(t *testing.T) {
 	if _, ok := sandbox.Available(); !ok {
 		t.Skip("no sandbox here")

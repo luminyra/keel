@@ -8,6 +8,7 @@ require (
 	github.com/luminyra/loom v0.7.1
 	github.com/luminyra/resil v0.7.2
 	github.com/luminyra/toll v0.4.6
+	github.com/luminyra/trans v0.7.1
 	github.com/luminyra/trans/sse v0.3.1
 )
 

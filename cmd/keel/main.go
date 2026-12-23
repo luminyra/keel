@@ -97,6 +97,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	fs.StringVar(&o.maxCost, "max-cost", "", "limit what a run may spend, in dollars (needs prices)")
 	fs.Var(&o.allow, "allow", "allow rule, such as 'Bash(go test *)' (repeatable)")
 	fs.Var(&o.deny, "deny", "deny rule (repeatable)")
+	fs.Var(&o.allowInternal, "allow-internal", "internal host, IP address or network WebFetch may fetch from, such as localhost (repeatable)")
 	fs.StringVar(&o.sandbox, "sandbox", "", "confine Bash: off, read-only, workspace-write, full-access")
 	fs.BoolVar(&o.trust, "trust", false, "read this project's .keel/config.toml")
 	fs.BoolVar(&o.noMCP, "no-mcp", false, "do not start MCP servers")

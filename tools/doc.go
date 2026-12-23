@@ -30,6 +30,9 @@
 // whitespace. Glob and Grep skip the .git directory, what .gitignore files
 // exclude, and files that a deny rule for Read, such as Read(.env), covers.
 //
+// WebFetch refuses internal addresses, such as localhost, that
+// [WebOptions].AllowInternal does not list.
+//
 // With [Options].Checkpoints, Write, Edit and apply_patch keep each file's
 // content before and after they change it, so that [Checkpoints.Rewind]
 // can undo a prompt's changes.

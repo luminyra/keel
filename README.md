@@ -128,6 +128,9 @@ domains = ["proxy.golang.org", "sum.golang.org", "*.npmjs.org"]  # reachable thr
 deny_read = [".env", "secrets", "~/.ssh"]  # files and directories commands cannot read; no patterns
 strict = false                   # true: never offer to run outside the sandbox
 
+[web]
+allow_internal = ["localhost"]   # internal hosts, IPs or networks WebFetch may fetch from; none by default
+
 [providers.local]
 dialect = "openai"
 base_url = "http://localhost:11434/v1"
@@ -284,6 +287,29 @@ prompt, skills, err := project.Load(dir)
 
 `Load` reads `AGENTS.md` (or `AGENTS.override.md`, or `CLAUDE.md`) from the repository root down to `dir`, plus `~/.keel/AGENTS.md` or `~/.claude/CLAUDE.md`, follows `@path` imports, keeps within 32 KiB, and builds a system prompt with the environment and the skills list.
 
+### Fetch web pages
+
+WebFetch refuses internal addresses, as the model picks the URLs and a page it read may have suggested one: loopback, private networks, link-local addresses with the metadata services of clouds, carrier-grade NAT, multicast, unspecified and reserved ranges, in IPv4, IPv6 and IPv4 written as IPv6. To fetch from a development server on your machine, allow it in the configuration, for one run, or in a program:
+
+```toml
+[web]
+allow_internal = ["localhost"]
+```
+
+```sh
+keel --allow-internal localhost
+```
+
+```go
+fetch := tools.WebFetch(tools.WebOptions{AllowInternal: []string{"localhost", "10.20.0.0/16", "*.corp.example"}})
+```
+
+An entry is a host name, `*.` and a domain for the names beneath it, an IP address or a network, without a port. A name entry goes by the name in the URL and allows whatever it resolves to; `localhost` does not cover `http://127.0.0.1`. The permission rules still apply: an allowed host asks unless a `WebFetch(domain:…)` rule covers it.
+
+The address is checked when the connection is made, for each redirect as well, so a public name that resolves to an internal address does not get through. **Proxies** make the connection themselves. When `HTTP_PROXY` or `HTTPS_PROXY` applies, keel uses the proxy, whatever its own address, and before each request refuses internal IP addresses and names that resolve to one here. A name that only the proxy can resolve, or that resolves differently there, is up to the proxy's own policy. The same goes for a `WebOptions.Client` whose transport dials by itself. Tools that answer every DNS query with an address in `198.18.0.0/15` (fake-IP mode) need that network allowed, which leaves the decision to them, too.
+
+Addresses in your configuration, those of model providers and MCP servers, are not restricted. Bash is bound only by the sandbox's `network` and `domains`: without a sandbox, `curl` reaches everything.
+
 ### Sandbox the shell
 
 ```go
@@ -412,7 +438,7 @@ Requests are assembled for the model in use: results are placed right after thei
 | Coding tools | `tools.Files`, `tools.Shell`, `tools.WebFetch`, `tools.Read`, `tools.Write`, `tools.Edit`, `tools.ApplyPatch`, `tools.Glob`, `tools.Grep`, `tools.Bash`, `tools.StopBackgroundShells`, `tools.TodoWrite`, `tools.Todos` |
 | Undo | `tools.Checkpoints`, `tools.NewCheckpoints`, `tools.FileChange`, `tools.Changes`, `Checkpoints.Restore`, `Checkpoints.Rewind`, `tools.LastPrompt`, `tools.ErrConflict` |
 | Cost | `Agent.Prices`, `Agent.MaxCost`, `Message.Cost`, `Outcome.Cost`, `Session.Cost` |
-| Permissions | `Policy`, `Mode`, `Rule`, `ParseRule`, `Effect`, `Approver`, `ApproverFunc`, `ApprovalRequest`, `Approval`, `Decision`, `ErrPending`, `Glob` |
+| Permissions | `Policy`, `Mode`, `Rule`, `ParseRule`, `Effect`, `Approver`, `ApproverFunc`, `ApprovalRequest`, `Approval`, `Decision`, `ErrPending`, `Policy.ReadDenied`, `Call.ReadDenied`, `Glob` |
 | Hooks | `Hooks`, `ToolVerdict` |
 | Log | `Store`, `Lister`, `FileStore`, `MemoryStore`, `Entry`, `EntryKind`, `Message`, `ToolResult`, `Compaction`, `Title`, `ValidSessionID`; `sqlstore.New`, `sqlstore.Config`, `sqlstore.Store` |
 | Events | `Event`, `EventType`, `CallInfo` |

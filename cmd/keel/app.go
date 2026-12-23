@@ -28,22 +28,23 @@ import (
 
 // options are the command-line flags.
 type options struct {
-	print        bool
-	output       string
-	model        string
-	mode         string
-	resume       string
-	session      string
-	cont         bool
-	cwd          string
-	maxTurns     int
-	maxCost      string
-	allow, deny  listFlag
-	sandbox      string
-	trust        bool
-	noMCP        bool
-	appendSystem string
-	approve      string
+	print         bool
+	output        string
+	model         string
+	mode          string
+	resume        string
+	session       string
+	cont          bool
+	cwd           string
+	maxTurns      int
+	maxCost       string
+	allow, deny   listFlag
+	allowInternal listFlag
+	sandbox       string
+	trust         bool
+	noMCP         bool
+	appendSystem  string
+	approve       string
 }
 
 type listFlag []string
@@ -232,7 +233,11 @@ func (a *app) localTools(dialect string) ([]keel.Tool, error) {
 	}
 	ts = append(ts, tools.Shell(bash)...)
 	a.closers = append(a.closers, func() error { tools.StopBackgroundShells(); return nil })
-	return append(ts, tools.WebFetch(tools.WebOptions{})), nil
+	web := tools.WebOptions{AllowInternal: slices.Concat(a.cfg.Web.AllowInternal, a.opts.allowInternal)}
+	if err := web.Validate(); err != nil {
+		return nil, err
+	}
+	return append(ts, tools.WebFetch(web)), nil
 }
 
 // bashOptions confines the shell to the sandbox that was asked for. It
