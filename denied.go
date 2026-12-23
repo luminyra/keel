@@ -65,6 +65,9 @@ type pathRules struct {
 	rules []pathRule
 	// dirs maps directories to where their links lead.
 	dirs map[string]string
+	// covers maps directories to the rule that matches them or one above,
+	// and so everything in them.
+	covers map[string]Rule
 }
 
 // newPathRules returns the rules with one of the given effects and a path
@@ -78,7 +81,7 @@ func newPathRules(rules []Rule, name string, reads bool, dir string, effects ...
 			continue
 		}
 		if m == nil {
-			m = &pathRules{dirs: map[string]string{}}
+			m = &pathRules{dirs: map[string]string{}, covers: map[string]Rule{}}
 		}
 		m.rules = append(m.rules, m.compile(r, dir)...)
 	}
@@ -92,7 +95,7 @@ func (m *pathRules) settle(p string) {
 		if r.rule.Effect != Ask || slices.Contains(asked, r.rule) {
 			continue
 		}
-		one := &pathRules{rules: []pathRule{r}, dirs: m.dirs}
+		one := &pathRules{rules: []pathRule{r}, dirs: m.dirs, covers: map[string]Rule{}}
 		if _, ok := one.find(p); ok {
 			asked = append(asked, r.rule)
 		}
@@ -164,25 +167,46 @@ func (m *pathRules) real(p string) string {
 	return real
 }
 
-// find returns the first rule that matches one of the absolute, clean
-// paths, or the paths their symbolic links lead to, a deny rule if any does.
+// find returns a rule that matches one of the absolute, clean paths, or the
+// paths their symbolic links lead to, or a directory above, a deny rule if
+// any does.
 func (m *pathRules) find(paths ...string) (Rule, bool) {
 	var found Rule
 	if m == nil {
 		return found, false
 	}
 	for _, p := range paths {
-		if m.match(p, &found) {
+		if m.cover(p, &found) {
 			return found, true
 		}
 		if !filepath.IsAbs(p) {
 			continue
 		}
-		if real := m.real(p); real != p && m.match(real, &found) {
+		if real := m.real(p); real != p && m.cover(real, &found) {
 			return found, true
 		}
 	}
 	return found, found.Effect != ""
+}
+
+// cover is match for p and the directories above it.
+func (m *pathRules) cover(p string, found *Rule) bool {
+	if m.match(p, found) {
+		return true
+	}
+	dir := filepath.Dir(p)
+	if dir == p {
+		return false
+	}
+	r, ok := m.covers[dir]
+	if !ok {
+		m.cover(dir, &r)
+		m.covers[dir] = r
+	}
+	if found.Effect == "" || r.Effect == Deny {
+		*found = r
+	}
+	return found.Effect == Deny
 }
 
 // match sets found to the first rule that matches p, unless it is set, or

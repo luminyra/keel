@@ -332,6 +332,52 @@ func TestPolicyCase(t *testing.T) {
 	}
 }
 
+// Naming a directory in an allow rule does not allow what is in it.
+func TestPolicyDirectory(t *testing.T) {
+	edit := ToolSpec{Name: "Edit", Edits: true}
+	for _, tc := range []struct {
+		rule, path string
+		covers     Effect // by a deny or ask rule; "" for not
+		allows     bool
+	}{
+		{"Edit(src)", "/work/src/a.go", Deny, false},
+		{"Edit(src)", "/work/x/src/y/a.go", Deny, false},
+		{"Edit(src)", "/work/src", Deny, true},
+		{"Edit(./src)", "/work/x/src/a.go", "", false},
+		{"Edit(src/*)", "/work/src/a.go", Deny, true},
+		{"Edit(src/*)", "/work/src/x/a.go", Deny, false},
+		{"Edit(src/*.go)", "/work/src/x/a.go", "", false},
+		{"Edit(src/**)", "/work/src/x/a.go", Deny, true},
+		{"Edit(src/)", "/work/src/x/a.go", Deny, true},
+		{"Edit(src)", "/work/srcs/a.go", "", false},
+		{"Edit(//work/src)", "/work/src/x/a.go", Deny, false},
+		{"Edit(//work)", "/work/src/x/a.go", Deny, false},
+		{"Edit(work)", "/work/src/x/a.go", "", false},
+		{"Edit(../lib)", "/lib/x/a.go", Deny, false},
+	} {
+		for _, effect := range []Effect{Deny, Ask, Allow} {
+			r, err := ParseRule(effect, tc.rule)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := Policy{Mode: ModeBypass, Rules: []Rule{r}}
+			want := Allow
+			if tc.covers != "" {
+				want = effect
+			}
+			if effect == Allow {
+				p.Mode = ModeDefault
+				if !tc.allows {
+					want = Ask
+				}
+			}
+			if got := p.check(edit, &Call{Dir: "/work"}, Scope{Paths: []string{tc.path}}, nil).effect; got != want {
+				t.Errorf("%s rule %s on %s: %s, want %s", effect, tc.rule, tc.path, got, want)
+			}
+		}
+	}
+}
+
 // Deny and ask rules for Read cover the paths of other read-only tools, not
 // those of tools that write, nor commands.
 func TestPolicyReadCoversReaders(t *testing.T) {

@@ -72,11 +72,14 @@ const (
 // A path pattern is a gitignore-style glob: relative to the working
 // directory, with or without a leading "/" or "./", "~/" for the home
 // directory, "//" for the file system root. A trailing "/" covers what is
-// beneath a directory.
+// beneath a directory. A deny or ask rule that matches a directory covers
+// everything in it, as in gitignore; an allow rule only what its pattern
+// matches: Edit(src) denies all of src, but to allow it takes Edit(src/**).
 //
-// A deny rule for Read also covers every other read-only tool that reports
-// paths: Grep and Glob leave out the files it denies. Deny and ask rules
-// ignore case where the file system does; allow rules never do. Path rules
+// A deny or ask rule for Read also covers every other read-only tool that
+// reports paths: Grep and Glob leave out the files it matches unless they
+// were approved. Deny and ask rules ignore case where the file system does;
+// allow rules never do. Path rules
 // do not cover Bash, whose commands are not searched for file names: what
 // commands may read is up to the sandbox, see DenyRead of sandbox.Policy.
 type Rule struct {

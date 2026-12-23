@@ -125,9 +125,13 @@ func TestDenySearch(t *testing.T) {
 	for name, rules := range map[string][]string{
 		"relative": {"Read(.env)", "Read(secrets/**)"},
 		"dot":      {"Read(.env)", "Read(./secrets/)"},
+		"names":    {"Read(.env)", "Read(secrets)"},
+		"dirs":     {"Read(.env)", "Read(./secrets)"},
+		"stars":    {"Read(.env)", "Read(se*s)"},
 		"dotdot":   {"Read(sub/../.env)", "Read(sub/.env)", "Read(../proj/secrets/**)"},
 		"absolute": {"Read(/" + dir + "/**/.env)", "Read(/" + dir + "/secrets/**)"},
 		"real":     {"Read(/" + real + "/**/.env)", "Read(/" + real + "/secrets/**)"},
+		"abs dir":  {"Read(.env)", "Read(/" + real + "/secrets)"},
 		"linked":   {"Read(/" + via + "/**/.env)", "Read(/" + via + "/secrets/**)"},
 	} {
 		for _, root := range []string{"", ".", "./sub/..", dir, real, via} {
@@ -164,9 +168,14 @@ func checkSearch(t *testing.T, id string, r *keel.ToolResult, ok int) {
 // Only what the rule covers is left out.
 func TestDenySearchExact(t *testing.T) {
 	dir := denyTree(t)
-	r := toolCall(t, dir, denyRules(t, "Read(secrets/*)", "Glob(ok.txt)"), "Grep", args{"pattern": denySecret})
+	r := toolCall(t, dir, denyRules(t, "Read(secrets/*.txt)", "Read(sub/secrets)", "Read(ok)", "Glob(ok.txt)"), "Grep", args{"pattern": denySecret})
 	if text := resultText(r); strings.Contains(text, "secrets/key.txt") || !strings.Contains(text, "secrets/deep/key.txt") || !strings.Contains(text, "ok.txt") {
 		t.Errorf("Grep:\n%s", text)
+	}
+	// All that is in the directory is covered, but not the directory.
+	r = toolCall(t, dir, denyRules(t, "Read(secrets/*)"), "Glob", args{"pattern": "**"})
+	if text := resultText(r); strings.Contains(text, "secrets/") || !strings.Contains(text, "dir-link") {
+		t.Errorf("Glob:\n%s", text)
 	}
 	r = toolCall(t, dir, denyRules(t, "Glob(ok.txt)"), "Glob", args{"pattern": "**/*.txt"})
 	if text := resultText(r); strings.Contains(text, "ok.txt") || !strings.Contains(text, "key.txt") {
@@ -329,6 +338,37 @@ func TestAskNamed(t *testing.T) {
 			r := askedCall(t, dir, rules, approver, tc.tool, tc.args)
 			if text := resultText(r); !r.IsError || strings.Contains(text, denySecret) || strings.Contains(text, "key.txt") {
 				t.Errorf("%s without approval: %s", id, text)
+			}
+		}
+	}
+}
+
+// A rule that names a directory covers all files in it, for every tool that
+// takes paths, whether they exist or not.
+func TestRuleNamesDirectory(t *testing.T) {
+	dir := denyTree(t)
+	for _, effect := range []keel.Effect{keel.Deny, keel.Ask} {
+		for _, pattern := range []string{"secrets", "./secrets", "secrets/", "*crets", "/" + dir + "/secrets"} {
+			for _, p := range []string{"secrets/key.txt", "secrets/deep/key.txt", "dir-link/deep/key.txt", "secrets/new/a/b.txt"} {
+				for tool, a := range map[string]args{
+					"Read":        {"file_path": p},
+					"Grep":        {"path": p, "pattern": "."},
+					"Write":       {"file_path": p, "content": "x"},
+					"Edit":        {"file_path": p, "old_string": "a", "new_string": "b"},
+					"apply_patch": {"input": "*** Begin Patch\n*** Delete File: " + p + "\n*** End Patch"},
+				} {
+					want := "denied by rule"
+					if effect == keel.Ask {
+						want = "approval is required"
+					}
+					rules := parseRules(t, effect, tool+"("+pattern+")")
+					if tool == "Grep" {
+						rules = parseRules(t, effect, "Read("+pattern+")")
+					}
+					if text := resultText(toolCall(t, dir, rules, tool, a)); !strings.Contains(text, want) {
+						t.Errorf("%s rule for %s, %s %s: %s", effect, pattern, tool, p, text)
+					}
+				}
 			}
 		}
 	}
