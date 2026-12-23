@@ -51,10 +51,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `keel` picks a default model, `kimi-k3.1-pro`, when `MOONSHOT_API_KEY` is the only key set. It said that no model was configured.
 - `keel` honors `"continue": false` and `stopReason` in the output of command hooks, as Claude Code does. They were read and ignored, so the run went on. A `pre_tool_use` or `post_tool_use` hook ends the run, `user_prompt_submit` rejects the prompt, and `stop` lets the run finish whatever other stop hooks want.
 
+
 ### Security
 
 - A repository could put any file you can read into the system prompt, and so send it to the model provider, with an `@path` import in `AGENTS.md`. See Changed.
-- A repository could do the same with a skill that is a link: with `.claude/skills/help/SKILL.md` leading to `~/.aws/credentials`, the model got the credentials as the text of the skill, without approval. With a link as `.git/HEAD`, a downloaded directory could put the first characters of a file into the system prompt as the name of the branch. See Changed.
+- A repository could do the same with a skill that is a link: with `.claude/skills/help/SKILL.md` leading to `~/.aws/credentials`, the model got the credentials as the text of the skill, without approval. With a link as `.git/HEAD`, a downloaded directory could put the start of a file into the system prompt as the name of the branch. The branch is now read only if `HEAD` is a regular file with a commit or a valid branch name of at most 255 bytes. See Changed.
 - In `acceptEdits` mode, apply_patch could move a file that an ask rule for `Read` covers to where it could be read without asking, or tell by a patch that fits or not what is in it.
 - An approval could be used for another file: if a link on the path of a waiting call was changed before the answer came, and the call continued in another process, it read the file the link led to by then. A Write that ran again after a crash was not checked again at all.
 - WebFetch fetched whatever address the model gave it, such as `http://169.254.169.254/` or an admin port on localhost. It now checks the address of each connection, with the guard of trans, so that DNS names and redirects do not lead inside either. Behind a proxy it checks what names resolve to locally; the README says what is left to the proxy.

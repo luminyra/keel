@@ -750,6 +750,32 @@ func TestGitInfo(t *testing.T) {
 			t.Errorf("HEAD with %q = %v %q", text, repo, b)
 		}
 	}
+	// Nor does one that looks like it, if HEAD is a link.
+	sha := strings.Repeat("0123456789abcdef", 4)
+	for i, text := range []string{sha, sha[:40], "ref: refs/heads/main"} {
+		dir := filepath.Join(tmp, fmt.Sprint("link", i))
+		write(t, filepath.Join(dir, "token"), text)
+		write(t, filepath.Join(dir, ".git", "x"), "")
+		if err := os.Symlink("../token", filepath.Join(dir, ".git", "HEAD")); err != nil {
+			t.Fatal(err)
+		}
+		if repo, b := gitInfo(dir); !repo || b != "" {
+			t.Errorf("HEAD as a link to %q = %v %q", text, repo, b)
+		}
+	}
+	long := strings.Repeat("a", 255)
+	for text, want := range map[string]string{
+		sha: "(detached at 0123456789ab)", sha[:41]: "", sha[:48]: "", sha + "0": "", strings.ToUpper(sha): "",
+		"ref: refs/heads/a/b-c_1.2\n": "a/b-c_1.2", "ref: refs/heads/分支": "分支", "ref: refs/heads/" + long: long, "ref: refs/heads/" + long + "a": "",
+		"ref: refs/heads/": "", "ref: refs/tags/v1": "", "ref: refs/heads/.invalid": "", "ref: refs/heads/a..b": "", "ref: refs/heads/a b": "",
+		"ref: refs/heads/a//b": "", "ref: refs/heads/a/": "", "ref: refs/heads/a.lock": "", "ref: refs/heads/a.lock/b": "", "ref: refs/heads/a.": "",
+		"ref: refs/heads/-a": "", "ref: refs/heads/a@{1}": "", "ref: refs/heads/a:b": "", "ref: refs/heads/a\u202eb": "", "ref: refs/heads/a\xff": "",
+	} {
+		write(t, filepath.Join(tmp, "text", ".git", "HEAD"), text)
+		if repo, b := gitInfo(filepath.Join(tmp, "text")); !repo || b != want {
+			t.Errorf("HEAD with %q = %v %q, want %q", text, repo, b, want)
+		}
+	}
 	// Worktree: .git is a file.
 	write(t, filepath.Join(tmp, "real", "HEAD"), "ref: refs/heads/feature/x\n")
 	write(t, filepath.Join(tmp, "wt", ".git"), "gitdir: ../real\n")

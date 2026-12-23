@@ -71,9 +71,14 @@ func readSmall(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return readRegular(f)
+}
+
+// readRegular is readSmall for an open file, which it closes.
+func readRegular(f *os.File) ([]byte, error) {
 	defer f.Close()
 	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
-		return nil, &fs.PathError{Op: "read", Path: filepath.Base(path), Err: os.ErrInvalid}
+		return nil, &fs.PathError{Op: "read", Path: filepath.Base(f.Name()), Err: os.ErrInvalid}
 	}
 	return io.ReadAll(io.LimitReader(f, 4096))
 }

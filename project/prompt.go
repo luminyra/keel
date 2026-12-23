@@ -9,6 +9,10 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/luminyra/keel/internal/fspath"
 )
 
 // PromptOptions are the parts of a system prompt.
@@ -218,20 +222,7 @@ func gitInfo(dir string) (repo bool, branch string) {
 					gitDir = filepath.Join(d, gitDir)
 				}
 			}
-			head, err := readSmall(filepath.Join(gitDir, "HEAD"))
-			if err != nil {
-				return true, ""
-			}
-			h := strings.TrimSpace(string(head))
-			// The file may be a link in a repository that did not come from
-			// git. Other content than git's own does not go into the prompt.
-			if ref, ok := strings.CutPrefix(h, "ref: refs/"); ok && !strings.ContainsFunc(ref, func(r rune) bool { return r <= ' ' }) {
-				return true, strings.TrimPrefix(ref, "heads/")
-			}
-			if len(h) < 40 || strings.Trim(h, "0123456789abcdef") != "" {
-				return true, ""
-			}
-			return true, "(detached at " + h[:12] + ")"
+			return true, readHead(gitDir)
 		}
 		parent := filepath.Dir(d)
 		if parent == d {
@@ -239,6 +230,50 @@ func gitInfo(dir string) (repo bool, branch string) {
 		}
 		d = parent
 	}
+}
+
+// readHead returns the branch that HEAD in gitDir names, or the short commit.
+// A directory with a .git need not come from git, and what is in the prompt
+// goes to the model's provider. So HEAD must be a regular file, not a link to
+// one elsewhere, with nothing but a commit or a branch in it.
+func readHead(gitDir string) string {
+	f, err := fspath.OpenFile(filepath.Join(fspath.Canonical(gitDir), "HEAD"))
+	if err != nil {
+		return ""
+	}
+	head, err := readRegular(f)
+	if err != nil {
+		return ""
+	}
+	h := strings.TrimSpace(string(head))
+	if name, ok := strings.CutPrefix(h, "ref: refs/heads/"); ok && isBranch(name) {
+		return name
+	}
+	// SHA-1 and SHA-256.
+	if (len(h) == 40 || len(h) == 64) && strings.Trim(h, "0123456789abcdef") == "" {
+		return "(detached at " + h[:12] + ")"
+	}
+	return ""
+}
+
+// maxBranch is the length in bytes of the longest branch name that goes into
+// the prompt.
+const maxBranch = 255
+
+// isBranch reports whether git allows name for a branch, see git
+// check-ref-format. It is stricter about characters that do not print.
+func isBranch(name string) bool {
+	if name == "" || len(name) > maxBranch || !utf8.ValidString(name) || name[0] == '-' ||
+		strings.HasSuffix(name, ".") || strings.Contains(name, "..") || strings.Contains(name, "@{") ||
+		strings.ContainsFunc(name, func(r rune) bool { return !unicode.IsPrint(r) || strings.ContainsRune(` ~^:?*[\`, r) }) {
+		return false
+	}
+	for part := range strings.SplitSeq(name, "/") {
+		if part == "" || part[0] == '.' || strings.HasSuffix(part, ".lock") {
+			return false
+		}
+	}
+	return true
 }
 
 func skillsBlock(skills []Skill, withTool bool) string {
