@@ -806,6 +806,7 @@ type prepared struct {
 	spec   ToolSpec
 	result *ToolResult // settled without running
 	rerun  bool        // started before a crash, runs again without a new start entry
+	stale  bool        // approved, but for other files than it would touch now
 }
 
 // execute settles the given calls of the last assistant message. It returns
@@ -823,6 +824,7 @@ func (s *Session) execute(rs *runState, last *Message, calls []loom.ToolCall) (S
 			started[e.Tool.CallID] = true
 		case e.Kind == KindApproval && e.Approval != nil:
 			approvals[e.Approval.CallID] = *e.Approval
+			delete(decisions, e.Approval.CallID) // it was about other files
 			byApproval[e.Approval.ID] = e.Approval.CallID
 		case e.Kind == KindDecision && e.Decision != nil:
 			if c, ok := byApproval[e.Decision.ID]; ok {
@@ -859,24 +861,33 @@ func (s *Session) execute(rs *runState, last *Message, calls []loom.ToolCall) (S
 		p.tool, p.spec = tool, tool.Spec()
 		call.rules, call.readOnly = s.agent.Policy.Rules, p.spec.ReadOnly
 		if started[tc.ID] {
-			if p.spec.ReadOnly || p.spec.Idempotent {
-				p.rerun = true
+			if !p.spec.ReadOnly && !p.spec.Idempotent {
+				p.result = errResult(tc, "This call was interrupted and its outcome is unknown. Check its effects before retrying it.")
+				p.result.Unknown = true
 				continue
 			}
-			p.result = errResult(tc, "This call was interrupted and its outcome is unknown. Check its effects before retrying it.")
-			p.result.Unknown = true
-			continue
+			p.rerun = true
+			if _, ok := tool.(Scoper); !ok {
+				continue
+			}
+			// Its paths may lead elsewhere now, so it runs again if it still may.
 		}
 		if d, ok := decisions[tc.ID]; ok {
-			if !d.Allow {
-				p.result = errResult(tc, denial(d.Reason))
-			}
-			if a, ok := approvals[tc.ID]; ok && len(a.Args) > 0 {
+			a := approvals[tc.ID]
+			if len(a.Args) > 0 {
 				call.Args = a.Args
 			}
-			continue
-		}
-		if _, ok := approvals[tc.ID]; ok {
+			if !d.Allow {
+				p.result = errResult(tc, denial(d.Reason))
+				continue
+			}
+			if samePaths(tool, call, a.Paths) {
+				continue
+			}
+			// What was approved is not what the call would touch now.
+			call.Args = tc.Args
+			p.stale = true
+		} else if _, ok := approvals[tc.ID]; ok {
 			waiting = true
 			p.result = nil
 			p.tool = nil
@@ -903,6 +914,18 @@ func (s *Session) execute(rs *runState, last *Message, calls []loom.ToolCall) (S
 		return StatusWaiting, nil
 	}
 	return "", nil
+}
+
+// samePaths reports whether the paths of a call lead where they did when it
+// was approved. Asking the tool also lets it note where that is, so that it
+// uses no other file. Approvals of older versions have no paths.
+func samePaths(tool Tool, call *Call, approved []string) bool {
+	scoper, ok := tool.(Scoper)
+	if !ok || approved == nil {
+		return true
+	}
+	sc, err := scoper.Scope(call)
+	return err == nil && slices.Equal(sc.Paths, approved)
 }
 
 // settle gives the calls left when a hook or tool ended the run a result,
@@ -984,13 +1007,16 @@ func (s *Session) permit(ctx context.Context, p *prepared, rules []Rule) (Status
 		p.result = errResult(tc, denial(v.reason))
 		return "", nil
 	}
+	if p.stale {
+		v.reason += "; links on its path have changed since it was approved"
+	}
 	approver := s.agent.Policy.Approver
 	if approver == nil {
 		p.result = errResult(tc, denial("approval is required and no one can approve it here"))
 		return "", nil
 	}
 	req := ApprovalRequest{Session: s.id, Call: call, Spec: p.spec, Scope: sc, Reason: v.reason, Suggest: suggest(p.spec.Name, sc)}
-	a := Approval{ID: "apv_" + newID(), CallID: call.ID, Tool: call.Name, Args: call.Args, Reason: req.Reason, Suggest: req.Suggest}
+	a := Approval{ID: "apv_" + newID(), CallID: call.ID, Tool: call.Name, Args: call.Args, Paths: sc.Paths, Reason: req.Reason, Suggest: req.Suggest}
 	d, err := approver.Approve(ctx, req)
 	if errors.Is(err, ErrPending) {
 		if err := s.commit(ctx, Entry{Kind: KindApproval, Approval: &a}); err != nil {

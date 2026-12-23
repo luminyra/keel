@@ -307,12 +307,16 @@ type ApprovalRequest struct {
 
 // Approval is a tool call waiting for a decision, as stored in the session.
 type Approval struct {
-	ID      string         `json:"id"`
-	CallID  string         `json:"call_id"`
-	Tool    string         `json:"tool"`
-	Args    jsontext.Value `json:"args,omitzero"`
-	Reason  string         `json:"reason,omitzero"`
-	Suggest string         `json:"suggest,omitzero"`
+	ID     string         `json:"id"`
+	CallID string         `json:"call_id"`
+	Tool   string         `json:"tool"`
+	Args   jsontext.Value `json:"args,omitzero"`
+	// Paths are those of the call's [Scope], among them where symbolic
+	// links lead. If they lead elsewhere when the call runs, the approval is
+	// void and the policy decides anew.
+	Paths   []string `json:"paths,omitzero"`
+	Reason  string   `json:"reason,omitzero"`
+	Suggest string   `json:"suggest,omitzero"`
 }
 
 // Decision answers an approval request.
