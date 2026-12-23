@@ -14,6 +14,7 @@ import (
 type Dir struct {
 	fd   int
 	path string
+	file *os.File // owns fd, if not nil
 }
 
 func retry(fn func() error) error {
@@ -69,7 +70,12 @@ func (d *Dir) fail(op, name string, err error) error {
 }
 
 // Close closes the directory.
-func (d *Dir) Close() error { return syscall.Close(d.fd) }
+func (d *Dir) Close() error {
+	if d.file != nil {
+		return d.file.Close()
+	}
+	return syscall.Close(d.fd)
+}
 
 // Sub opens a directory in d.
 func (d *Dir) Sub(name string) (*Dir, error) {
@@ -82,6 +88,17 @@ func (d *Dir) Sub(name string) (*Dir, error) {
 		return nil, d.fail("open", name, err)
 	}
 	return sub, nil
+}
+
+// List is Sub and ReadDir in one, which opens the directory only once. The
+// error is that of opening it.
+func (d *Dir) List(name string) (*Dir, []os.DirEntry, error) {
+	f, err := d.open(name, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	entries, _ := f.ReadDir(-1)
+	return &Dir{fd: int(f.Fd()), path: f.Name(), file: f}, entries, nil
 }
 
 func (d *Dir) open(name string, flag int, perm os.FileMode) (*os.File, error) {

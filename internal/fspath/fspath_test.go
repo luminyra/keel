@@ -273,3 +273,30 @@ func TestMkdirAll(t *testing.T) {
 		t.Errorf("a directory was made through a link: %v", es)
 	}
 }
+
+func TestList(t *testing.T) {
+	dir := tree(t, "sub/a", "sub/b", "out/x")
+	symlink(t, "out", filepath.Join(dir, "link"))
+	d, err := OpenDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	sub, es, err := d.List("sub")
+	if err != nil || len(es) != 2 {
+		t.Fatalf("%v %v", es, err)
+	}
+	f, err := sub.Open("a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := sub.Close(); err != nil {
+		t.Error(err)
+	}
+	for _, name := range []string{"link", "sub/../none", "none"} {
+		if _, _, err := d.List(name); err == nil {
+			t.Errorf("listed %s", name)
+		}
+	}
+}

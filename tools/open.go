@@ -194,8 +194,13 @@ func walkTree(ctx context.Context, call *keel.Call, root string, fn func(f *tree
 	if err != nil {
 		return moved(root, err)
 	}
+	entries, err := dir.ReadDir()
+	if err != nil && len(entries) == 0 {
+		dir.Close()
+		return err
+	}
 	w := &walker{ctx: ctx, ig: newIgnorer(root), fn: fn}
-	return w.walk(dir, root, at.real, "")
+	return w.walk(dir, entries, root, at.real, "")
 }
 
 type walker struct {
@@ -206,12 +211,8 @@ type walker struct {
 
 // walk visits an open directory, given with its path, where it really is,
 // and the path beneath the root with a final slash, and closes it.
-func (w *walker) walk(dir *fspath.Dir, path, real, rel string) error {
+func (w *walker) walk(dir *fspath.Dir, entries []fs.DirEntry, path, real, rel string) error {
 	defer dir.Close()
-	entries, err := dir.ReadDir()
-	if err != nil && len(entries) == 0 && rel == "" {
-		return err
-	}
 	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
 	w.ig.load(path)
 	for _, e := range entries {
@@ -230,11 +231,11 @@ func (w *walker) walk(dir *fspath.Dir, path, real, rel string) error {
 			w.fn(f)
 			continue
 		}
-		sub, err := dir.Sub(name)
+		sub, entries, err := dir.List(name)
 		if err != nil {
-			continue // directories that may not be entered are skipped
+			continue // unreadable directories are skipped
 		}
-		if err := w.walk(sub, f.path, f.real, f.rel+"/"); err != nil {
+		if err := w.walk(sub, entries, f.path, f.real, f.rel+"/"); err != nil {
 			return err
 		}
 	}
