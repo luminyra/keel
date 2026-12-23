@@ -3,8 +3,6 @@ package project
 import (
 	"errors"
 	"fmt"
-	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -48,7 +46,7 @@ type InstructionOptions struct {
 	// they may import only what is in the project, by where the path really
 	// leads, so that a repository cannot put other files into the prompt.
 	// This also holds for an instruction file that is itself a link out of
-	// the project. The user's global files are free to import anything,
+	// the project. The user's global files may be and import anything,
 	// unless they are in the project.
 	//
 	// The project is its root, see Markers, and all that is beneath.
@@ -90,15 +88,6 @@ func Instructions(dir string, o InstructionOptions) ([]Doc, error) {
 		budget = DefaultBudget
 	}
 
-	var allowed []string
-	for _, p := range o.AllowImports {
-		abs, err := expandHome(p)
-		if err != nil {
-			return nil, err
-		}
-		allowed = append(allowed, abs)
-	}
-
 	var files []string
 	if o.Global == nil {
 		if home, err := os.UserHomeDir(); err == nil {
@@ -114,6 +103,10 @@ func Instructions(dir string, o InstructionOptions) ([]Doc, error) {
 	}
 	global := len(files)
 	root := Root(dir, orDefault(o.Markers, DefaultMarkers))
+	src, err := newSource(root, o.AllowImports, o.Skip, o.Refused)
+	if err != nil {
+		return nil, err
+	}
 	for _, d := range chain(root, dir) {
 		for _, n := range names {
 			if p := filepath.Join(d, n); isFile(p) {
@@ -126,8 +119,7 @@ func Instructions(dir string, o InstructionOptions) ([]Doc, error) {
 		}
 	}
 
-	c := &collector{seen: map[string]bool{}, left: budget, budget: budget, skip: o.Skip,
-		root: []string{root}, allowed: allowed, refused: o.Refused, told: map[string]bool{}}
+	c := &collector{source: src, seen: map[string]bool{}, left: budget, budget: budget}
 	for i, f := range files {
 		if err := c.add(f, "", i < global, 0); err != nil {
 			return c.docs, err
@@ -184,68 +176,34 @@ func chain(root, dir string) []string {
 }
 
 type collector struct {
+	*source
 	docs   []Doc
 	seen   map[string]bool
 	left   int
 	budget int
 	full   bool
-	skip   func(path string) bool
-	// root holds the project root. allowed are the paths outside it that
-	// project files may import.
-	root, allowed []string
-	refused       func(path, importedBy string)
-	told          map[string]bool
 }
 
 // add reads file p, unless it was read before, then the files it imports.
-// Missing files are skipped. free reports that the user's own files led to
-// p, so that it may be anywhere; by is the file that imports it.
+// Missing files are skipped. free and by are those of [source.read].
 func (c *collector) add(p, by string, free bool, depth int) error {
 	if c.full {
 		return nil
 	}
 	abs, err := filepath.Abs(p)
-	if err != nil {
+	if err != nil || c.seen[fspath.Canonical(abs)] {
 		return nil
 	}
-	// What is checked is the file that was opened, whatever becomes of the
-	// links that lead to it.
-	f, err := fspath.Open(abs)
-	if err != nil {
-		if _, ok := errors.AsType[*fs.PathError](err); ok { // missing or not readable
-			return nil
-		}
-		return err
+	data, key, ok, err := c.read(abs, by, free)
+	if err != nil && !errors.Is(err, fspath.ErrMoved) {
+		return nil // missing or not readable
 	}
-	defer f.Close()
-	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
-		return nil // a directory or similar: not an instruction file
-	}
-	key := fspath.Canonical(abs)
-	if !fspath.IsAt(f, key) {
-		return fmt.Errorf("%s changed while it was read", abs)
-	}
-	if c.seen[key] {
-		return nil
-	}
-	if c.skip != nil && (c.skip(abs) || c.skip(key)) {
-		c.seen[key] = true
-		return nil
-	}
-	if !free && !fspath.Within(key, c.root) && !fspath.Within(key, c.allowed) {
-		if c.refused != nil && !c.told[key] {
-			c.told[key] = true
-			c.refused(abs, by)
-		}
-		return nil
-	}
-	// Whatever is in the project is not the user's own, by either path.
-	free = free && !fspath.Within(abs, c.root) && !fspath.Within(key, c.root)
-	data, err := io.ReadAll(f)
-	if err != nil {
+	if err != nil || !ok {
 		return err
 	}
 	c.seen[key] = true
+	// Whatever is in the project is not the user's own, by either path.
+	free = free && !c.ours(abs) && !c.ours(key)
 	text := string(data)
 	if strings.TrimSpace(text) == "" {
 		return nil

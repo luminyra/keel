@@ -205,7 +205,7 @@ func gitInfo(dir string) (repo bool, branch string) {
 			if !st.IsDir() {
 				// A worktree or submodule: ".git" is a file naming the
 				// real git directory.
-				data, err := os.ReadFile(g)
+				data, err := readSmall(g)
 				if err != nil {
 					return true, ""
 				}
@@ -218,18 +218,20 @@ func gitInfo(dir string) (repo bool, branch string) {
 					gitDir = filepath.Join(d, gitDir)
 				}
 			}
-			head, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+			head, err := readSmall(filepath.Join(gitDir, "HEAD"))
 			if err != nil {
 				return true, ""
 			}
 			h := strings.TrimSpace(string(head))
-			if ref, ok := strings.CutPrefix(h, "ref: "); ok {
-				return true, strings.TrimPrefix(ref, "refs/heads/")
+			// The file may be a link in a repository that did not come from
+			// git. Other content than git's own does not go into the prompt.
+			if ref, ok := strings.CutPrefix(h, "ref: refs/"); ok && !strings.ContainsFunc(ref, func(r rune) bool { return r <= ' ' }) {
+				return true, strings.TrimPrefix(ref, "heads/")
 			}
-			if len(h) > 12 {
-				h = h[:12]
+			if len(h) < 40 || strings.Trim(h, "0123456789abcdef") != "" {
+				return true, ""
 			}
-			return true, "(detached at " + h + ")"
+			return true, "(detached at " + h[:12] + ")"
 		}
 		parent := filepath.Dir(d)
 		if parent == d {
@@ -303,11 +305,12 @@ func clipBytes(s string, n int) string {
 // options and returns the system prompt and the skills, for use with
 // [SkillTool]. Problems reading single files are returned in err along
 // with everything that could be read. Files outside the project that its
-// instruction files import are left out; to allow some or learn of them,
-// call [Instructions] with AllowImports or Refused.
+// instruction files import or its skills link to are left out; to allow some
+// or learn of them, call [Instructions] and [Skills] with AllowImports or
+// Refused.
 func Load(dir string) (prompt string, skills []Skill, err error) {
 	docs, derr := Instructions(dir, InstructionOptions{})
-	skills, serr := Skills(DefaultSkillDirs(dir)...)
+	skills, serr := Skills(dir, SkillOptions{})
 	prompt = SystemPrompt(PromptOptions{Dir: dir, Docs: docs, Skills: skills})
 	return prompt, skills, errors.Join(derr, serr)
 }

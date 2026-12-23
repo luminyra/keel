@@ -38,60 +38,111 @@ type Skill struct {
 	Extra map[string]string
 }
 
-// DefaultSkillDirs returns the directories skills are read from for the
-// working directory dir: .keel/skills and .claude/skills in the project
-// root, then ~/.keel/skills and ~/.claude/skills.
-func DefaultSkillDirs(dir string) []string {
-	if abs, err := filepath.Abs(dir); err == nil {
-		dir = abs
-	}
-	root := Root(dir, DefaultMarkers)
-	dirs := []string{filepath.Join(root, ".keel", "skills"), filepath.Join(root, ".claude", "skills")}
-	if home, err := os.UserHomeDir(); err == nil {
-		dirs = append(dirs, filepath.Join(home, ".keel", "skills"), filepath.Join(home, ".claude", "skills"))
-	}
-	return dirs
+// SkillOptions tune [Skills]. The zero value uses the defaults.
+type SkillOptions struct {
+	// Project are the directories skills are read from in the project,
+	// relative to its root. Nil is .keel/skills and .claude/skills.
+	Project []string
+	// Global are the user's own directories. Nil is ~/.keel/skills and
+	// ~/.claude/skills. An empty, non-nil slice reads none.
+	Global []string
+	// Markers are the names whose presence marks the project root, as in
+	// [InstructionOptions].
+	Markers []string
+	// Skip, when not nil, leaves out the SKILL.md files it reports true
+	// for. Give it [keel.Policy.ReadDenied].
+	Skip func(path string) bool
+	// AllowImports are files and directories outside the project that its
+	// skills may be links to, each absolute or beneath ~/, as in
+	// [InstructionOptions]. By default a SKILL.md of the project must be in
+	// the project, by where the path really leads: whatever file it is, the
+	// model gets its text. The user's own directories may have links to
+	// anywhere, unless they are in the project.
+	//
+	// AllowImports must come from the user, not from the project.
+	AllowImports []string
+	// Refused, when not nil, is called once for each file that is left out
+	// for want of an entry in AllowImports.
+	Refused func(path string)
 }
 
-// Skills reads the skills in the given directories, each skill being a
-// subdirectory with a SKILL.md file. When two have the same name, the one
-// from the earlier directory wins. Missing directories are skipped. A
-// skill that cannot be read is skipped and reported in the error, which
-// joins all such problems; the other skills are still returned.
-func Skills(dirs ...string) ([]Skill, error) {
+// The defaults of [SkillOptions].
+var (
+	DefaultProjectSkills = []string{".keel/skills", ".claude/skills"}
+	DefaultGlobalSkills  = []string{"~/.keel/skills", "~/.claude/skills"}
+)
+
+// Skills returns the skills for the working directory dir: those of the
+// project, then the user's own. Each is a subdirectory with a SKILL.md
+// file. When two have the same name, the first wins. Missing directories
+// are skipped. A skill that cannot be read is skipped and reported in the
+// error, which joins all such problems; the other skills are still
+// returned.
+func Skills(dir string, o SkillOptions) ([]Skill, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	root := Root(dir, orDefault(o.Markers, DefaultMarkers))
+	src, err := newSource(root, o.AllowImports, o.Skip, func(p, _ string) {
+		if o.Refused != nil {
+			o.Refused(p)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
 	var out []Skill
 	var errs []error
 	seen := map[string]bool{}
-	for _, dir := range dirs {
+	read := func(dir string, free bool) {
 		des, err := os.ReadDir(dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
 		if err != nil {
-			errs = append(errs, err)
-			continue
+			if !errors.Is(err, fs.ErrNotExist) {
+				errs = append(errs, err)
+			}
+			return
 		}
 		for _, de := range des {
 			p := filepath.Join(dir, de.Name(), "SKILL.md")
 			if !isFile(p) {
 				continue
 			}
-			sk, err := ReadSkill(p)
+			data, _, ok, err := src.read(p, "", free)
+			var sk Skill
+			if err == nil && ok {
+				sk, err = parseSkill(p, data)
+			}
 			if err != nil {
 				errs = append(errs, err)
-				continue
 			}
-			if seen[sk.Name] {
+			if err != nil || !ok || seen[sk.Name] {
 				continue
 			}
 			seen[sk.Name] = true
 			out = append(out, sk)
 		}
 	}
+	for _, d := range orDefault(o.Project, DefaultProjectSkills) {
+		read(filepath.Join(root, d), false)
+	}
+	home, err := os.UserHomeDir()
+	for _, d := range orDefault(o.Global, DefaultGlobalSkills) {
+		if rest, ok := strings.CutPrefix(d, "~/"); ok {
+			if err != nil {
+				continue
+			}
+			d = filepath.Join(home, rest)
+		}
+		if d, err := filepath.Abs(d); err == nil {
+			read(d, true)
+		}
+	}
 	return out, errors.Join(errs...)
 }
 
-// ReadSkill reads one SKILL.md file.
+// ReadSkill reads one SKILL.md file, wherever its path leads. For those a
+// repository may bring, use [Skills].
 func ReadSkill(path string) (Skill, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -101,6 +152,11 @@ func ReadSkill(path string) (Skill, error) {
 	if err != nil {
 		return Skill{}, err
 	}
+	return parseSkill(abs, data)
+}
+
+// parseSkill returns the skill in the SKILL.md file at the absolute path.
+func parseSkill(path string, data []byte) (Skill, error) {
 	fm, body, err := splitFrontmatter(string(data))
 	if err != nil {
 		return Skill{}, fmt.Errorf("project: %s: %w", path, err)
@@ -109,7 +165,7 @@ func ReadSkill(path string) (Skill, error) {
 	if err != nil {
 		return Skill{}, fmt.Errorf("project: %s: %w", path, err)
 	}
-	sk := Skill{Dir: filepath.Dir(abs), Path: abs, Body: body, Extra: map[string]string{}}
+	sk := Skill{Dir: filepath.Dir(path), Path: path, Body: body, Extra: map[string]string{}}
 	for k, v := range fields {
 		switch k {
 		case "name":

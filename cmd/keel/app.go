@@ -294,8 +294,8 @@ func (a *app) bashOptions() (tools.BashOptions, error) {
 	return bash, nil
 }
 
-// allowImports returns what instruction files may import from outside the
-// project, by the user's configuration and the flags.
+// allowImports returns what the project's instruction files and skills may
+// load from outside the project, by the user's configuration and the flags.
 func (a *app) allowImports() ([]string, error) {
 	var out []string
 	for _, p := range a.cfg.AllowImports {
@@ -318,15 +318,19 @@ func (a *app) allowImports() ([]string, error) {
 }
 
 // projectFiles reads the instruction files and skills. Files that cannot
-// be read, that denied reports, or that the project's instructions import
-// from outside it without being in allowImports, are left out with a
-// warning.
+// be read, that denied reports, or that are outside the project and not in
+// allowImports, though its instructions or skills lead there, are left out
+// with a warning.
 func (a *app) projectFiles(denied func(path string) bool, allowImports []string) ([]project.Doc, []project.Skill) {
+	told := map[string]bool{}
 	skip := func(p string) bool {
 		if denied == nil || !denied(p) {
 			return false
 		}
-		a.warn("the permission rules deny reading %s; it is left out of the prompt", p)
+		if !told[p] {
+			told[p] = true
+			a.warn("the permission rules deny reading %s; it is left out of the prompt", p)
+		}
 		return true
 	}
 	var refused []string
@@ -341,15 +345,16 @@ func (a *app) projectFiles(denied func(path string) bool, allowImports []string)
 	if err != nil {
 		a.warn("instructions: %v", err)
 	}
-	if len(refused) > 0 {
-		a.warn("left out of the prompt, as the project's instructions lead outside the project: %s; to load such files, pass --allow-import with the file or a directory, or add it to allow_imports in %s",
-			strings.Join(refused, ", "), filepath.Join(a.keelHome, "config.toml"))
-	}
-	skills, err := project.Skills(project.DefaultSkillDirs(a.dir)...)
+	skills, err := project.Skills(a.dir, project.SkillOptions{Skip: skip, AllowImports: allowImports,
+		Refused: func(p string) { refused = append(refused, fmt.Sprintf("%q", p)) }})
 	if err != nil {
 		a.warn("skills: %v", err)
 	}
-	return docs, slices.DeleteFunc(skills, func(s project.Skill) bool { return skip(s.Path) })
+	if len(refused) > 0 {
+		a.warn("left out, as the project's instructions or skills lead outside the project: %s; to load such files, pass --allow-import with the file or a directory, or add it to allow_imports in %s",
+			strings.Join(refused, ", "), filepath.Join(a.keelHome, "config.toml"))
+	}
+	return docs, skills
 }
 
 // connectMCP connects to the configured MCP servers and returns their tools

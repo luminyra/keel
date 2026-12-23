@@ -63,8 +63,8 @@ type Config struct {
 	// it is ignored until trusted. Only the user config may set it.
 	Trusted []string `toml:"trusted"`
 	// AllowImports lists files and directories outside the project that
-	// its instruction files may import with @path, each absolute or
-	// beneath ~/. Only the user config may set it.
+	// its instruction files may import with @path and its skills may link
+	// to, each absolute or beneath ~/. Only the user config may set it.
 	AllowImports []string `toml:"allow_imports"`
 }
 

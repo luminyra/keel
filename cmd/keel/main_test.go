@@ -554,6 +554,11 @@ func TestAllowImports(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t, turn{text: "ok"})
 			e.write("AGENTS.md", "See @"+out+"/x.md and @"+out+"/../"+filepath.Base(out)+"/x.md.")
+			// A skill that is a link is held to the same.
+			e.write(".claude/skills/help/note", "x")
+			if err := os.Symlink(filepath.Join(out, "x.md"), filepath.Join(e.dir, ".claude/skills/help/SKILL.md")); err != nil {
+				t.Fatal(err)
+			}
 			if tc.project != "" {
 				e.write(".keel/config.toml", tc.project)
 			}
@@ -563,6 +568,9 @@ func TestAllowImports(t *testing.T) {
 			code, _, errs := e.run("", append(tc.args, "-p", "hi")...)
 			if code != 0 || strings.Contains(fmt.Sprint(e.fake.requests()[0]["system"]), "OUTSIDE TEXT") != tc.loaded {
 				t.Errorf("code %d, want loaded %v: %s", code, tc.loaded, errs)
+			}
+			if got := strings.Contains(fmt.Sprint(e.fake.requests()[0]["system"]), "- help"); got != tc.loaded || strings.Contains(errs, "SKILL.md") == tc.loaded {
+				t.Errorf("skill loaded %v, want %v: %s", got, tc.loaded, errs)
 			}
 			for _, s := range tc.notes {
 				if !strings.Contains(errs, s) {

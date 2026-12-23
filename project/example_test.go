@@ -19,7 +19,7 @@ func Example() {
 		[]byte("---\nname: release\ndescription: Tag and publish a release.\n---\n1. Update CHANGELOG.md.\n"), 0o644)
 
 	docs, _ := project.Instructions(dir, project.InstructionOptions{Global: []string{}})
-	skills, _ := project.Skills(project.DefaultSkillDirs(dir)[:1]...)
+	skills, _ := project.Skills(dir, project.SkillOptions{Global: []string{}})
 	prompt := project.SystemPrompt(project.PromptOptions{Dir: dir, Docs: docs, Skills: skills})
 
 	fmt.Println(strings.Contains(prompt, "Run go test ./... before you finish."))

@@ -3,6 +3,7 @@ package project
 import (
 	"context"
 	"encoding/json/jsontext"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -488,15 +489,7 @@ func TestSkills(t *testing.T) {
 	write(t, filepath.Join(root, ".claude", "skills", "notes.txt"), "not a skill")
 	write(t, filepath.Join(home, ".claude", "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: Deploy.\ndisable-model-invocation: true\n---\nDeploy now.\n")
 
-	dirs := DefaultSkillDirs(leaf)
-	wantDirs := []string{
-		filepath.Join(root, ".keel", "skills"), filepath.Join(root, ".claude", "skills"),
-		filepath.Join(home, ".keel", "skills"), filepath.Join(home, ".claude", "skills"),
-	}
-	if !slices.Equal(dirs, wantDirs) {
-		t.Fatalf("dirs = %q", dirs)
-	}
-	skills, err := Skills(dirs...)
+	skills, err := Skills(leaf, SkillOptions{})
 	if err == nil || !strings.Contains(err.Error(), "not closed") {
 		t.Fatalf("err = %v", err)
 	}
@@ -521,7 +514,7 @@ func TestSkills(t *testing.T) {
 	// A directory that cannot be listed is reported.
 	file := filepath.Join(root, "file")
 	write(t, file, "x")
-	if _, err := Skills(file); err == nil {
+	if _, err := Skills(root, SkillOptions{Project: []string{"file"}, Global: []string{}}); err == nil {
 		t.Error("listing a file: no error")
 	}
 	if _, err := ReadSkill(filepath.Join(root, "missing", "SKILL.md")); err == nil {
@@ -530,6 +523,71 @@ func TestSkills(t *testing.T) {
 	write(t, filepath.Join(root, "bad", "SKILL.md"), "---\nno colon\n---\n")
 	if _, err := ReadSkill(filepath.Join(root, "bad", "SKILL.md")); err == nil {
 		t.Error("bad frontmatter: no error")
+	}
+}
+
+// A skill of the project must be in the project, by where its path really
+// leads, unless the user allows it. The user's own may be anywhere.
+func TestSkillsOutside(t *testing.T) {
+	home, root, leaf := setup(t)
+	out := filepath.Join(home, "out")
+	write(t, filepath.Join(out, "credentials"), "SECRET")
+	write(t, filepath.Join(out, "dir", "s", "SKILL.md"), "SECRET dir")
+	write(t, filepath.Join(root, "shared", "SKILL.md"), "in the project")
+	link := func(target, path string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link(filepath.Join(out, "credentials"), filepath.Join(root, ".claude", "skills", "file", "SKILL.md"))
+	link(filepath.Join(out, "dir", "s"), filepath.Join(root, ".claude", "skills", "dir"))
+	link("../../shared", filepath.Join(root, ".claude", "skills", "inside"))
+	link(filepath.Join(out, "dir"), filepath.Join(root, ".keel", "skills"))
+	names := func(o SkillOptions) string {
+		t.Helper()
+		skills, err := Skills(leaf, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, s := range skills {
+			out = append(out, s.Name)
+		}
+		return strings.Join(out, " ")
+	}
+	var refused []string
+	tell := func(p string) { refused = append(refused, p) }
+	if got := names(SkillOptions{Refused: tell}); got != "inside" || len(refused) != 2 {
+		t.Errorf("skills %q, refused %q", got, refused)
+	}
+	if _, skills, err := Load(leaf); err != nil || len(skills) != 1 {
+		t.Errorf("Load: %v %v", skills, err)
+	}
+	if got := names(SkillOptions{AllowImports: []string{"~/out/dir"}}); got != "s dir inside" {
+		t.Errorf("with a directory allowed: %q", got)
+	}
+	if got := names(SkillOptions{AllowImports: []string{"~/out"}, Skip: func(p string) bool { return filepath.Base(p) == "credentials" }}); got != "s dir inside" {
+		t.Errorf("with Skip: %q", got)
+	}
+	if _, err := Skills(leaf, SkillOptions{AllowImports: []string{"out"}}); err == nil {
+		t.Error("a relative path in AllowImports")
+	}
+	// The user's own directories, but not when they are in the project.
+	link(filepath.Join(out, "dir", "s"), filepath.Join(home, ".claude", "skills", "mine"))
+	if got := names(SkillOptions{}); got != "inside mine" {
+		t.Errorf("with the user's own: %q", got)
+	}
+	if got := names(SkillOptions{Global: []string{filepath.Join(root, ".claude", "skills")}}); got != "inside" {
+		t.Errorf("with a global directory in the project: %q", got)
+	}
+	// Nor is an instruction file there the user's own.
+	link(filepath.Join(out, "credentials"), filepath.Join(root, "global.md"))
+	if docs, err := Instructions(root, InstructionOptions{Global: []string{filepath.Join(root, "global.md")}}); err != nil || strings.Contains(fmt.Sprint(docs), "SECRET") {
+		t.Errorf("a global file in the project: %v %v", docs, err)
 	}
 }
 
@@ -674,9 +732,23 @@ func TestGitInfo(t *testing.T) {
 		t.Skip("temp dir inside a git repository")
 	}
 	// Detached HEAD.
-	write(t, filepath.Join(tmp, "r", ".git", "HEAD"), "0123456789abcdef0123\n")
+	write(t, filepath.Join(tmp, "r", ".git", "HEAD"), "0123456789abcdef0123456789abcdef01234567\n")
 	if repo, b := gitInfo(filepath.Join(tmp, "r")); !repo || b != "(detached at 0123456789ab)" {
 		t.Errorf("detached = %v %q", repo, b)
+	}
+	// A file that is not git's own does not go into the prompt.
+	for i, text := range []string{"SECRET", "ref: SECRET", "ref: refs/heads/x\nSECRET", strings.Repeat("0", 39) + "g"} {
+		dir := filepath.Join(tmp, fmt.Sprint("odd", i))
+		write(t, filepath.Join(dir, "secret"), text)
+		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("../secret", filepath.Join(dir, ".git", "HEAD")); err != nil {
+			t.Fatal(err)
+		}
+		if repo, b := gitInfo(dir); !repo || b != "" {
+			t.Errorf("HEAD with %q = %v %q", text, repo, b)
+		}
 	}
 	// Worktree: .git is a file.
 	write(t, filepath.Join(tmp, "real", "HEAD"), "ref: refs/heads/feature/x\n")
