@@ -53,14 +53,15 @@ func (d *Dir) Sub(name string) (*Dir, error) {
 	return &Dir{r}, nil
 }
 
-// List is Sub and ReadDir in one. The error is that of opening it.
+// List is Sub and ReadDir in one. If the directory opens but cannot be read
+// to the end, List returns it and what it read along with the error.
 func (d *Dir) List(name string) (*Dir, []os.DirEntry, error) {
 	sub, err := d.Sub(name)
 	if err != nil {
 		return nil, nil, err
 	}
-	entries, _ := sub.ReadDir()
-	return sub, entries, nil
+	entries, err := sub.ReadDir()
+	return sub, entries, err
 }
 
 func (d *Dir) open(name string, flag int, perm os.FileMode) (*os.File, error) {

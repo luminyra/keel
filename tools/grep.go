@@ -227,13 +227,16 @@ func (t *grepTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 		}
 	}
 	types := fileTypes[a.Type]
+	full := false
 	if info.IsDir() {
-		err = walkTree(ctx, call, root, func(t *treeFile) {
+		unopened := false
+		full, err = walkTree(ctx, call, root, func(t *treeFile) {
 			if !t.entry.Type().IsRegular() || filter.skip(t, fileWanted(t.rel, globs, types)) {
 				return
 			}
 			f, err := t.open()
 			if err != nil {
+				unopened = unopened || tooManyOpen(err)
 				return
 			}
 			search(t.path, f)
@@ -241,6 +244,7 @@ func (t *grepTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 		if err != nil {
 			return keel.Result{}, err
 		}
+		full = full || unopened
 	} else if fileWanted(filepath.Base(root), globs, types) {
 		f, _, err := open(call, root)
 		if err != nil {
@@ -249,7 +253,7 @@ func (t *grepTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 		search(root, f)
 	}
 	if len(entries) == 0 {
-		return keel.Result{Content: keel.Text("No matches found." + filter.note()).Content, Details: d}, nil
+		return keel.Result{Content: keel.Text("No matches found." + filter.note() + fullNote(full)).Content, Details: d}, nil
 	}
 	var head string
 	switch mode {
@@ -258,7 +262,7 @@ func (t *grepTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	case "count":
 		head = fmt.Sprintf("Found %d matches in %d files\n", d.Matches, d.Files)
 	}
-	return keel.Result{Content: keel.Text(head + paginate(entries, a.Offset, a.HeadLimit) + filter.note()).Content, Details: d}, nil
+	return keel.Result{Content: keel.Text(head + paginate(entries, a.Offset, a.HeadLimit) + filter.note() + fullNote(full)).Content, Details: d}, nil
 }
 
 // fileWanted applies the glob and type filters to a relative path.

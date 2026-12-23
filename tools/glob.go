@@ -139,12 +139,16 @@ func (t *globTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	}
 	var hits []hit
 	filter := newReadFilter(call, root, literals(root, patterns))
-	err = walkTree(ctx, call, root, func(f *treeFile) {
+	full, err := walkTree(ctx, call, root, func(f *treeFile) {
 		if filter.skip(f, matchAny(patterns, f.rel)) {
 			return
 		}
-		if info, err := f.entry.Info(); err == nil {
+		info, err := f.entry.Info()
+		switch {
+		case err == nil:
 			hits = append(hits, hit{f.path, info.ModTime()})
+		case !errors.Is(err, os.ErrNotExist):
+			hits = append(hits, hit{path: f.path}) // such as a path too long to look up
 		}
 	})
 	if err != nil {
@@ -164,13 +168,13 @@ func (t *globTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 		d.Files = append(d.Files, h.path)
 	}
 	if len(hits) == 0 {
-		return keel.Result{Content: keel.Text("No files found." + filter.note()).Content, Details: d}, nil
+		return keel.Result{Content: keel.Text("No files found." + filter.note() + fullNote(full)).Content, Details: d}, nil
 	}
 	text := strings.Join(d.Files, "\n") + "\n"
 	if d.Truncated {
 		text += fmt.Sprintf("\n[Showing %d of %d files. Use a more specific pattern or path.]\n", maxGlobResults, d.Total)
 	}
-	return keel.Result{Content: keel.Text(text + filter.note()).Content, Details: d}, nil
+	return keel.Result{Content: keel.Text(text + filter.note() + fullNote(full)).Content, Details: d}, nil
 }
 
 func matchAny(patterns []string, rel string) bool {

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/luminyra/keel"
 	"github.com/luminyra/keel/internal/fspath"
@@ -185,28 +186,48 @@ func (f *treeFile) open() (*os.File, error) { return f.dir.Open(f.entry.Name()) 
 // walkTree calls fn for the files under root in lexical order, skipping
 // .git directories and whatever .gitignore files exclude. It enters no
 // symbolic links beneath root, even if a directory becomes one meanwhile.
-func walkTree(ctx context.Context, call *keel.Call, root string, fn func(f *treeFile)) error {
+// Every directory on the way to a file is open, so a deep tree can use up
+// the files the process may open. full reports that directories were left
+// out for that reason.
+func walkTree(ctx context.Context, call *keel.Call, root string, fn func(f *treeFile)) (full bool, err error) {
 	at := pinned(call, root)
 	if err := readable(call, root, at); err != nil {
-		return err
+		return false, err
 	}
 	dir, err := fspath.OpenDir(at.real)
 	if err != nil {
-		return moved(root, err)
+		return false, moved(root, err)
 	}
 	entries, err := dir.ReadDir()
 	if err != nil && len(entries) == 0 {
 		dir.Close()
-		return err
+		return false, err
 	}
 	w := &walker{ctx: ctx, ig: newIgnorer(root), fn: fn}
-	return w.walk(dir, entries, root, at.real, "")
+	err = w.walk(dir, entries, root, at.real, "")
+	return w.full, err
+}
+
+// tooManyOpen reports whether err is that of a process or system that may
+// not open more files.
+func tooManyOpen(err error) bool {
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE)
+}
+
+// fullNote tells the model that a search was cut short by [tooManyOpen].
+func fullNote(full bool) string {
+	if !full {
+		return ""
+	}
+	return "\n[Not everything here was searched: the system allows no more open files, which a very deep directory uses up. Search again with a directory further down as the path.]\n"
 }
 
 type walker struct {
 	ctx context.Context
 	ig  *ignorer
 	fn  func(f *treeFile)
+	// full reports that a directory was left out, see [tooManyOpen].
+	full bool
 }
 
 // walk visits an open directory, given with its path, where it really is,
@@ -232,7 +253,8 @@ func (w *walker) walk(dir *fspath.Dir, entries []fs.DirEntry, path, real, rel st
 			continue
 		}
 		sub, entries, err := dir.List(name)
-		if err != nil {
+		w.full = w.full || tooManyOpen(err)
+		if sub == nil {
 			continue // unreadable directories are skipped
 		}
 		if err := w.walk(sub, entries, f.path, f.real, f.rel+"/"); err != nil {

@@ -90,15 +90,16 @@ func (d *Dir) Sub(name string) (*Dir, error) {
 	return sub, nil
 }
 
-// List is Sub and ReadDir in one, which opens the directory only once. The
-// error is that of opening it.
+// List is Sub and ReadDir in one, which opens the directory only once. If
+// it opens but cannot be read to the end, List returns the directory and what
+// it read along with the error.
 func (d *Dir) List(name string) (*Dir, []os.DirEntry, error) {
 	f, err := d.open(name, os.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return nil, nil, err
 	}
-	entries, _ := f.ReadDir(-1)
-	return &Dir{fd: int(f.Fd()), path: f.Name(), file: f}, entries, nil
+	entries, err := f.ReadDir(-1)
+	return &Dir{fd: int(f.Fd()), path: f.Name(), file: f}, entries, err
 }
 
 func (d *Dir) open(name string, flag int, perm os.FileMode) (*os.File, error) {
