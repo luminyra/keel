@@ -107,7 +107,7 @@ Configuration lives in `~/.keel/config.toml` and, once you trust a project with 
 model = "claude-sonnet-5-5"      # or "openai/gpt-5", "deepseek/deepseek-chat", a [models] key
 reasoning = "medium"
 max_cost = "2.50"                # dollars per run; needs prices
-allow_imports = ["~/notes"]      # what AGENTS.md may import from outside the project; user config only
+allow_imports = ["~/notes"]      # what AGENTS.md and skills may load from outside the project; user config only
 apply_patch = true               # offer apply_patch; by default only to OpenAI models
 prices_file = "model_prices_and_context_window.json"  # LiteLLM's price list, relative to ~/.keel
 
@@ -221,25 +221,32 @@ A path reached through a symbolic link counts as both the link and where it lead
 
 A deny rule for `Read` with a path covers everything that reads files without a shell:
 
-- Grep and Glob leave out the files it denies, without saying so, and return the rest. A call that names a denied file or directory is denied. The same holds for every other read-only tool whose `Scoper` reports paths; a tool of yours that walks directories asks `Call.ReadRule` about each file.
-- The file that is read or changed is the one the rules were checked for: the tools compare the path of the opened file with it, so a command in the background cannot swap a symbolic link in between. The call then fails and can be tried again.
+- Grep and Glob leave out the files it denies, without saying so, and return the rest. A call that names a denied file or directory is denied. The same holds for every other read-only tool whose `Scoper` reports paths; a tool of yours that walks directories asks `Call.ReadRules` about each file.
+- The file that is read or changed is the one the rules were checked for: the tools go to the place the path led to then and follow no symbolic link on the way, so a command in the background cannot swap one in between. If the place itself has turned into a link, the call fails and can be tried again. An approval that is given later, even in another process, holds for the paths it was asked for: if they lead elsewhere by the time the call runs, the rules decide anew, and may ask again. The same goes for a call that runs again after a crash. Approvals that were already waiting when you upgraded from v0.4.3 or older lack this record and are only checked against the deny rules.
 - Edit, Write and apply_patch do not change, replace, move or delete a file that must not be read, as their results and errors would tell what is in it. They can still create one; to forbid that too, deny `Edit`, `Write` and `apply_patch`.
-- The command `keel` leaves denied files out of the system prompt: instruction files, what they import with `@path`, and skills. With the library, pass `Policy.ReadDenied` to `project.InstructionOptions.Skip`.
+- The command `keel` leaves denied files out of the system prompt: instruction files, what they import with `@path`, and skills. With the library, pass `Policy.ReadDenied` as `Skip` in `project.InstructionOptions` and `project.SkillOptions`. Ask rules do not matter here, as there is no one to ask yet: a file of the project that only an ask rule covers can be imported.
+- `/undo` and `Checkpoints.Restore` are your own act and follow neither these rules nor `DenyRead`: they write back what a file had before the agent changed it, also if you denied it since.
 - Subagents have the same rules.
 
-An ask rule for `Read` with a path covers the same read-only tools. A search does not ask for every file it comes across:
+An ask rule for `Read` with a path covers the same read-only tools, and Edit, Write and apply_patch when they change, replace, move or delete a file that exists: a moved file could be read without asking, and whether an edit fits tells what is in the file. They then ask in every mode, also in `acceptEdits` and `bypassPermissions`. Creating a file does not ask. A search does not ask for every file it comes across:
 
 - A Grep or Glob call that names a file or directory the rule covers asks. Once approved, it searches it; files beneath that another ask rule covers stay out.
-- A search from a directory above leaves out the files the rule covers, returns the rest and ends with a note: how many files were not searched, by which rules, and that naming one asks for approval. No one is asked, so this also works without an `Approver`. The note does not name the files.
+- A search from a directory above leaves out the files the rule covers, returns the rest and ends with a note: that not all files were searched, which ask rules there are, and that naming a file asks for approval. No one is asked, so this also works without an `Approver`. The note is the same whichever files those are and whatever the search looked for, as it could be used to guess their names otherwise.
 - A file under both a deny and an ask rule is denied, and not mentioned.
 
 Deny and ask rules ignore case where the file system does, so `Read(.env)` also stops `.ENV` on a Mac, and `Read(strasse*)` stops `straße.key`. `é` is the same as one character or two, everywhere. The other paths macOS has for a file, such as those beneath `/System/Volumes/Data`, count as the usual one. keel asks the file system that holds the file, not the operating system, and assumes the stricter answer when it cannot tell. Allow rules always match the exact spelling. A rule without a pattern, such as `Read`, denies or asks for that tool only.
 
-`ParseRule` rejects patterns of the file tools and WebFetch that could not match what they seem to say, with the rule to write instead: `Read({.env,x})` or `Read(.env, x)` (write two rules), `Read(".env")`, `Read( .env )`, `Read([.env)`, `Read(!x)`, `WebFetch(go.dev)` (write `WebFetch(domain:go.dev)`). A `\` before a character takes it as it is: `Read(a\,b.txt)`. The command `keel` does not start with such a rule, and warns about rules for tools it does not have, such as `read(.env)`.
+`ParseRule` rejects patterns of the file tools and WebFetch that could not match what they seem to say, with the rule to write instead: `Read({.env,x})` or `Read(.env, x)` (write two rules), `Read(".env")`, `Read( .env )`, `Read([.env)`, `Read(!x)`, `WebFetch(go.dev)` (write `WebFetch(domain:go.dev)`), `WebFetch(*)` (write `WebFetch`).
+
+If a name really has commas, braces, quotes or the like, put a `\` before each: `Read(a\,b.txt)`, `Edit(app/\{id\}/**)`. The error shows the rule to write. In TOML, use single quotes, which keep the `\`: `deny = ['Read(a\,b.txt)']`; so does the shell: `--allow 'Edit(app/\{id\}/**)'`.
+
+IP addresses in `WebFetch(domain:…)` match however they are written: `[::1]` and `::1`, `2606:4700::1111` and `2606:4700:0::1111`, `1.1.1.1` and `::ffff:1.1.1.1`. A name with a part that starts or ends with `-`, such as `foo-.example.com`, is rejected: it is not a valid host name, though some DNS servers have such names.
+
+The command `keel` does not start with a rule that `ParseRule` rejects, and warns about rules for tools it does not have, such as `read(.env)`.
 
 **Path rules do not cover Bash.** keel does not look for file names in commands, as a shell has endless ways to spell one: with `Read(.env)` denied, `cat .env` still runs, without approval, and the model sees the file. Keep files from commands with the sandbox's [`DenyRead`](#keep-files-from-commands), which is a list of its own: keel does not derive it from the rules.
 
-Path rules do not cover MCP tools, whose arguments keel does not understand: deny the tool itself, such as `mcp__files__*`. They do not see hard links either, nor, on Linux, that a directory is mounted in a second place: a rule covers the path you name, not the other mount.
+Path rules do not cover MCP tools, whose arguments keel does not understand: deny the tool itself, such as `mcp__files__*`. They do not see hard links either, nor, on Linux, that a directory is mounted in a second place: a rule covers the path you name, not the other mount. On HFS+ and exFAT disks a rule can miss a file whose name on the disk has invisible characters or, on exFAT, Korean letters in decomposed form; APFS and Linux file systems do not have this gap.
 
 Shell commands that only read, such as `ls`, `git status` or `go list`, run without approval. Keel refuses that shortcut for commands with options that write or run programs (`sort --compress-program`, `git grep -O`, `go list -toolexec`, `tree -o`), commands named by a path outside `/bin` and `/usr/bin`, commands after variable assignments, and, for commands other than plain readers like `cat` and `grep`, words the shell expands from a glob or substitution, which could turn into such options. Shell commands run with git's `safe.bareRepository` set to `explicit`, so that a repository the agent wrote cannot configure programs for git to run.
 
@@ -279,7 +286,7 @@ s.Abort()                                                          // stops tool
 
 ### Run subagents and skills
 
-`keel.TaskTool(subagents...)` gives the model a Task tool. Each call runs a child session, with its own context, filtered tools and optional model, stored in the parent's store as `<parent>.task-<call>`; it resumes after a crash like any session. `project.SkillTool` lists `SKILL.md` skills from `.keel/skills`, `.claude/skills` and their home equivalents, and loads one only when the model asks for it.
+`keel.TaskTool(subagents...)` gives the model a Task tool. Each call runs a child session, with its own context, filtered tools and optional model, stored in the parent's store as `<parent>.task-<call>`; it resumes after a crash like any session. `project.SkillTool` lists `SKILL.md` skills from `.keel/skills`, `.claude/skills` and their home equivalents, and loads one only when the model asks for it. Skills in the project may not be links to files outside it, unless [`allow_imports`](#load-project-instructions) names them; those in your home may be links to anywhere.
 
 ### Connect MCP servers
 
@@ -301,7 +308,7 @@ prompt, skills, err := project.Load(dir)
 
 `Load` reads `AGENTS.md` (or `AGENTS.override.md`, or `CLAUDE.md`) from the repository root down to `dir`, plus `~/.keel/AGENTS.md` or `~/.claude/CLAUDE.md`, follows `@path` imports, keeps within 32 KiB, and builds a system prompt with the environment and the skills list.
 
-A repository's instruction files import only files of the project, that is the repository root, or `dir` outside a repository, and all beneath, by where a path really leads: `@~/notes.md`, `@../other/x.md` and a link in the project that leads out are left out, also when an imported file imports them. Your own global file may import anything, unless it is in the project itself; project files it imports are held to the project again. An `AGENTS.md` that is itself a link out of the project is left out, too. `keel` says once at the start what it left out. To load such files, name them or a directory above, in your `~/.keel/config.toml` or for one run:
+A repository's instruction files import only files of the project, that is the repository root, or `dir` outside a repository, and all beneath, by where a path really leads: `@~/notes.md`, `@../other/x.md` and a link in the project that leads out are left out, also when an imported file imports them. Your own global file may import anything, unless it is in the project itself; project files it imports are held to the project again. An `AGENTS.md` that is itself a link out of the project is left out, too, and so is a skill whose `SKILL.md` is outside: with a link, a repository could pass off any file of yours as a skill. `keel` says once at the start what it left out. To load such files, name them or a directory above, in your `~/.keel/config.toml` or for one run:
 
 ```toml
 allow_imports = ["~/notes", "/srv/shared/AGENTS.md"]
@@ -311,7 +318,7 @@ allow_imports = ["~/notes", "/srv/shared/AGENTS.md"]
 keel --allow-import ../shared
 ```
 
-The configuration of a project cannot allow them, even when you trust it. In a program, set `AllowImports` and `Refused` of `project.InstructionOptions`; `Load` allows nothing.
+The configuration of a project cannot allow them, even when you trust it. In a program, set `AllowImports` and `Refused` of `project.InstructionOptions` and `project.SkillOptions`; `Load` allows nothing.
 
 ### Fetch web pages
 
@@ -470,7 +477,7 @@ Requests are assembled for the model in use: results are placed right after thei
 | Coding tools | `tools.Files`, `tools.Shell`, `tools.WebFetch`, `tools.Read`, `tools.Write`, `tools.Edit`, `tools.ApplyPatch`, `tools.Glob`, `tools.Grep`, `tools.Bash`, `tools.StopBackgroundShells`, `tools.TodoWrite`, `tools.Todos` |
 | Undo | `tools.Checkpoints`, `tools.NewCheckpoints`, `tools.FileChange`, `tools.Changes`, `Checkpoints.Restore`, `Checkpoints.Rewind`, `tools.LastPrompt`, `tools.ErrConflict` |
 | Cost | `Agent.Prices`, `Agent.MaxCost`, `Message.Cost`, `Outcome.Cost`, `Session.Cost` |
-| Permissions | `Policy`, `Mode`, `Rule`, `ParseRule`, `Effect`, `Approver`, `ApproverFunc`, `ApprovalRequest`, `Approval`, `Decision`, `ErrPending`, `Policy.ReadDenied`, `Call.ReadRule`, `Glob` |
+| Permissions | `Policy`, `Mode`, `Rule`, `ParseRule`, `Effect`, `Approver`, `ApproverFunc`, `ApprovalRequest`, `Approval`, `Decision`, `ErrPending`, `Policy.ReadDenied`, `Call.ReadRules`, `Glob` |
 | Hooks | `Hooks`, `ToolVerdict` |
 | Log | `Store`, `Lister`, `FileStore`, `MemoryStore`, `Entry`, `EntryKind`, `Message`, `ToolResult`, `Compaction`, `Title`, `ValidSessionID`; `sqlstore.New`, `sqlstore.Config`, `sqlstore.Store` |
 | Events | `Event`, `EventType`, `CallInfo` |
