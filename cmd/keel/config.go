@@ -109,6 +109,9 @@ type SandboxConfig struct {
 	// "*.npmjs.org".
 	Domains  []string `toml:"domains"`
 	Writable []string `toml:"writable"`
+	// DenyRead are files and directories that commands cannot read or
+	// change, relative to the working directory or absolute; not patterns.
+	DenyRead []string `toml:"deny_read"`
 	// Strict never lets the model ask to run a command outside the
 	// sandbox.
 	Strict bool `toml:"strict"`
@@ -215,7 +218,8 @@ func readTOML(path string, v any) error {
 }
 
 // merge lays a project config over the user config: values it sets win,
-// maps are merged and permission rules and hooks are added.
+// maps are merged and permission rules, hooks and the sandbox's deny_read
+// are added.
 func merge(c *Config, p Config) {
 	if p.Model != "" {
 		c.Model = p.Model
@@ -230,9 +234,11 @@ func merge(c *Config, p Config) {
 	c.Permissions.Allow = append(c.Permissions.Allow, p.Permissions.Allow...)
 	c.Permissions.Ask = append(c.Permissions.Ask, p.Permissions.Ask...)
 	c.Permissions.Deny = append(c.Permissions.Deny, p.Permissions.Deny...)
+	denyRead := append(c.Sandbox.DenyRead, p.Sandbox.DenyRead...)
 	if p.Sandbox.Mode != "" {
 		c.Sandbox = p.Sandbox
 	}
+	c.Sandbox.DenyRead = denyRead
 	c.Hooks.PreToolUse = append(c.Hooks.PreToolUse, p.Hooks.PreToolUse...)
 	c.Hooks.PostToolUse = append(c.Hooks.PostToolUse, p.Hooks.PostToolUse...)
 	c.Hooks.UserPromptSubmit = append(c.Hooks.UserPromptSubmit, p.Hooks.UserPromptSubmit...)

@@ -125,6 +125,7 @@ deny = ["Read(.env)", "Bash(git push *)"]
 mode = "workspace-write"         # off (default), read-only, full-access
 network = false                  # true opens the whole network
 domains = ["proxy.golang.org", "sum.golang.org", "*.npmjs.org"]  # reachable through keel's proxy
+deny_read = [".env", "secrets", "~/.ssh"]  # files and directories commands cannot read; no patterns
 strict = false                   # true: never offer to run outside the sandbox
 
 [providers.local]
@@ -219,6 +220,8 @@ A deny rule for `Read` with a path covers everything that reads files without a 
 
 Deny and ask rules ignore case where the file system does, so `Read(.env)` also stops `.ENV` on a Mac. keel asks the file system that holds the file, not the operating system, and assumes the stricter answer when it cannot tell. Allow rules always match the exact spelling. A rule without a pattern, such as `Read`, denies that tool only, and an ask rule asks only for the tool it names.
 
+**Path rules do not cover Bash.** keel does not look for file names in commands, as a shell has endless ways to spell one: with `Read(.env)` denied, `cat .env` still runs, without approval, and the model sees the file. Keep files from commands with the sandbox's [`DenyRead`](#keep-files-from-commands), which is a list of its own: keel does not derive it from the rules.
+
 Path rules do not cover MCP tools, whose arguments keel does not understand: deny the tool itself, such as `mcp__files__*`. They do not see hard links either.
 
 Shell commands that only read, such as `ls`, `git status` or `go list`, run without approval. Keel refuses that shortcut for commands with options that write or run programs (`sort --compress-program`, `git grep -O`, `go list -toolexec`, `tree -o`), commands named by a path outside `/bin` and `/usr/bin`, commands after variable assignments, and, for commands other than plain readers like `cat` and `grep`, words the shell expands from a glob or substitution, which could turn into such options. Shell commands run with git's `safe.bareRepository` set to `explicit`, so that a repository the agent wrote cannot configure programs for git to run.
@@ -288,6 +291,28 @@ shell := tools.Shell(tools.BashOptions{Dir: dir, Sandbox: &sandbox.Policy{Mode: 
 ```
 
 Commands can then write only to `dir`, the temporary directory and `Writable` paths, never to the `.git` and `.keel` directories beneath them. They have no network unless `Network` is true, or `Domains` lists hosts: then keel starts a filtering HTTP proxy, points `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` at it, and lets the sandbox reach that proxy and nothing else. Requests for other hosts get a 403 that says `blocked by the keel sandbox`. `*.example.com` covers the names beneath example.com. On Linux the proxy is reached through `socat`, which must be installed.
+
+#### Keep files from commands
+
+A sandboxed command can read everything you can, unless `DenyRead`, or `deny_read` in the configuration, lists it. To keep a file from the agent altogether, name it in both places:
+
+```toml
+[permissions]
+deny = ["Read(.env)", "Read(secrets/**)"]   # Read, Grep, Glob and the other file tools
+
+[sandbox]
+mode = "workspace-write"                    # or read-only
+deny_read = [".env", "secrets", "~/.ssh"]   # Bash and everything it starts
+```
+
+The system enforces the list, whatever program reads the file and however the path is written. Commands cannot write, rename, delete or hard-link the files either, nor rename the directories above them. Know its limits:
+
+- Entries are files and directories, relative to the working directory, absolute or beneath `~/`; a directory covers what is in it. Unlike `Read(.env)`, the entry `.env` is one file, not every `.env` below. An entry with `*`, `?` or `[` is an error.
+- keel fails rather than run a command with an entry it cannot enforce: without a sandbox or in `full-access` mode, for a path that covers the working directory, or one that goes through a symbolic link the command could replace. The error names the path to list instead.
+- A path that does not exist when the command starts cannot be created on macOS. On Linux it is not covered until the next command, so a file that something else creates meanwhile can be read by a command already running in the background.
+- On Linux, each directory between the workspace and a denied file is a mount point during the command, so programs cannot rename or hard-link files into or out of it (`mv` copies instead), and processes a command leaves behind end with it.
+- Copies elsewhere are not covered: an existing hard link, or a file that was committed and is in `.git`.
+- `dangerously_disable_sandbox` runs a command without the list, after a person approved it. `strict = true` rules that out. MCP servers and hooks run outside the sandbox.
 
 `sandbox.Available` reports whether the platform supports it; on other systems, or without `bwrap` on Linux, commands fail with `sandbox.ErrUnavailable` rather than run unconfined.
 
@@ -372,7 +397,7 @@ Requests are assembled for the model in use: results are placed right after thei
 - A non-idempotent call that started and has no result is never rerun automatically; the model is told its outcome is unknown.
 - A call runs only after the policy allowed it or an approver said yes; with no approver, calls that need approval are denied.
 - Queued input is taken in at least once: if the process dies after the run took it in but before that was stored, the next process takes it in again.
-- Without a sandbox, Bash runs with your permissions. Rules restrict what the model may ask for, not what an allowed command does.
+- Without a sandbox, Bash runs with your permissions. Rules restrict what the model may ask for, not what an allowed command does; in a sandbox, commands still read every file that `DenyRead` does not list, also those that `Read` rules deny.
 - The domain proxy filters by host name only, and only for clients that use the proxy variables; others stay offline. An allowed host that resolves to a private address is still reached.
 - Token estimates between responses are approximations (bytes divided by four).
 

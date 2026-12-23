@@ -21,10 +21,16 @@ const sep = string(filepath.Separator)
 // system does. With keepTop, links directly beneath the root, such as /tmp
 // on macOS, are kept.
 func Real(p string, keepTop bool) string {
+	real, _ := Resolve(p, keepTop)
+	return real
+}
+
+// Resolve is [Real] that also returns the links it went through, each
+// where it really is.
+func Resolve(p string, keepTop bool) (real string, links []string) {
 	vol := filepath.VolumeName(p)
 	root := vol + sep
 	cur, rest := root, p[len(vol):]
-	links := 0
 	for rest != "" {
 		var seg string
 		seg, rest, _ = strings.Cut(rest, sep)
@@ -38,15 +44,15 @@ func Real(p string, keepTop bool) string {
 		next := filepath.Join(cur, seg)
 		info, err := os.Lstat(next)
 		if err != nil {
-			return filepath.Join(next, rest)
+			return filepath.Join(next, rest), links
 		}
 		if info.Mode()&os.ModeSymlink == 0 || keepTop && cur == root {
 			cur = next
 			continue
 		}
 		target, err := os.Readlink(next)
-		if links++; err != nil || links > 40 {
-			return filepath.Join(next, rest)
+		if links = append(links, next); err != nil || len(links) > 40 {
+			return filepath.Join(next, rest), links
 		}
 		if filepath.IsAbs(target) {
 			root = filepath.VolumeName(target) + sep
@@ -54,7 +60,7 @@ func Real(p string, keepTop bool) string {
 		}
 		rest = target + sep + rest
 	}
-	return cur
+	return cur, links
 }
 
 // Fold maps the spellings of s that differ only in case to one string.

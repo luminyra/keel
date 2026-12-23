@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -710,6 +711,32 @@ func TestCommandHookMatchers(t *testing.T) {
 	h.preToolUse(ctx, call)
 	if d := time.Since(start); d > 10*time.Second {
 		t.Errorf("a hook with a lingering child took %s", d)
+	}
+}
+
+// deny_read that cannot be enforced stops keel instead of being ignored,
+// and a project cannot take the user's entries away.
+func TestDenyReadConfig(t *testing.T) {
+	c := Config{Sandbox: SandboxConfig{Mode: "read-only", DenyRead: []string{"a"}}}
+	merge(&c, Config{Sandbox: SandboxConfig{Mode: "workspace-write", DenyRead: []string{"b"}}})
+	if !slices.Equal(c.Sandbox.DenyRead, []string{"a", "b"}) {
+		t.Errorf("merged: %q", c.Sandbox.DenyRead)
+	}
+	for cfg, want := range map[string]string{
+		"deny_read = [\".env\"]":                              "needs a sandbox",
+		"mode = \"full-access\"\ndeny_read = [\".env\"]":      "full-access has none",
+		"mode = \"workspace-write\"\ndeny_read = [\"*.pem\"]": "patterns are not supported",
+	} {
+		if _, ok := sandbox.Available(); !ok && strings.Contains(cfg, "workspace") {
+			continue
+		}
+		e := newEnv(t)
+		if err := os.WriteFile(filepath.Join(e.home, "config.toml"), []byte("[sandbox]\n"+cfg+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, errs := e.run("", "-p", "hi"); code == 0 || !strings.Contains(errs, want) {
+			t.Errorf("%s: %d %s", cfg, code, errs)
+		}
 	}
 }
 

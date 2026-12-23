@@ -242,6 +242,9 @@ func (a *app) bashOptions() (tools.BashOptions, error) {
 	sb := a.cfg.Sandbox
 	name := orDefault(a.opts.sandbox, sb.Mode)
 	if name == "" || name == "off" {
+		if len(sb.DenyRead) > 0 {
+			return bash, errors.New("sandbox.deny_read needs a sandbox: set sandbox.mode or --sandbox to read-only or workspace-write")
+		}
 		return bash, nil
 	}
 	mode, err := sandbox.ParseMode(name)
@@ -251,7 +254,11 @@ func (a *app) bashOptions() (tools.BashOptions, error) {
 	if _, ok := sandbox.Available(); !ok && mode != sandbox.FullAccess {
 		return bash, fmt.Errorf("sandbox %s requested, but this system has no sandbox (sandbox-exec or bwrap)", name)
 	}
-	bash.Sandbox = &sandbox.Policy{Mode: mode, Network: sb.Network, Domains: sb.Domains, Writable: sb.Writable}
+	bash.Sandbox = &sandbox.Policy{Mode: mode, Network: sb.Network, Domains: sb.Domains, Writable: sb.Writable, DenyRead: sb.DenyRead}
+	// Say now what every command would fail with.
+	if _, err := sandbox.Command(a.ctx, sandbox.Policy{Mode: mode, Writable: sb.Writable, DenyRead: sb.DenyRead}, a.dir, []string{"true"}); err != nil {
+		return bash, err
+	}
 	bash.Strict = sb.Strict
 	return bash, nil
 }

@@ -78,7 +78,7 @@ const (
 // paths: Grep and Glob leave out the files it denies. Deny and ask rules
 // ignore case where the file system does; allow rules never do. Path rules
 // do not cover Bash, whose commands are not searched for file names: what
-// commands may read is up to the sandbox, see the package sandbox.
+// commands may read is up to the sandbox, see DenyRead of sandbox.Policy.
 type Rule struct {
 	Effect  Effect
 	Tool    string

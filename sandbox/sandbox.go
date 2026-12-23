@@ -10,9 +10,10 @@
 // full access.
 //
 // A sandbox limits what a command can do to the machine; it does not make a
-// command's output trustworthy. Reads are not restricted: keep secrets out of
-// reach some other way, for example by running the agent as its own user or
-// in a container.
+// command's output trustworthy. Commands can read everything the user can,
+// except the files and directories in [Policy].DenyRead. Permission rules
+// such as Read(.env) are for the agent's file tools and do not change what
+// commands may read.
 package sandbox
 
 import (
@@ -73,6 +74,24 @@ type Policy struct {
 	// honor them get through; everything else stays offline. On Linux the
 	// proxy is reached through socat, which must be on PATH.
 	Domains []string
+	// DenyRead lists files and directories that commands cannot read,
+	// write, rename, delete or link to: absolute paths, "~/" for the home
+	// directory, or paths relative to the working directory. A directory
+	// covers everything beneath it. The directories above a path cannot be
+	// renamed either, where they are writable, so that the file does not
+	// turn up under another name.
+	//
+	// These are paths, not patterns: Command fails when one has "*", "?" or
+	// "[". It also fails when it cannot enforce a path: in [FullAccess]
+	// mode, when the path covers the working directory, when it cannot be
+	// looked up, and when it leads through a symbolic link that the command
+	// could replace; list where the link leads instead.
+	//
+	// A path that does not exist yet cannot be created by the command on
+	// macOS. On Linux it is not covered while the command runs, only in
+	// commands started after it exists. Copies the file already has, such
+	// as another hard link or a commit in .git, are not covered.
+	DenyRead []string
 }
 
 // ErrUnavailable is returned by [Command] when the system has no sandbox
@@ -142,10 +161,16 @@ func Command(ctx context.Context, p Policy, dir string, argv []string) (*exec.Cm
 	}
 	full := argv
 	var env []string
+	if mode == FullAccess && len(p.DenyRead) > 0 {
+		return nil, errors.New("sandbox: DenyRead needs a sandbox, and mode full-access has none")
+	}
 	if mode != FullAccess {
 		name, ok := Available()
 		if !ok {
 			return nil, ErrUnavailable
+		}
+		if p.DenyRead, err = denyRead(p, abs); err != nil {
+			return nil, err
 		}
 		var px *proxy
 		if !p.Network && len(p.Domains) > 0 {
@@ -297,6 +322,18 @@ func seatbeltProfile(p Policy, dir string, proxyPort int) (profile string, param
 			fmt.Fprintf(&b, "(deny file-write* (subpath (param %q)))\n", key)
 		}
 	}
+	for i, path := range p.DenyRead {
+		key := fmt.Sprintf("DENY_READ_%d", i)
+		params = append(params, key+"="+path)
+		fmt.Fprintf(&b, "(deny file-read* file-write* file-link file-clone (subpath (param %q)))\n", key)
+	}
+	// Rules see a file under its current path, so the directories above
+	// must keep theirs.
+	for i, path := range parents(p.DenyRead) {
+		key := fmt.Sprintf("DENY_RENAME_%d", i)
+		params = append(params, key+"="+path)
+		fmt.Fprintf(&b, "(deny file-write-unlink file-link file-clone (literal (param %q)))\n", key)
+	}
 	return b.String(), params
 }
 
@@ -327,6 +364,13 @@ func bwrapArgv(bwrap string, p Policy, dir string, argv []string, br *bridge) []
 	for _, root := range append(slices.Clone(temp), workspace...) {
 		out = append(out, "--bind", root, root)
 	}
+	// A directory that is a mount point cannot be renamed. The path would
+	// then lead to another file in the next command.
+	for _, dir := range parents(p.DenyRead) {
+		if _, err := os.Stat(dir); err == nil && within(dir, append(slices.Clone(temp), workspace...)) {
+			out = append(out, "--bind", dir, dir)
+		}
+	}
 	for _, root := range workspace {
 		for _, name := range protectedDirs {
 			d := filepath.Join(root, name)
@@ -335,10 +379,29 @@ func bwrapArgv(bwrap string, p Policy, dir string, argv []string, br *bridge) []
 			}
 		}
 	}
+	for _, path := range p.DenyRead {
+		info, err := os.Stat(path)
+		switch {
+		case err != nil: // nothing to cover; bwrap would create it
+		case info.IsDir():
+			out = append(out, "--perms", "0000", "--tmpfs", path, "--remount-ro", path)
+		default:
+			out = append(out, "--ro-bind", "/dev/null", path)
+		}
+	}
+	bridged := br != nil && !p.Network
+	if len(p.DenyRead) > 0 {
+		// Other processes' /proc/<pid>/root shows the files uncovered, and
+		// so could a privileged command that unmounts the covers.
+		out = append(out, "--cap-drop", "ALL")
+		if !bridged {
+			out = append(out, "--unshare-pid")
+		}
+	}
 	if !p.Network {
 		out = append(out, "--unshare-net")
 	}
-	if br != nil && !p.Network {
+	if bridged {
 		// A PID namespace ends the bridge with the command.
 		out = append(out, "--unshare-pid", "--bind", br.sock, br.sock, "--chdir", dir, "--",
 			"/bin/sh", "-c", fmt.Sprintf(bridgeScript, proxyPort), "keel-sandbox", br.socat, br.sock)

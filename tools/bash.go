@@ -130,6 +130,8 @@ type bashTool struct{ o BashOptions }
 // Bash returns the Bash tool, which runs shell command lines. Its scope
 // lists the line's simple commands for permission rules such as
 // Bash(go test *), and marks lines made only of read-only commands as safe.
+// It does not name the files a line reads: rules such as Read(.env) do not
+// cover it. Keep files from commands with [sandbox.Policy].DenyRead.
 func Bash(o BashOptions) keel.Tool { return &bashTool{o} }
 
 // Shell returns Bash, BashOutput and KillShell.

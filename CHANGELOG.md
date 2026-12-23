@@ -13,6 +13,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `Policy.ReadDenied` and `Call.ReadDenied` report whether a deny rule keeps a file from being read, for tools that walk directories and programs that build prompts. `project.InstructionOptions.Skip` leaves files out of the instructions.
 
+- `sandbox.Policy.DenyRead`, and `deny_read` under `[sandbox]`, keep files and directories from sandboxed commands, which could read everything until now: no reading, writing, renaming, deleting or hard-linking, and no renaming of the directories above. The list is empty by default. It takes paths, not patterns, and entries that cannot be enforced are errors. Deny rules such as `Read(.env)` do not cover Bash and are not added to it.
+
 ### Changed
 
 - **Behavior change:** deny rules for `Read` with a path, such as `Read(.env)` or `Read(secrets/**)`, cover every read-only tool that reports paths. Grep and Glob leave out denied files and return the rest; a call that names a denied file or directory is denied. Deny rules for `Grep` and `Glob` filter their results the same way. See Security.
