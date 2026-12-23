@@ -29,13 +29,13 @@ func TestReal(t *testing.T) {
 		"a/x": "a/x", "dir": "a/deep", "dir/y/z": "a/deep/y/z", "abs/x": "a/x", "abs/deep/back/a": "a",
 		"up": "a/x", // not x, as dir leads elsewhere
 	} {
-		if got := Real(j(p), false); got != j(want) {
+		if got := Real(j(p)); got != j(want) {
 			t.Errorf("Real(%s) = %s, want %s", p, got, j(want))
 		}
 	}
-	_ = Real(j("loop/x"), false)
-	_ = Real(j("dangle"), false)
-	if Real("/", false) != "/" || Real("/no/such/file", true) != "/no/such/file" {
+	_ = Real(j("loop/x"))
+	_ = Real(j("dangle"))
+	if Real("/") != "/" || Real("/no/such/file") != "/no/such/file" {
 		t.Error("paths without links changed")
 	}
 }

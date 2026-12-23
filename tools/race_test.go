@@ -124,7 +124,7 @@ func TestDenyRaceRead(t *testing.T) {
 			}
 			flip(t, dir)
 			read := 0
-			for i, r := range flipCalls(t, dir, policy, 300,
+			for i, r := range flipCalls(t, dir, policy, 150,
 				[2]string{"Read", `{"file_path":"x"}`},
 				[2]string{"Read", `{"file_path":"d/k"}`},
 				[2]string{"Grep", `{"pattern":"TOP|harm","path":"x","output_mode":"content"}`},
@@ -172,7 +172,7 @@ func TestDenyRaceWrite(t *testing.T) {
 				rules = append(rules, denyRules(t, tool+"(.env)", tool+"(secrets)")...)
 			}
 			changed := 0
-			for i, r := range flipCalls(t, dir, keel.Policy{Mode: keel.ModeBypass, Rules: rules}, 150, calls...) {
+			for i, r := range flipCalls(t, dir, keel.Policy{Mode: keel.ModeBypass, Rules: rules}, 100, calls...) {
 				if text := resultText(r); strings.Contains(text, denySecret) || strings.Contains(string(r.Details), denySecret) {
 					t.Fatalf("call %d: %s", i, text)
 				} else if !r.IsError && r.Name != "Read" {

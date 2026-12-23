@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/luminyra/keel"
@@ -142,15 +143,44 @@ func scoped(call *keel.Call, abs string, at pin) []string {
 	return paths
 }
 
-// familiar returns the path real, to which p leads, without resolving links
-// directly beneath the root that p has, such as /tmp on macOS: the system
-// made them, and rules name their paths.
+// familiar returns the path real, to which p leads, by the names people use
+// for directories beneath the root that are links, such as /tmp for
+// /private/tmp on macOS: the system made them, and rules name their paths.
+// It goes by the text of real alone. Looking at the disk again could show
+// another file.
 func familiar(p, real string) string {
-	if r := fspath.Real(p, true); fspath.Real(r, false) == real {
-		return r
+	for _, l := range topLinks() {
+		rest, ok := beneath(real, l.target)
+		if _, as := beneath(p, l.target); !ok || as {
+			continue
+		}
+		if _, given := beneath(p, l.name); given || strings.HasPrefix(l.target, "/private/") {
+			return l.name + rest
+		}
 	}
 	return real
 }
+
+// beneath returns what path has after the directory dir.
+func beneath(path, dir string) (rest string, ok bool) {
+	rest, ok = strings.CutPrefix(path, dir)
+	return rest, ok && (rest == "" || rest[0] == filepath.Separator)
+}
+
+type topLink struct{ name, target string }
+
+// topLinks returns the symbolic links in the root directory, which only
+// the system's administrator can change.
+var topLinks = sync.OnceValue(func() (out []topLink) {
+	entries, _ := os.ReadDir("/")
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink != 0 {
+			name := "/" + e.Name()
+			out = append(out, topLink{name, fspath.Canonical(name)})
+		}
+	}
+	return out
+})
 
 // scopeOfEdit is scopeOf for a tool that changes the file at p, with create
 // only if it does not exist.

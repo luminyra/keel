@@ -39,7 +39,7 @@ func denyRead(p Policy, dir string) ([]string, error) {
 		case !filepath.IsAbs(entry):
 			path = filepath.Join(dir, entry)
 		}
-		real, links := fspath.Resolve(filepath.Clean(path), false)
+		real, links := fspath.Resolve(filepath.Clean(path))
 		for _, l := range links {
 			if fspath.Within(filepath.Dir(l), writable) {
 				return nil, fail("%s is a symbolic link that commands could replace; name the path it leads to, %s", l, real)

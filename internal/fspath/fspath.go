@@ -19,16 +19,15 @@ const sep = string(filepath.Separator)
 // Real resolves the symbolic links in an absolute path, including a
 // dangling last one, and keeps the part that does not exist as it is. ".."
 // in the target of a link is taken from where the link leads, as the
-// system does. With keepTop, links directly beneath the root, such as /tmp
-// on macOS, are kept.
-func Real(p string, keepTop bool) string {
-	real, _ := Resolve(p, keepTop)
+// system does.
+func Real(p string) string {
+	real, _ := Resolve(p)
 	return real
 }
 
 // Resolve is [Real] that also returns the links it went through, each
 // where it really is.
-func Resolve(p string, keepTop bool) (real string, links []string) {
+func Resolve(p string) (real string, links []string) {
 	vol := filepath.VolumeName(p)
 	root := vol + sep
 	cur, rest := root, p[len(vol):]
@@ -47,7 +46,7 @@ func Resolve(p string, keepTop bool) (real string, links []string) {
 		if err != nil {
 			return filepath.Join(next, rest), links
 		}
-		if info.Mode()&os.ModeSymlink == 0 || keepTop && cur == root {
+		if info.Mode()&os.ModeSymlink == 0 {
 			cur = next
 			continue
 		}
@@ -89,7 +88,7 @@ func Within(p string, roots []string) bool {
 // for paths, such as /System/Volumes/Data, and with names spelled as on
 // disk. What does not exist, or may not be read, keeps its name.
 func Canonical(p string) string {
-	real := Real(p, false)
+	real := Real(p)
 	if !aliases {
 		return real
 	}
