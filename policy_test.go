@@ -1,6 +1,7 @@
 package keel
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -340,7 +341,8 @@ func TestParseRuleMistakes(t *testing.T) {
 		"Read( .env )": "Read(.env)", "Read(.env, secrets)": "Read(.env), Read(secrets)", "Grep(.env,secrets)": "Grep(.env), Grep(secrets)",
 		`Read(".env")`: "Read(.env)", "Write('.env')": "Write(.env)", "Read(!.env)": "no exceptions", "Read(.env:*)": "Read(.env)",
 		"Read(domain:go.dev)": "WebFetch", "WebFetch(go.dev)": "WebFetch(domain:go.dev)", "WebFetch(https://go.dev/x)": "WebFetch(domain:go.dev)",
-		"WebFetch(domain:https://go.dev)": "WebFetch(domain:go.dev)", "WebFetch(domain:)": "domain:", "WebFetch(domain:*)": "WebFetch", "WebFetch(domain:go.dev:80)": "host",
+		"WebFetch(domain:https://go.dev)": "WebFetch(domain:go.dev)", "WebFetch(domain:)": "domain:", "WebFetch(domain:*)": "WebFetch, without", "WebFetch(*)": "WebFetch, without",
+		"Read(a,b.txt)": `Read(a\,b.txt)`, "Edit(app/{id}/**)": `Edit(app/\{id\}/**)`, `Read(a\,b,c)`: `Read(a\,b\,c)`, "WebFetch(domain:go.dev:80)": "host",
 		"WebFetch(domain:a,b)": "host", "WebFetch(domain:a.*.b)": "host",
 	} {
 		for _, effect := range []Effect{Allow, Ask, Deny} {
@@ -373,6 +375,29 @@ func TestSuggestCovers(t *testing.T) {
 	}
 }
 
+// What the error for a comma or brace says to write for a name that has it
+// matches that name.
+func TestRuleWithCommasAndBraces(t *testing.T) {
+	for pattern, file := range map[string]string{"a,b.txt": "/work/a,b.txt", "app/{id}/**": "/work/app/{id}/x", `{x,y}\*`: "/work/{x,y}*"} {
+		_, err := ParseRule(Deny, "Edit("+pattern+")")
+		_, rule, ok := strings.Cut(fmt.Sprint(err), ", or ")
+		rule, _, cut := strings.Cut(rule, " if the name")
+		if !ok || !cut {
+			t.Fatalf("%s: %v", pattern, err)
+		}
+		for _, effect := range []Effect{Allow, Deny} {
+			r, err := ParseRule(effect, rule)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := Policy{Mode: ModeDefault, Rules: []Rule{r}}
+			if got := p.check(ToolSpec{Name: "Edit", Edits: true}, &Call{Dir: "/work"}, Scope{Paths: []string{file}}, nil).effect; got != effect {
+				t.Errorf("%s %s: %s for %s", effect, rule, got, file)
+			}
+		}
+	}
+}
+
 // Domains compare in the form connections use.
 func TestMatchDomain(t *testing.T) {
 	for _, tc := range []struct {
@@ -382,6 +407,8 @@ func TestMatchDomain(t *testing.T) {
 		{"go.dev", "GO.dev.", true}, {"go.dev.", "go.dev", true}, {"*.go.dev", "pkg.go.dev.", true}, {"*.go.dev", "go.dev", true}, {"go.dev", "ago.dev", false},
 		{"b\u00fccher.example", "xn--bcher-kva.example", true}, {"*.b\u00fccher.example", "a.xn--bcher-kva.example", true},
 		{"xn--bcher-kva.example", "BU\u0308CHER.example", true}, {"127.0.0.1", "\uff11\uff12\uff17.0.0.1", true},
+		{"[::1]", "::1", true}, {"::1", "0:0::1", true}, {"2606:4700::1111", "2606:4700:0::1111", true}, {"[2606:4700:0:0::1111]", "2606:4700::1111", true},
+		{"1.1.1.1", "::ffff:1.1.1.1", true}, {"::ffff:101:101", "1.1.1.1", true}, {"fe80::1", "fe80::1%25en0", true}, {"::1", "::2", false}, {"*.1.1.1", "1.1.1.1", true},
 	} {
 		if got := matchDomain(tc.pattern, tc.host); got != tc.want {
 			t.Errorf("matchDomain(%q, %q) = %v", tc.pattern, tc.host, got)

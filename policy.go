@@ -157,9 +157,12 @@ func (r Rule) match(name string, sc Scope, dir string) bool {
 
 func matchDomain(pattern, host string) bool {
 	host = hostname.Same(host)
+	if hostname.Same(pattern) == host {
+		return true
+	}
 	name, below := strings.CutPrefix(pattern, "*.")
 	name = hostname.Same(name)
-	return host == name || below && strings.HasSuffix(host, "."+name)
+	return below && (host == name || strings.HasSuffix(host, "."+name))
 }
 
 // matchCommand matches a command against a pattern where "*" matches any

@@ -3,7 +3,6 @@ package keel
 import (
 	"errors"
 	"fmt"
-	"net/netip"
 	"net/url"
 	"path"
 	"strings"
@@ -24,6 +23,8 @@ func (r Rule) check() error {
 		return nil
 	case r.Tool == "WebFetch" && isDomain:
 		return r.checkDomain(domain)
+	case r.Tool == "WebFetch" && strings.Trim(r.Pattern, "*") == "":
+		return errAllHosts
 	case r.Tool == "WebFetch":
 		host := r.Pattern
 		if u, err := url.Parse(host); err == nil && u.Host != "" {
@@ -52,7 +53,8 @@ func (r Rule) check() error {
 		for i, a := range parts {
 			parts[i] = r.Tool + "(" + strings.TrimSpace(a) + ")"
 		}
-		return fmt.Errorf(`a pattern is one path: write a rule for each, %s, or \, \{ and \} if the name has these characters`, strings.Join(parts, ", "))
+		return fmt.Errorf(`a pattern is one path: write a rule for each, %s, or %s(%s) if the name has these characters`,
+			strings.Join(parts, ", "), r.Tool, escapeAlternatives(p))
 	}
 	for seg := range strings.SplitSeq(p, "/") {
 		if _, err := path.Match(seg, "x"); err != nil {
@@ -62,14 +64,16 @@ func (r Rule) check() error {
 	return nil
 }
 
+var errAllHosts = errors.New("write WebFetch, without a pattern, for all hosts")
+
 func (r Rule) checkDomain(domain string) error {
 	if u, err := url.Parse(domain); err == nil && u.Host != "" {
 		return fmt.Errorf("a domain has no scheme or path: write WebFetch(domain:%s)", u.Hostname())
 	}
 	if domain == "*" {
-		return errors.New("write WebFetch, without a pattern, for all hosts")
+		return errAllHosts
 	}
-	if _, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(domain, "["), "]")); err == nil {
+	if _, ok := hostname.IP(domain); ok {
 		return nil
 	}
 	name, err := hostname.ASCII(strings.TrimPrefix(domain, "*."))
@@ -80,6 +84,25 @@ func (r Rule) checkDomain(domain string) error {
 		return fmt.Errorf("domain: needs one host name such as go.dev or *.go.dev, or an IP address: %w", err)
 	}
 	return nil
+}
+
+// escapeAlternatives puts a "\\" before the commas and braces of a pattern
+// that have none, so that they stand for themselves.
+func escapeAlternatives(p string) string {
+	var b strings.Builder
+	for i := 0; i < len(p); i++ {
+		switch p[i] {
+		case '{', '}', ',':
+			b.WriteByte('\\')
+		case '\\':
+			if i+1 < len(p) {
+				b.WriteByte(p[i])
+				i++
+			}
+		}
+		b.WriteByte(p[i])
+	}
+	return b.String()
 }
 
 // alternatives splits a pattern with commas or braces, which patterns do

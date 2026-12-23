@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"unicode/utf8"
@@ -54,14 +55,29 @@ func valid(s string) bool {
 	return s != ""
 }
 
-// Same returns the form in which names are compared: that of [ASCII]
+// Same returns the form in which hosts are compared: for an IP address,
+// however it is written, the usual one, and for names that of [ASCII]
 // without a trailing dot, or host in lower case if there is none.
 func Same(host string) string {
 	name, err := ASCII(host)
 	if err != nil {
-		return strings.ToLower(host)
+		name = strings.ToLower(host)
 	}
-	return strings.TrimSuffix(name, ".")
+	name = strings.TrimSuffix(name, ".")
+	if ip, ok := IP(name); ok {
+		return ip.String()
+	}
+	return name
+}
+
+// IP returns the address that host is, if it is one: in brackets or not,
+// without its zone, and as IPv4 when it is an IPv4 address mapped to IPv6.
+func IP(host string) (ip netip.Addr, ok bool) {
+	if h, ok := strings.CutPrefix(host, "["); ok {
+		host = strings.TrimSuffix(h, "]")
+	}
+	ip, err := netip.ParseAddr(host)
+	return ip.WithZone("").Unmap(), err == nil
 }
 
 // Check reports what is wrong with a host name that a user wrote, in the
