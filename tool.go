@@ -39,7 +39,8 @@ type ToolSpec struct {
 	// lost runs again; any other is reported to the model as unknown.
 	Idempotent bool
 	// Edits declares a tool that writes files in the working directory,
-	// which the accept-edits mode allows without asking.
+	// which the accept-edits mode allows without asking. Deny and ask
+	// rules for Edit with a path cover the paths it reports.
 	Edits bool
 }
 

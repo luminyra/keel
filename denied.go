@@ -20,7 +20,7 @@ import (
 // relative to. ReadDenied returns nil when no rule can deny a file. The
 // function is not safe for concurrent use.
 func (p *Policy) ReadDenied(dir string) func(path string) bool {
-	m := newPathRules(p.Rules, "Read", true, dir, Deny)
+	m := newPathRules(p.Rules, "Read", "", dir, Deny)
 	if m == nil {
 		return nil
 	}
@@ -48,7 +48,7 @@ func (c *Call) ReadRules(searched ...string) *ReadRules {
 	if c.readOnly {
 		name = c.Name
 	}
-	m := newPathRules(c.rules, name, true, c.Dir, Deny, Ask)
+	m := newPathRules(c.rules, name, "Read", c.Dir, Deny, Ask)
 	if m == nil {
 		return nil
 	}
@@ -118,13 +118,13 @@ type pathRules struct {
 }
 
 // newPathRules returns the rules with one of the given effects and a path
-// pattern that apply to the tool name; rules for Read apply to everything
-// that reads. It returns nil when there are none.
-func newPathRules(rules []Rule, name string, reads bool, dir string, effects ...Effect) *pathRules {
+// pattern that apply to the tool name, or to the tool as, if not empty, whose
+// rules cover all tools of a kind. It returns nil when there are none.
+func newPathRules(rules []Rule, name, as, dir string, effects ...Effect) *pathRules {
 	var m *pathRules
 	for _, r := range rules {
 		if !slices.Contains(effects, r.Effect) || r.Pattern == "" || strings.HasPrefix(r.Pattern, "domain:") ||
-			!r.matchTool(name) && !(reads && r.matchTool("Read")) {
+			!r.matchTool(name) && (as == "" || !r.matchTool(as)) {
 			continue
 		}
 		if m == nil {

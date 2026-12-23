@@ -963,3 +963,54 @@ func BenchmarkSearch(b *testing.B) {
 		}
 	}
 }
+
+// A rule for Edit alone keeps all file tools from changing what it covers.
+func TestEditRules(t *testing.T) {
+	for says, effect := range map[string]keel.Effect{"denied by rule Edit(vendor)": keel.Deny, "approval is required": keel.Ask} {
+		t.Run(string(effect), func(t *testing.T) {
+			dir := t.TempDir()
+			for _, p := range []string{"vendor", "src"} {
+				if err := os.Mkdir(filepath.Join(dir, p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, p, "a"), []byte("one\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			policy := keel.Policy{Mode: keel.ModeAcceptEdits, Rules: parseRules(t, effect, "Edit(vendor)")}
+			patch := func(s string) args { return args{"input": "*** Begin Patch\n" + s + "\n*** End Patch"} }
+			for _, tt := range []struct {
+				tool string
+				args args
+			}{
+				{"Edit", args{"file_path": "vendor/a", "old_string": "one", "new_string": "two"}},
+				{"Write", args{"file_path": "vendor/a", "content": "two\n"}},
+				{"Write", args{"file_path": "vendor/new/b", "content": "x"}},
+				{"apply_patch", patch("*** Add File: vendor/b\n+x")},
+				{"apply_patch", patch("*** Update File: vendor/a\n@@\n-one\n+two")},
+				{"apply_patch", patch("*** Update File: vendor/a\n*** Move to: src/b\n@@\n-one\n+two")},
+				{"apply_patch", patch("*** Update File: src/a\n*** Move to: vendor/b\n@@\n-one\n+two")},
+				{"apply_patch", patch("*** Delete File: vendor/a")},
+				{"apply_patch", patch("*** Add File: src/c\n+x\n*** Delete File: vendor/a")},
+			} {
+				// Without an approver, asking denies.
+				r := policyCall(t, dir, policy, tt.tool, tt.args)
+				if !r.IsError || !strings.Contains(resultText(r), says) {
+					t.Errorf("%s %v: %v", tt.tool, tt.args, resultText(r))
+				}
+			}
+			if es, err := os.ReadDir(filepath.Join(dir, "vendor")); err != nil || len(es) != 1 {
+				t.Errorf("vendor has %v %v", es, err)
+			}
+			if es, err := os.ReadDir(filepath.Join(dir, "src")); err != nil || len(es) != 1 {
+				t.Errorf("src has %v %v", es, err)
+			}
+			if b, _ := os.ReadFile(filepath.Join(dir, "vendor/a")); string(b) != "one\n" {
+				t.Errorf("vendor/a is %q", b)
+			}
+			if r := policyCall(t, dir, policy, "Write", args{"file_path": "src/b", "content": "x"}); r.IsError {
+				t.Errorf("Write elsewhere: %v", resultText(r))
+			}
+		})
+	}
+}

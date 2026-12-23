@@ -80,9 +80,12 @@ const (
 // A deny or ask rule for Read also covers every other read-only tool that
 // reports paths: Grep and Glob leave out the files it matches unless they
 // were approved. It also covers the change of an existing file, see
-// [Scope.Reads]. Deny and ask rules ignore case where the file system does;
-// allow rules never do. Path rules
-// do not cover Bash, whose commands are not searched for file names: what
+// [Scope.Reads]. In the same way, a deny or ask rule for Edit with a path
+// covers every tool with [ToolSpec.Edits], such as Write and apply_patch.
+// Without a path, and in allow rules, Read and Edit are those tools alone.
+//
+// Deny and ask rules ignore case where the file system does; allow rules
+// never do. Path rules do not cover Bash, whose commands are not searched for file names: what
 // commands may read is up to the sandbox, see DenyRead of sandbox.Policy.
 type Rule struct {
 	Effect  Effect
@@ -352,7 +355,7 @@ func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdic
 	if r, ok := pathRulesFor(rules, Deny, spec, call, sc).find(sc.Paths...); ok {
 		return verdict{Deny, "denied by rule " + r.String()}
 	}
-	if r, ok := newPathRules(rules, "Read", true, call.Dir, Deny).find(sc.Reads...); ok {
+	if r, ok := newPathRules(rules, "Read", "", call.Dir, Deny).find(sc.Reads...); ok {
 		return verdict{Deny, "denied by rule " + r.String()}
 	}
 	mode := p.Mode
@@ -373,7 +376,7 @@ func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdic
 	if r, ok := pathRulesFor(rules, Ask, spec, call, sc).find(sc.Paths...); ok {
 		return verdict{Ask, "rule " + r.String() + " asks for approval"}
 	}
-	if r, ok := newPathRules(rules, "Read", true, call.Dir, Ask).find(sc.Reads...); ok {
+	if r, ok := newPathRules(rules, "Read", "", call.Dir, Ask).find(sc.Reads...); ok {
 		return verdict{Ask, "rule " + r.String() + " asks for approval"}
 	}
 	inside := len(sc.Paths) > 0 && allInside(sc.Paths, call.Dir)
@@ -411,13 +414,21 @@ func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdic
 	return verdict{Ask, "needs approval"}
 }
 
-// pathRulesFor returns the deny or ask rules for the paths of a call. A tool
-// that reports commands is matched by those alone.
+// pathRulesFor returns the deny or ask rules for the paths of a call. Rules
+// for Read cover everything that only reads, and rules for Edit everything
+// that edits. A tool that reports commands is matched by those alone.
 func pathRulesFor(rules []Rule, effect Effect, spec ToolSpec, call *Call, sc Scope) *pathRules {
 	if len(sc.Commands) > 0 || len(sc.Paths) == 0 {
 		return nil
 	}
-	return newPathRules(rules, spec.Name, spec.ReadOnly, call.Dir, effect)
+	as := ""
+	switch {
+	case spec.ReadOnly:
+		as = "Read"
+	case spec.Edits:
+		as = "Edit"
+	}
+	return newPathRules(rules, spec.Name, as, call.Dir, effect)
 }
 
 // allowed reports whether allow rules cover the call: the tool as a whole,

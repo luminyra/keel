@@ -361,6 +361,44 @@ func TestParseRuleMistakes(t *testing.T) {
 	}
 }
 
+// Deny and ask rules for Edit with a path cover all tools that edit.
+func TestEditRulesCoverEdits(t *testing.T) {
+	sc := func(p string) Scope { return Scope{Paths: []string{p}} }
+	for _, tt := range []struct {
+		rule   string
+		effect Effect
+		spec   ToolSpec
+		path   string
+		want   Effect
+	}{
+		{"Edit(vendor)", Deny, ToolSpec{Name: "Write", Edits: true}, "/work/vendor/a", Deny},
+		{"Edit(vendor)", Deny, ToolSpec{Name: "apply_patch", Edits: true}, "/work/x/vendor/a", Deny},
+		{"Edit(vendor)", Deny, ToolSpec{Name: "mine", Edits: true}, "/work/vendor", Deny},
+		{"Edit(vendor)", Ask, ToolSpec{Name: "Write", Edits: true}, "/work/vendor/a", Ask},
+		{"Edit(//**)", Deny, ToolSpec{Name: "Write", Edits: true}, "/etc/x", Deny},
+		{"Edit(vendor)", Deny, ToolSpec{Name: "Write", Edits: true}, "/work/src/a", Allow},
+		{"Edit(vendor)", Deny, ToolSpec{Name: "Read", ReadOnly: true}, "/work/vendor/a", Allow},
+		{"Edit(vendor)", Deny, ToolSpec{Name: "other"}, "/work/vendor/a", Allow},
+		{"Edit", Deny, ToolSpec{Name: "Write", Edits: true}, "/work/a", Allow},
+		{"Write(vendor)", Deny, ToolSpec{Name: "Edit", Edits: true}, "/work/vendor/a", Allow},
+		{"apply_patch(vendor)", Deny, ToolSpec{Name: "Write", Edits: true}, "/work/vendor/a", Allow},
+	} {
+		r, err := ParseRule(tt.effect, tt.rule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := Policy{Mode: ModeBypass, Rules: []Rule{r}}
+		if got := p.check(tt.spec, &Call{Dir: "/work"}, sc(tt.path), nil).effect; got != tt.want {
+			t.Errorf("%s %s: %s of %s = %s, want %s", tt.effect, tt.rule, tt.spec.Name, tt.path, got, tt.want)
+		}
+	}
+	// An allow rule is for one tool.
+	p := Policy{Rules: []Rule{{Effect: Allow, Tool: "Edit", Pattern: "src/**"}}}
+	if got := p.check(ToolSpec{Name: "Write", Edits: true}, &Call{Dir: "/work"}, sc("/work/src/a"), nil).effect; got != Ask {
+		t.Errorf("Write with Edit allowed = %s", got)
+	}
+}
+
 // The rule offered for a call covers it, whatever its path contains.
 func TestSuggestCovers(t *testing.T) {
 	for _, dir := range []string{"/w/app/[slug]", "/w/{a,b}", "/w/ a, b ", `/w/"q"`, "/w/a*?", "/w/!x", "/w/b\u00e9:*"} {
