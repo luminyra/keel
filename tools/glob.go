@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -140,16 +139,13 @@ func (t *globTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	}
 	var hits []hit
 	filter := newReadFilter(call, root, literals(root, patterns))
-	err = walkTree(ctx, root, func(abs, rel string, d fs.DirEntry) error {
-		if d.IsDir() || !matchAny(patterns, rel) || filter.skip(abs) {
-			return nil
+	err = walkTree(ctx, call, root, func(f *treeFile) {
+		if !matchAny(patterns, f.rel) || filter.skipFile(f) {
+			return
 		}
-		info, err := d.Info()
-		if err != nil {
-			return nil
+		if info, err := f.entry.Info(); err == nil {
+			hits = append(hits, hit{f.path, info.ModTime()})
 		}
-		hits = append(hits, hit{abs, info.ModTime()})
-		return nil
 	})
 	if err != nil {
 		return keel.Result{}, err
@@ -225,47 +221,4 @@ func expandBraces(p string) []string {
 		prev = c + 1
 	}
 	return out
-}
-
-// walkTree visits the files and directories under root in lexical order,
-// skipping .git directories and whatever .gitignore files exclude. rel is
-// the slash path relative to root.
-func walkTree(ctx context.Context, root string, fn func(abs, rel string, d fs.DirEntry) error) error {
-	ig := newIgnorer(root)
-	// The separator makes the walk enter a root that is a symbolic link.
-	top := strings.TrimSuffix(root, string(filepath.Separator)) + string(filepath.Separator)
-	return filepath.WalkDir(top, func(abs string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if abs == top {
-				return err
-			}
-			return nil // unreadable entries are skipped
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if abs == top {
-			if d.IsDir() {
-				ig.load(root)
-			}
-			return nil
-		}
-		if d.IsDir() && d.Name() == ".git" {
-			return filepath.SkipDir
-		}
-		if ig.ignored(abs, d.IsDir()) {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() {
-			ig.load(abs)
-		}
-		rel, err := filepath.Rel(root, abs)
-		if err != nil {
-			return nil
-		}
-		return fn(abs, filepath.ToSlash(rel), d)
-	})
 }

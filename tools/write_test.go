@@ -76,7 +76,7 @@ func TestWriteErrors(t *testing.T) {
 	if _, _, err := run(t, Write(Options{}), dir, nil, m{"file_path": "file/sub/a", "content": "x"}); err == nil {
 		t.Fatal("mkdir under file")
 	}
-	if err := writeAtomic(filepath.Join(dir, "missing", "a"), nil, 0o644); err == nil {
+	if _, err := writeAtomic(filepath.Join(dir, "missing", "a"), nil, 0o644); err == nil {
 		t.Fatal("temp in missing dir")
 	}
 	ro := filepath.Join(dir, "ro")

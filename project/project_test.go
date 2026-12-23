@@ -1,6 +1,7 @@
 package project
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"os"
 	"path/filepath"
@@ -162,6 +163,45 @@ func TestInstructionsImports(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("imports:\n got %q\nwant %q", got, want)
+	}
+}
+
+// The file whose text is used is the one that was checked, and a FIFO does
+// not hold up the start.
+func TestInstructionsRace(t *testing.T) {
+	home, root, _ := setup(t)
+	write(t, filepath.Join(home, "out.md"), "OUTSIDE")
+	write(t, filepath.Join(root, "in.md"), "inside")
+	write(t, filepath.Join(root, "AGENTS.md"), "@x.md")
+	set := func(target string) {
+		_ = os.Symlink(target, filepath.Join(root, "tmp"))
+		_ = os.Rename(filepath.Join(root, "tmp"), filepath.Join(root, "x.md"))
+	}
+	set("in.md")
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			set(filepath.Join(home, "out.md"))
+			set("in.md")
+		}
+	}()
+	defer func() { cancel(); <-done }()
+	inside := 0
+	for range 2000 {
+		docs, _ := Instructions(root, InstructionOptions{Global: []string{}})
+		for _, d := range docs {
+			if d.Content == "OUTSIDE" {
+				t.Fatal("read a file outside the project")
+			}
+			if d.Content == "inside" {
+				inside++
+			}
+		}
+	}
+	if inside == 0 {
+		t.Error("nothing was imported")
 	}
 }
 

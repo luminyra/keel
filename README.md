@@ -222,6 +222,7 @@ A path reached through a symbolic link counts as both the link and where it lead
 A deny rule for `Read` with a path covers everything that reads files without a shell:
 
 - Grep and Glob leave out the files it denies, without saying so, and return the rest. A call that names a denied file or directory is denied. The same holds for every other read-only tool whose `Scoper` reports paths; a tool of yours that walks directories asks `Call.ReadRule` about each file.
+- The file that is read or changed is the one the rules were checked for: the tools compare the path of the opened file with it, so a command in the background cannot swap a symbolic link in between. The call then fails and can be tried again.
 - Edit, whose result shows the lines around a change, and `*** Move to:` in apply_patch refuse files that must not be read. To forbid all changes to a file, deny `Edit`, `Write` and `apply_patch` too.
 - The command `keel` leaves denied files out of the system prompt: instruction files, what they import with `@path`, and skills. With the library, pass `Policy.ReadDenied` to `project.InstructionOptions.Skip`.
 - Subagents have the same rules.
@@ -232,11 +233,11 @@ An ask rule for `Read` with a path covers the same read-only tools. A search doe
 - A search from a directory above leaves out the files the rule covers, returns the rest and ends with a note: how many files were not searched, by which rules, and that naming one asks for approval. No one is asked, so this also works without an `Approver`. The note does not name the files.
 - A file under both a deny and an ask rule is denied, and not mentioned.
 
-Deny and ask rules ignore case where the file system does, so `Read(.env)` also stops `.ENV` on a Mac. keel asks the file system that holds the file, not the operating system, and assumes the stricter answer when it cannot tell. Allow rules always match the exact spelling. A rule without a pattern, such as `Read`, denies or asks for that tool only.
+Deny and ask rules ignore case where the file system does, so `Read(.env)` also stops `.ENV` on a Mac, and `Read(strasse*)` stops `straße.key`. `é` is the same as one character or two, everywhere. The other paths macOS has for a file, such as those beneath `/System/Volumes/Data`, count as the usual one. keel asks the file system that holds the file, not the operating system, and assumes the stricter answer when it cannot tell. Allow rules always match the exact spelling. A rule without a pattern, such as `Read`, denies or asks for that tool only.
 
 **Path rules do not cover Bash.** keel does not look for file names in commands, as a shell has endless ways to spell one: with `Read(.env)` denied, `cat .env` still runs, without approval, and the model sees the file. Keep files from commands with the sandbox's [`DenyRead`](#keep-files-from-commands), which is a list of its own: keel does not derive it from the rules.
 
-Path rules do not cover MCP tools, whose arguments keel does not understand: deny the tool itself, such as `mcp__files__*`. They do not see hard links either.
+Path rules do not cover MCP tools, whose arguments keel does not understand: deny the tool itself, such as `mcp__files__*`. They do not see hard links either, nor, on Linux, that a directory is mounted in a second place: a rule covers the path you name, not the other mount.
 
 Shell commands that only read, such as `ls`, `git status` or `go list`, run without approval. Keel refuses that shortcut for commands with options that write or run programs (`sort --compress-program`, `git grep -O`, `go list -toolexec`, `tree -o`), commands named by a path outside `/bin` and `/usr/bin`, commands after variable assignments, and, for commands other than plain readers like `cat` and `grep`, words the shell expands from a glob or substitution, which could turn into such options. Shell commands run with git's `safe.bareRepository` set to `explicit`, so that a repository the agent wrote cannot configure programs for git to run.
 
@@ -356,6 +357,7 @@ deny_read = [".env", "secrets", "~/.ssh"]   # Bash and everything it starts
 
 The system enforces the list, whatever program reads the file and however the path is written. Commands cannot write, rename, delete or hard-link the files either, nor rename the directories above them. Know its limits:
 
+- An entry that exists must be readable by you, or keel cannot tell its real path and refuses to run commands.
 - Entries are files and directories, relative to the working directory, absolute or beneath `~/`; a directory covers what is in it, as with deny rules. Unlike `Read(.env)` and `Read(secrets)`, the entries `.env` and `secrets` stand for those in the working directory, not for every one below. An entry with `*`, `?` or `[` is an error.
 - keel fails rather than run a command with an entry it cannot enforce: without a sandbox or in `full-access` mode, for a path that covers the working directory, or one that goes through a symbolic link the command could replace. The error names the path to list instead.
 - A path that does not exist when the command starts cannot be created on macOS. On Linux it is not covered until the next command, so a file that something else creates meanwhile can be read by a command already running in the background.

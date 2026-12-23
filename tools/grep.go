@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -206,11 +205,9 @@ func (t *grepTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	var entries []string
 	d := GrepDetails{Mode: mode}
 	filter := newReadFilter(call, root, nil)
-	search := func(abs, rel string) {
-		if !fileWanted(rel, globs, fileTypes[a.Type]) || filter.skip(abs) {
-			return
-		}
-		data, ok := readText(abs)
+	search := func(abs string, f *os.File) {
+		defer f.Close()
+		data, ok := readText(f)
 		if !ok {
 			return
 		}
@@ -229,19 +226,27 @@ func (t *grepTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 			entries = append(entries, contentLines(abs, data, lines, before, after, numbers)...)
 		}
 	}
+	types := fileTypes[a.Type]
 	if info.IsDir() {
-		err = walkTree(ctx, root, func(abs, rel string, de fs.DirEntry) error {
-			if !de.Type().IsRegular() {
-				return nil
+		err = walkTree(ctx, call, root, func(t *treeFile) {
+			if !t.entry.Type().IsRegular() || !fileWanted(t.rel, globs, types) || filter.skipFile(t) {
+				return
 			}
-			search(abs, rel)
-			return nil
+			f, err := t.open()
+			if err != nil {
+				return
+			}
+			search(t.path, f)
 		})
 		if err != nil {
 			return keel.Result{}, err
 		}
-	} else {
-		search(root, filepath.Base(root))
+	} else if fileWanted(filepath.Base(root), globs, types) && !filter.skip(root) {
+		f, _, err := open(call, root)
+		if err != nil {
+			return keel.Result{}, err
+		}
+		search(root, f)
 	}
 	if len(entries) == 0 {
 		return keel.Result{Content: keel.Text("No matches found." + filter.note()).Content, Details: d}, nil
@@ -277,13 +282,14 @@ func fileWanted(rel string, globs, types []string) bool {
 	return len(types) == 0 || match(types)
 }
 
-// readText returns a file's content unless it is too large or binary.
-func readText(abs string) ([]byte, bool) {
-	info, err := os.Stat(abs)
-	if err != nil || info.Size() > maxGrepFileBytes {
+// readText returns a file's content unless it is too large, binary or not a
+// regular file.
+func readText(f *os.File) ([]byte, bool) {
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxGrepFileBytes {
 		return nil, false
 	}
-	data, err := os.ReadFile(abs)
+	data, err := readAll(f, info)
 	if err != nil || bytes.IndexByte(data[:min(len(data), 8000)], 0) >= 0 {
 		return nil, false
 	}

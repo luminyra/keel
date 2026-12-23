@@ -45,7 +45,11 @@ func denyRead(p Policy, dir string) ([]string, error) {
 				return nil, fail("%s is a symbolic link that commands could replace; name the path it leads to, %s", l, real)
 			}
 		}
-		if _, err := os.Lstat(real); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+		_, err := os.Lstat(real)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return nil, fail("%w", err)
+		}
+		if real, err = canonical(real); err != nil {
 			return nil, fail("%w", err)
 		}
 		if fspath.Within(resolve(dir), []string{real}) {
@@ -58,6 +62,22 @@ func denyRead(p Policy, dir string) ([]string, error) {
 	return slices.DeleteFunc(slices.Clone(out), func(p string) bool {
 		return slices.ContainsFunc(out, func(q string) bool { return p != q && strings.HasPrefix(p, q+string(filepath.Separator)) })
 	}), nil
+}
+
+// canonical returns the path by which the system knows p, which is what the
+// sandbox compares. What does not exist keeps its name.
+func canonical(p string) (string, error) {
+	d := p
+	for d != filepath.Dir(d) {
+		if _, err := os.Lstat(d); err == nil {
+			break
+		}
+		d = filepath.Dir(d)
+	}
+	if !fspath.Exact(d) {
+		return "", fmt.Errorf("the system does not tell the real path of %s, perhaps because you may not read it", d)
+	}
+	return fspath.Canonical(p), nil
 }
 
 // parents returns the directories above paths but the root, each before

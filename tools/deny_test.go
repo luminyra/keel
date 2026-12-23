@@ -468,6 +468,45 @@ func TestDenyUnicode(t *testing.T) {
 	}
 }
 
+// So does a rule with wildcards.
+func TestDenyUnicodeWildcards(t *testing.T) {
+	for _, tc := range []struct{ rule, disk, name string }{
+		{"config*", "config.json", "con\ufb01g.json"}, {"*-config", "my-config", "my-con\ufb01g"}, {"off*/**", "office/key", "o\ufb03ce/key"},
+		{"strasse.*", "strasse.key", "stra\u00dfe.key"}, {"stra?e.*", "stra\u00dfe.key", "stra\u00dfe.key"},
+		{"\u00e9*", "e\u0301-key", "e\u0301-key"}, {"\u00e9*", "\u00e9-key", "e\u0301-key"}, {"e\u0301-*", "\u00e9-key", "\u00e9-key"}, {"?-key", "e\u0301-key", "e\u0301-key"},
+		{"\uac00*", "\u1100\u1161-key", "\uac00-key"}, {"\u00c9*", "\u00e9-key", "\u00e9-key"}, {"[.]*", ".env", ".ENV"},
+	} {
+		dir := t.TempDir()
+		p := filepath.Join(dir, tc.disk)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(denySecret), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, tc.name)); err != nil || tc.rule == "\u00c9*" && !insensitive(t, dir) {
+			continue // not the same file here
+		}
+		rules := denyRules(t, "Read("+tc.rule+")")
+		for tool, a := range map[string]args{
+			"Read": {"file_path": tc.name},
+			"Grep": {"pattern": denySecret, "output_mode": "content"},
+			"Glob": {"pattern": "**"},
+		} {
+			if text := resultText(toolCall(t, dir, rules, tool, a)); strings.Contains(text, denySecret) || tool == "Glob" && !strings.HasPrefix(text, "No files") {
+				t.Errorf("rule %q, file %q, %s %q: %s", tc.rule, tc.disk, tool, tc.name, text)
+			}
+		}
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "\u00e9t\u00e9.txt"), []byte(denySecret), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if text := resultText(toolCall(t, dir, denyRules(t, "Read(e*)"), "Grep", args{"pattern": denySecret})); !strings.Contains(text, "Found 1") {
+		t.Errorf("e* covers \u00e9: %s", text)
+	}
+}
+
 // A patch cannot rename a denied file to a readable name, and Edit, whose
 // result shows the lines around the change, refuses it.
 func TestDenyEditsThatShow(t *testing.T) {

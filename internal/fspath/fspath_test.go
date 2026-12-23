@@ -83,3 +83,67 @@ func TestIgnoresCase(t *testing.T) {
 		t.Error("two files taken for one")
 	}
 }
+
+func TestFoldForm(t *testing.T) {
+	for _, tc := range []struct {
+		a, b       string
+		form, fold bool // whether they map to one string
+	}{
+		{"\u00e9", "e\u0301", true, true},
+		{"\u00c9", "e\u0301", false, true},
+		{"\u1e69", "s\u0307\u0323", true, true}, // marks in another order
+		{"\uac01", "\u1100\u1161\u11a8", true, true},
+		{"\u212b", "\u00c5", true, true}, // the angstrom sign
+		{"stra\u00dfe", "STRASSE", false, true},
+		{"con\ufb01g", "config", false, true},
+		{"\u017fecret", "Secret", false, true},
+		{"\u03a3", "\u03c2", false, true},
+		{".ENV", ".env", false, true},
+		{"e", "\u00e9", false, false},
+		{"\xff\u00e9", "\xffe\u0301", false, false}, // not UTF-8
+	} {
+		if got := Form(tc.a) == Form(tc.b); got != tc.form {
+			t.Errorf("Form(%q) == Form(%q) is %v", tc.a, tc.b, got)
+		}
+		if got := Fold(tc.a) == Fold(tc.b); got != tc.fold {
+			t.Errorf("Fold(%q) == Fold(%q) is %v: %q %q", tc.a, tc.b, got, Fold(tc.a), Fold(tc.b))
+		}
+	}
+	if Form("\u00e9") != "\u00e9" || Form("e\u0301x") != "\u00e9x" {
+		t.Error("Form does not compose")
+	}
+}
+
+func TestIsAt(t *testing.T) {
+	dir := Canonical(t.TempDir())
+	for _, n := range []string{"a", "b"} {
+		if err := os.WriteFile(filepath.Join(dir, n), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, link := filepath.Join(dir, "a"), filepath.Join(dir, "link")
+	if err := os.Symlink("a", link); err != nil {
+		t.Skip(err)
+	}
+	if Canonical(link) != a || Canonical(filepath.Join(link, "none")) != filepath.Join(a, "none") {
+		t.Errorf("Canonical(link) = %s", Canonical(link))
+	}
+	f, err := Open(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if !IsAt(f, a) || IsAt(f, link) || IsAt(f, filepath.Join(dir, "b")) || IsAt(f, filepath.Join(dir, "none")) {
+		t.Error("IsAt of a file opened through a link")
+	}
+	// Any of a file's hard links will do.
+	if err := os.Link(a, filepath.Join(dir, "hard")); err != nil {
+		t.Skip(err)
+	}
+	if !IsAt(f, filepath.Join(dir, "hard")) || !IsAt(f, a) {
+		t.Error("IsAt of a hard link")
+	}
+	if !Within(a, []string{dir}) || Within(dir, []string{a}) || Within(a, nil) {
+		t.Error("Within")
+	}
+}

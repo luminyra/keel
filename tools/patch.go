@@ -383,33 +383,37 @@ func applyHunks(content string, hunks []hunk) (string, error) {
 // pending is the planned outcome of one file of a patch.
 type pending struct {
 	path   string
+	at     pin    // where path leads
 	before []byte // nil: did not exist
 	after  []byte // nil: removed
 	mode   os.FileMode
+	info   os.FileInfo // of the file written
 }
 
 // write puts the planned content of a file on disk.
-func (f *pending) write() error {
+func (f *pending) write() (err error) {
 	if f.after == nil {
-		if err := os.Remove(f.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := remove(f.at.link); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
 	}
 	if f.before == nil {
-		if err := os.MkdirAll(filepath.Dir(f.path), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(f.at.real), 0o755); err != nil {
 			return err
 		}
 	}
-	return writeAtomic(f.path, f.after, f.mode)
+	f.info, err = writeAtomic(f.at.real, f.after, f.mode)
+	return err
 }
 
 // undo restores the content a file had before write.
 func (f *pending) undo() error {
 	if f.before == nil {
-		return os.Remove(f.path)
+		return remove(f.at.real)
 	}
-	return writeAtomic(f.path, f.before, f.mode)
+	_, err := writeAtomic(f.at.real, f.before, f.mode)
+	return err
 }
 
 func (t *patchTool) Run(_ context.Context, call *keel.Call) (keel.Result, error) {
@@ -428,14 +432,20 @@ func (t *patchTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 		if f, ok := plan[p]; ok {
 			return f, nil
 		}
-		f := &pending{path: p, mode: 0o644}
-		b, err := os.ReadFile(p)
+		at, _ := pinned(call, p)
+		f := &pending{path: p, at: at, mode: 0o644}
+		file, info, err := open(call, p)
 		switch {
 		case err == nil:
-			f.before, f.after = b, b
-			if info, err := os.Stat(p); err == nil {
-				f.mode = info.Mode().Perm()
+			defer file.Close()
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("%s is not a regular file", p)
 			}
+			b, err := readAll(file, info)
+			if err != nil {
+				return nil, err
+			}
+			f.before, f.after, f.mode = b, b, info.Mode().Perm()
 		case errors.Is(err, os.ErrNotExist):
 		default:
 			return nil, err
@@ -536,9 +546,7 @@ func (t *patchTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 		default:
 			fmt.Fprintf(&b, "M %s\n", p)
 		}
-		if info, err := os.Stat(p); err == nil {
-			remember(call, p, info, true)
-		}
+		remember(call, p, f.info, true)
 	}
 	return keel.Result{Content: keel.Text(strings.TrimRight(b.String(), "\n")).Content, Details: PatchDetails{Files: files, Changes: changes}}, nil
 }

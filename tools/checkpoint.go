@@ -12,6 +12,7 @@ import (
 	"slices"
 
 	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/internal/fspath"
 )
 
 // Checkpoints keeps the contents of files before and after the file tools
@@ -55,7 +56,7 @@ func (c *Checkpoints) put(b []byte) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return "", fmt.Errorf("checkpoint: %w", err)
 	}
-	if err := writeAtomic(p, b, 0o600); err != nil {
+	if _, err := writeAtomic(fspath.Canonical(p), b, 0o600); err != nil {
 		return "", fmt.Errorf("checkpoint: %w", err)
 	}
 	return id, nil
@@ -148,8 +149,14 @@ func (c *Checkpoints) Restore(changes []FileChange, force bool) (RestoreReport, 
 		s.after = ch.After
 	}
 	slices.Sort(order)
+	// The content is compared and replaced at the place the path led to
+	// first.
+	at := map[string]pin{}
+	for _, p := range order {
+		at[p] = locate(p)
+	}
 	current := func(p string) (string, error) {
-		b, err := os.ReadFile(p)
+		b, err := os.ReadFile(at[p].real)
 		switch {
 		case err == nil:
 			return contentID(b), nil
@@ -182,7 +189,7 @@ func (c *Checkpoints) Restore(changes []FileChange, force bool) (RestoreReport, 
 			continue // already as it was
 		}
 		if s.before == "" {
-			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := remove(at[p].link); err != nil && !errors.Is(err, os.ErrNotExist) {
 				errs = append(errs, err)
 				continue
 			}
@@ -195,13 +202,13 @@ func (c *Checkpoints) Restore(changes []FileChange, force bool) (RestoreReport, 
 			continue
 		}
 		mode := os.FileMode(0o644)
-		if info, err := os.Stat(p); err == nil {
+		if info, err := os.Stat(at[p].real); err == nil {
 			mode = info.Mode().Perm()
-		} else if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		} else if err := os.MkdirAll(filepath.Dir(at[p].real), 0o755); err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		if err := writeAtomic(p, b, mode); err != nil {
+		if _, err := writeAtomic(at[p].real, b, mode); err != nil {
 			errs = append(errs, err)
 			continue
 		}

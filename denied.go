@@ -41,7 +41,9 @@ func (p *Policy) ReadDenied(dir string) func(path string) bool {
 // [Scoper] reports, or empty. Ask rules that cover it do not count, because
 // the call was approved.
 //
-// Paths count as for [Policy.ReadDenied]. ReadRule returns nil when no rule
+// Paths count as for [Policy.ReadDenied]. To be safe from links that change
+// between the question and the opening of the file, ask about the path
+// without links and check that it is the one opened. ReadRule returns nil when no rule
 // can apply to a file, and always outside a session. The function is not
 // safe for concurrent use.
 func (c *Call) ReadRule(searched string) func(path string) (Rule, bool) {
@@ -127,7 +129,7 @@ func (m *pathRules) compile(r Rule, dir string) []pathRule {
 	}
 	bases := []string{base}
 	if filepath.IsAbs(base) {
-		if real := m.real(filepath.Clean(base)); real != filepath.Clean(base) {
+		if real := fspath.Canonical(filepath.Clean(base)); real != filepath.Clean(base) {
 			bases = append(bases, real)
 		}
 	}
@@ -146,25 +148,28 @@ func (m *pathRules) compile(r Rule, dir string) []pathRule {
 	return out
 }
 
-// real is fspath.Real with the directories remembered, for walking trees.
-func (m *pathRules) real(p string) string {
+// real is fspath.Canonical with the directories remembered, for walking
+// trees. named is the path of the file's own name: real, unless it is a
+// symbolic link.
+func (m *pathRules) real(p string) (named, real string) {
 	dir := filepath.Dir(p)
 	if dir == p {
-		return p
+		return p, p
 	}
 	realDir, ok := m.dirs[dir]
 	if !ok {
-		realDir = m.real(dir)
+		realDir = fspath.Canonical(dir)
 		m.dirs[dir] = realDir
 	}
-	real := realDir + p[len(dir):]
+	named = realDir + p[len(dir):]
 	if strings.HasSuffix(dir, string(filepath.Separator)) || strings.HasSuffix(realDir, string(filepath.Separator)) {
-		real = filepath.Join(realDir, filepath.Base(p))
+		named = filepath.Join(realDir, filepath.Base(p))
 	}
-	if info, err := os.Lstat(real); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return fspath.Real(real, false)
+	if info, err := os.Lstat(named); err == nil && info.Mode()&os.ModeSymlink != 0 || strings.HasPrefix(p, "/.vol/") {
+		// macOS knows files by number beneath /.vol.
+		return named, fspath.Canonical(p)
 	}
-	return real
+	return named, named
 }
 
 // find returns a rule that matches one of the absolute, clean paths, or the
@@ -182,7 +187,8 @@ func (m *pathRules) find(paths ...string) (Rule, bool) {
 		if !filepath.IsAbs(p) {
 			continue
 		}
-		if real := m.real(p); real != p && m.cover(real, &found) {
+		named, real := m.real(p)
+		if named != p && m.cover(named, &found) || real != named && m.cover(real, &found) {
 			return found, true
 		}
 	}
@@ -257,12 +263,16 @@ func (r *pathRule) match(names, folded []string, ascii bool) bool {
 		if matchSeg(pat, name, i) {
 			return true
 		}
+		// The same characters written differently look the same to whoever
+		// wrote the rule, whatever the file system makes of them.
+		if matchSeg(fspath.Form(pat), fspath.Form(name), i) {
+			return true
+		}
 		dir := filepath.FromSlash(strings.Join(names[:i], "/") + "/")
 		if matchSeg(fspath.Fold(pat), fspath.Fold(name), i) {
 			return fspath.IgnoresCase(dir, name)
 		}
-		// Some file systems equate more than case, such as é written as
-		// one or two characters. Only they can tell.
+		// Only the file system knows what else it equates.
 		if fspath.ASCII(pat) && fspath.ASCII(name) || hasMeta(pat) {
 			return false
 		}

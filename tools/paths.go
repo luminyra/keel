@@ -96,34 +96,6 @@ func (r readRecord) changed(info os.FileInfo) bool {
 	return !info.ModTime().Equal(r.mod) || info.Size() != r.size
 }
 
-// writeAtomic replaces path's content with data through a temporary file
-// in the same directory, keeping mode. A symbolic link stays a link: the
-// file it leads to is replaced.
-func writeAtomic(path string, data []byte, mode os.FileMode) error {
-	if real, err := filepath.EvalSymlinks(path); err == nil {
-		path = real
-	}
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".keel-*")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	defer os.Remove(name)
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(mode); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(name, path)
-}
-
 // scopeOf returns the permission scope of a tool touching one path.
 func scopeOf(o Options, call *keel.Call, p string) (keel.Scope, error) {
 	abs, err := o.resolve(call, p)
@@ -134,43 +106,54 @@ func scopeOf(o Options, call *keel.Call, p string) (keel.Scope, error) {
 }
 
 // withReal returns abs and, when symbolic links lead elsewhere, the path
-// they lead to, so that permission rules and the working directory check
+// they lead to, and that of the last link if others lead to it, so that permission rules and the working directory check
 // see where the file really is. A real path inside the working directory
 // is given beneath the directory as named, so that links the directory
-// itself is reached through do not matter.
+// itself is reached through do not matter. It pins abs for the call.
 func withReal(call *keel.Call, abs string) []string {
-	real := realPath(abs)
-	if call != nil && call.Dir != "" {
-		if rel, err := filepath.Rel(realPath(call.Dir), real); err == nil && filepath.IsLocal(rel) {
-			real = filepath.Join(call.Dir, rel)
-		}
+	at := locate(abs)
+	if call != nil && call.State != nil {
+		call.State.Store(pinKey{call.ID, abs}, at)
 	}
-	if real == abs {
-		return []string{abs}
-	}
-	return []string{abs, real}
+	return scoped(call, abs, at)
 }
 
-// realPath resolves the symbolic links in an absolute path. Links directly
-// beneath the root, such as /tmp on macOS, are kept: the system made them,
-// and rules name their paths.
-func realPath(p string) string { return fspath.Real(p, true) }
+func scoped(call *keel.Call, abs string, at pin) []string {
+	paths := []string{abs}
+	dir := filepath.Dir(abs)
+	link := filepath.Join(familiar(dir, filepath.Dir(at.link)), filepath.Base(abs))
+	for _, x := range [][2]string{{at.real, familiar(abs, at.real)}, {at.link, link}} {
+		p, shown := x[0], x[1]
+		if call != nil && call.Dir != "" {
+			if rel, err := filepath.Rel(fspath.Canonical(call.Dir), p); err == nil && filepath.IsLocal(rel) {
+				shown = filepath.Join(call.Dir, rel)
+			}
+		}
+		if !slices.Contains(paths, shown) {
+			paths = append(paths, shown)
+		}
+	}
+	return paths
+}
+
+// familiar returns the path real, to which p leads, without resolving links
+// directly beneath the root that p has, such as /tmp on macOS: the system
+// made them, and rules name their paths.
+func familiar(p, real string) string {
+	if r := fspath.Real(p, true); fspath.Real(r, false) == real {
+		return r
+	}
+	return real
+}
 
 // refuseUnreadable fails for a tool that would show the content of the file
 // at p, or move it where it can be read, although a rule denies reading it.
 func refuseUnreadable(o Options, call *keel.Call, p string) error {
-	rule := call.ReadRule("")
-	if rule == nil {
-		return nil
-	}
 	abs, err := o.resolve(call, p)
 	if err != nil {
 		return err
 	}
-	if r, _ := rule(abs); r.Effect == keel.Deny {
-		return fmt.Errorf("the permission rules deny reading %s", abs)
-	}
-	return nil
+	return readable(call, abs)
 }
 
 // readFilter tells which files a search may read.
@@ -178,6 +161,9 @@ type readFilter struct {
 	rule func(string) (keel.Rule, bool)
 	// named holds files the call names, which were approved with it.
 	named []string
+	// linked reports that the root was named by a path with links beyond
+	// those to the working directory, for which other rules may hold.
+	linked bool
 	// asked counts the files left out because rules ask first.
 	asked int
 	rules []string
@@ -185,25 +171,46 @@ type readFilter struct {
 
 // newReadFilter returns the filter for a search of root.
 func newReadFilter(call *keel.Call, root string, named []string) *readFilter {
-	return &readFilter{rule: call.ReadRule(root), named: named}
+	at, _ := pinned(call, root)
+	f := &readFilter{rule: call.ReadRule(root), named: named}
+	f.linked = f.rule != nil && (len(named) > 0 || len(scoped(call, root, at)) > 1)
+	return f
 }
 
-// skip reports whether the search must leave out the file at abs.
-func (f *readFilter) skip(abs string) bool {
+// skip reports whether the search must leave out the file at one of the
+// paths, the first being the one to show.
+func (f *readFilter) skip(paths ...string) bool {
 	if f.rule == nil {
 		return false
 	}
-	r, ok := f.rule(abs)
-	if !ok || r.Effect == keel.Ask && slices.Contains(f.named, abs) {
-		return false
-	}
-	if r.Effect == keel.Ask {
-		f.asked++
-		if s := r.String(); !slices.Contains(f.rules, s) {
-			f.rules = append(f.rules, s)
+	var asks keel.Rule
+	for _, p := range paths {
+		switch r, _ := f.rule(p); {
+		case r.Effect == keel.Deny:
+			return true
+		case r.Effect == keel.Ask && !slices.Contains(f.named, paths[0]):
+			asks = r
 		}
 	}
+	if asks.Effect == "" {
+		return false
+	}
+	f.asked++
+	if s := asks.String(); !slices.Contains(f.rules, s) {
+		f.rules = append(f.rules, s)
+	}
 	return true
+}
+
+// skipFile is skip for a file of a tree.
+func (f *readFilter) skipFile(t *treeFile) bool {
+	if f.rule == nil {
+		return false
+	}
+	if f.linked {
+		return f.skip(t.path, t.real)
+	}
+	return f.skip(t.real)
 }
 
 // note tells the model about files left out because of ask rules. Denied

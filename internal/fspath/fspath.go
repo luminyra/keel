@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"unicode"
+	"syscall"
 	"unicode/utf8"
 )
 
@@ -84,30 +84,57 @@ func Within(p string, roots []string) bool {
 	return false
 }
 
-// Fold maps the spellings of s that differ only in case to one string.
-func Fold(s string) string {
-	for i := range len(s) {
-		if c := s[i]; c >= utf8.RuneSelf || 'A' <= c && c <= 'Z' {
-			return strings.Map(foldRune, s)
-		}
+// Canonical returns the path by which the system knows the file at an
+// absolute path p: [Real] and, on macOS, without the other aliases it has
+// for paths, such as /System/Volumes/Data, and with names spelled as on
+// disk. What does not exist, or may not be read, keeps its name.
+func Canonical(p string) string {
+	real := Real(p, false)
+	if !aliases {
+		return real
 	}
-	return s
+	return canonical(real)
 }
 
-// foldRune returns the lower-case ASCII letter among the runes that are
-// equal to r but for case, or else the smallest of them.
-func foldRune(r rune) rune {
-	if r < utf8.RuneSelf {
-		return unicode.ToLower(r)
+func canonical(p string) string {
+	if c, ok := existing(p); ok {
+		return c
 	}
-	least := r
-	for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
-		least = min(least, f)
+	dir := filepath.Dir(p)
+	if dir == p {
+		return p
 	}
-	if least < utf8.RuneSelf {
-		return unicode.ToLower(least)
+	return filepath.Join(canonical(dir), filepath.Base(p))
+}
+
+// Exact reports whether the system itself can tell where a file is.
+func Exact(p string) bool {
+	_, ok := existing(p)
+	return ok || !aliases
+}
+
+// Open opens a file for reading without waiting, as a FIFO would make it.
+// Reading from a regular file is as with [os.Open].
+func Open(p string) (*os.File, error) { return os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0) }
+
+// IsAt reports whether the open file f is the one that [Canonical] returned
+// path for. It is not when a symbolic link on the way was changed since.
+func IsAt(f *os.File, path string) bool {
+	p, known := FilePath(f)
+	if known && p == path {
+		return true
 	}
-	return least
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	at, err := os.Lstat(path)
+	if err != nil || !os.SameFile(info, at) {
+		return false
+	}
+	// The system may give another of a file's hard links, and Canonical
+	// keeps the spelling it was given in directories that ignore case.
+	return !known || linked(info) || Fold(p) == Fold(path)
 }
 
 // IgnoresCase reports whether the directory dir looks up name without

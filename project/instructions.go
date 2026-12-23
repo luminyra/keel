@@ -3,6 +3,7 @@ package project
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -207,16 +208,32 @@ func (c *collector) add(p, by string, free bool, depth int) error {
 	if err != nil {
 		return nil
 	}
-	key := fspath.Real(abs, false)
+	// What is checked is the file that was opened, whatever becomes of the
+	// links that lead to it.
+	f, err := fspath.Open(abs)
+	if err != nil {
+		if _, ok := errors.AsType[*fs.PathError](err); ok { // missing or not readable
+			return nil
+		}
+		return err
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return nil // a directory or similar: not an instruction file
+	}
+	key := fspath.Canonical(abs)
+	if !fspath.IsAt(f, key) {
+		return fmt.Errorf("%s changed while it was read", abs)
+	}
 	if c.seen[key] {
 		return nil
 	}
-	if c.skip != nil && isFile(abs) && c.skip(abs) {
+	if c.skip != nil && (c.skip(abs) || c.skip(key)) {
 		c.seen[key] = true
 		return nil
 	}
 	if !free && !fspath.Within(key, c.root) && !fspath.Within(key, c.allowed) {
-		if isFile(abs) && c.refused != nil && !c.told[key] {
+		if c.refused != nil && !c.told[key] {
 			c.told[key] = true
 			c.refused(abs, by)
 		}
@@ -224,14 +241,8 @@ func (c *collector) add(p, by string, free bool, depth int) error {
 	}
 	// Whatever is in the project is not the user's own, by either path.
 	free = free && !fspath.Within(abs, c.root) && !fspath.Within(key, c.root)
-	data, err := os.ReadFile(abs)
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
-		return nil
-	}
+	data, err := io.ReadAll(f)
 	if err != nil {
-		if _, ok := errors.AsType[*fs.PathError](err); ok { // a directory or similar: not an instruction file
-			return nil
-		}
 		return err
 	}
 	c.seen[key] = true

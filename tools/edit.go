@@ -93,22 +93,27 @@ func (t *editTool) Run(_ context.Context, call *keel.Call) (keel.Result, error) 
 	if err != nil {
 		return keel.Result{}, err
 	}
-	info, err := os.Stat(p)
+	f, info, err := open(call, p)
 	if errors.Is(err, os.ErrNotExist) {
 		return keel.Result{}, fmt.Errorf("file does not exist: %s", p)
 	}
 	if err != nil {
 		return keel.Result{}, err
 	}
+	defer f.Close()
 	if info.IsDir() {
 		return keel.Result{}, fmt.Errorf("%s is a directory", p)
 	}
+	if !info.Mode().IsRegular() {
+		return keel.Result{}, fmt.Errorf("%s is not a regular file (%s)", p, info.Mode().Type())
+	}
+	at, _ := pinned(call, p)
 	rec, tracked, ok := recall(call, p)
 	if !ok {
 		return keel.Result{}, fmt.Errorf("%s has not been read in this session. Read it first, then edit it", p)
 	}
 	stale := tracked && rec.changed(info)
-	raw, err := os.ReadFile(p)
+	raw, err := readAll(f, info)
 	if err != nil {
 		return keel.Result{}, err
 	}
@@ -147,12 +152,10 @@ func (t *editTool) Run(_ context.Context, call *keel.Call) (keel.Result, error) 
 	if err != nil {
 		return keel.Result{}, err
 	}
-	if err := writeAtomic(p, []byte(out), info.Mode().Perm()); err != nil {
+	if info, err = writeAtomic(at.real, []byte(out), info.Mode().Perm()); err != nil {
 		return keel.Result{}, err
 	}
-	if info, err := os.Stat(p); err == nil {
-		remember(call, p, info, true)
-	}
+	remember(call, p, info, true)
 	var b strings.Builder
 	fmt.Fprintf(&b, "Edited %s: %d replacement", p, n)
 	if n != 1 {

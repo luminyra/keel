@@ -6,6 +6,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/luminyra/keel/internal/fspath"
 )
 
 // ignoreRule is one pattern of a .gitignore file.
@@ -87,7 +89,7 @@ func (ig *ignorer) load(dir string) {
 	if !ok {
 		return
 	}
-	f, err := os.Open(filepath.Join(dir, ".gitignore"))
+	f, err := fspath.Open(filepath.Join(dir, ".gitignore"))
 	if err != nil {
 		return
 	}

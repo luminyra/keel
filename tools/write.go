@@ -74,18 +74,24 @@ func (t *writeTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 	if err != nil {
 		return keel.Result{}, err
 	}
+	at, _ := pinned(call, p)
 	mode := os.FileMode(0o644)
-	info, err := os.Stat(p)
+	f, info, err := open(call, p)
 	created := errors.Is(err, os.ErrNotExist)
+	if err == nil {
+		defer f.Close()
+	}
 	switch {
 	case created:
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(at.real), 0o755); err != nil {
 			return keel.Result{}, err
 		}
 	case err != nil:
 		return keel.Result{}, err
 	case info.IsDir():
 		return keel.Result{}, fmt.Errorf("%s is a directory", p)
+	case !info.Mode().IsRegular():
+		return keel.Result{}, fmt.Errorf("%s is not a regular file (%s)", p, info.Mode().Type())
 	default:
 		rec, tracked, ok := recall(call, p)
 		if !ok {
@@ -98,7 +104,7 @@ func (t *writeTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 	}
 	var before []byte
 	if !created && t.o.Checkpoints != nil {
-		if before, err = os.ReadFile(p); err != nil {
+		if before, err = readAll(f, info); err != nil {
 			return keel.Result{}, err
 		}
 	}
@@ -106,12 +112,10 @@ func (t *writeTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 	if err != nil {
 		return keel.Result{}, err
 	}
-	if err := writeAtomic(p, []byte(a.Content), mode); err != nil {
+	if info, err = writeAtomic(at.real, []byte(a.Content), mode); err != nil {
 		return keel.Result{}, err
 	}
-	if info, err := os.Stat(p); err == nil {
-		remember(call, p, info, true)
-	}
+	remember(call, p, info, true)
 	verb := "Updated"
 	if created {
 		verb = "Created"

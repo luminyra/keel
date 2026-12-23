@@ -126,18 +126,21 @@ func (t *readTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 		// A FIFO or device could block forever or never end.
 		return keel.Result{}, fmt.Errorf("%s is not a regular file (%s)", p, info.Mode().Type())
 	}
-	ext := strings.ToLower(filepath.Ext(p))
-	if mime, ok := imageTypes[ext]; ok {
-		return t.image(call, p, info, mime)
-	}
-	if binaryExts[ext] {
-		return keel.Result{}, fmt.Errorf("%s is a binary file (%s) and cannot be read as text", p, ext)
-	}
-	f, err := os.Open(p)
+	f, info, err := open(call, p)
 	if err != nil {
 		return keel.Result{}, err
 	}
 	defer f.Close()
+	if !info.Mode().IsRegular() {
+		return keel.Result{}, fmt.Errorf("%s is not a regular file (%s)", p, info.Mode().Type())
+	}
+	ext := strings.ToLower(filepath.Ext(p))
+	if mime, ok := imageTypes[ext]; ok {
+		return t.image(call, p, f, info, mime)
+	}
+	if binaryExts[ext] {
+		return keel.Result{}, fmt.Errorf("%s is a binary file (%s) and cannot be read as text", p, ext)
+	}
 	r := bufio.NewReaderSize(f, 64<<10)
 	if head, _ := r.Peek(8000); bytes.IndexByte(head, 0) >= 0 {
 		return keel.Result{}, fmt.Errorf("%s looks like a binary file and cannot be read as text", p)
@@ -203,11 +206,11 @@ func (t *readTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	return keel.Result{Content: []loom.Part{loom.Text(out.String())}, Details: details}, nil
 }
 
-func (t *readTool) image(call *keel.Call, p string, info os.FileInfo, mime string) (keel.Result, error) {
+func (t *readTool) image(call *keel.Call, p string, f *os.File, info os.FileInfo, mime string) (keel.Result, error) {
 	if info.Size() > maxImageBytes {
 		return keel.Result{}, fmt.Errorf("the image %s is %d bytes, more than the %d bytes Read returns", p, info.Size(), maxImageBytes)
 	}
-	data, err := os.ReadFile(p)
+	data, err := readAll(f, info)
 	if err != nil {
 		return keel.Result{}, err
 	}

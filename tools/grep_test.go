@@ -84,12 +84,12 @@ func TestGrepSkips(t *testing.T) {
 	if err := f.Truncate(maxGrepFileBytes + 1); err != nil {
 		t.Fatal(err)
 	}
-	f.Close()
-	if _, ok := readText(big); ok {
+	if _, ok := readText(f); ok {
 		t.Fatal("big file read")
 	}
-	if _, ok := readText(filepath.Join(dir, "missing")); ok {
-		t.Fatal("missing file read")
+	f.Close()
+	if _, ok := readText(f); ok {
+		t.Fatal("closed file read")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
