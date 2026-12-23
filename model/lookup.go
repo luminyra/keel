@@ -23,6 +23,7 @@ var known = []struct {
 	{"gemini-", keel.ModelInfo{Window: 1_048_576, MaxOutput: 65_536, Images: true}},
 	{"deepseek-", keel.ModelInfo{Window: 128_000, MaxOutput: 8_192}},
 	{"kimi-", keel.ModelInfo{Window: 256_000, MaxOutput: 16_384}},
+	{"kimi-k3", keel.ModelInfo{Window: 1_048_576, MaxOutput: 131_072, Images: true}},
 	{"moonshot-", keel.ModelInfo{Window: 128_000, MaxOutput: 16_384}},
 	{"qwen", keel.ModelInfo{Window: 131_072, MaxOutput: 16_384}},
 	{"glm-", keel.ModelInfo{Window: 200_000, MaxOutput: 16_384}},

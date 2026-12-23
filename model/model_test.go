@@ -595,6 +595,9 @@ func TestLookup(t *testing.T) {
 		{"GPT-5.1", 400_000, true, true},
 		{"gemini-3-pro", 1_048_576, true, true},
 		{"deepseek-chat", 128_000, false, true},
+		{"kimi-k3", 1_048_576, true, true},
+		{"kimi-k3.1-pro", 1_048_576, true, true},
+		{"kimi-k2.6", 256_000, false, true},
 		{"llama-9", 0, false, false},
 	}
 	for _, tt := range tests {
