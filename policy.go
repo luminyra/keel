@@ -352,7 +352,7 @@ func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdic
 	if len(sc.Aliases) > 0 {
 		known := sc
 		known.Paths = sc.all()
-		if strict := p.decide(spec, call, sc, known, rules); v.effect == Allow || strict.effect == Deny && v.effect != Deny {
+		if strict := p.decide(spec, call, sc, known, rules); v.effect == Allow || strict.effect == Deny {
 			v = strict
 		}
 	}
