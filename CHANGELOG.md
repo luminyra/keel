@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-23
+
+Released as `v0.5.0`.
+
 ### Added
 
 - `sqlstore.Store.CreateTables` creates the tables and indexes that do not exist, in the transaction in its context if there is one, for programs that do not add `Schema` to their migrations.
@@ -33,7 +37,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Behavior change:** Edit, Write and apply_patch refuse to change files that the sandbox's `deny_read` lists. In a program, set `tools.Options.Sandbox`.
 - **Behavior change:** `ParseRule` fails for patterns of the file tools and WebFetch that have braces, commas, quotes or spaces around them, `!`, unclosed brackets or no `domain:`, and says what to write. Most such rules matched nothing, so a deny rule like `Read({.env,x})` protected nothing. **Rules for names that really have commas or braces did work and must be changed:** `Read(a,b.txt)` is now `Read(a\,b.txt)`, and `Edit(app/{id}/**)` is `Edit(app/\{id\}/**)`. The error says what to write. `keel` does not start with such a rule. It warns about rules that name no tool, such as `read(.env)`.
 - **Behavior change:** deny and ask rules ignore case where the file system does. A rule such as `Read(Makefile)` now also covers `makefile` on a Mac.
-- `sqlstore` requires the cask release after v0.7.0, for `cask.SplitName`.
+- `sqlstore` requires cask v0.8.0, for `cask.SplitName`.
 - `sqlstore.Store.List` returns the 1,000 most recently updated sessions instead of all of them, and reads them with their titles in one query instead of one query per session.
 - The sandbox's network proxy keeps connections for plain HTTP requests instead of dialing for each one. HTTPS goes through tunnels and is not affected.
 
@@ -51,7 +55,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Grep and Glob search a directory that is a symbolic link. They found nothing in it, also when it was the working directory.
 - `keel` picks a default model, `kimi-k3.1-pro`, when `MOONSHOT_API_KEY` is the only key set. It said that no model was configured.
 - `keel` honors `"continue": false` and `stopReason` in the output of command hooks, as Claude Code does. They were read and ignored, so the run went on. A `pre_tool_use` or `post_tool_use` hook ends the run, `user_prompt_submit` rejects the prompt, and `stop` lets the run finish whatever other stop hooks want.
-
 - Grep and Glob say so when directories were left out because the system allows no more open files, as in trees of a thousand levels. Glob lists files whose path is too long to look up; it left them out without a word.
 - `ParseRule` no longer suggests a rule that it rejects itself, as for `Read(a{b)`, or one that covers every call of the tool, as for `Read(.env,)`.
 
@@ -65,7 +68,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Read` deny rules could be passed by: Grep on the file or a directory above it; Glob, for names; another case, such as `.ENV`, or another Unicode form of the name, on file systems that take them for the same file; `/private/tmp/…` for a file beneath `/tmp` on macOS, and the like, when the working directory or the rule was reached through a symbolic link; links whose target has `..` after another link; `*** Move to:` in apply_patch; `@path` imports in instruction files and skills, whose text went into the system prompt. Edit, Write and apply_patch rules had the same gaps with case and links.
 - A command in the background could turn a symbolic link elsewhere between the check of the permission rules and the use of the file. Read and Grep then returned the content of denied files, or of files outside the project that need approval, and Edit, Write and apply_patch changed or deleted them. The file tools now go to where the path led when it was checked and follow no link on the way, also when they create directories. Instruction files and skills are read the same way.
 - Behind a proxy, WebFetch let internal addresses through that were written in other characters, such as `https://１２７.０.０.１/`: it checked the host as written, and the proxy got `127.0.0.1`.
-- WebFetch refuses `::ffff:0:a.b.c.d`, an IPv4 address in translated form, when the IPv4 address is internal (needs the trans release after v0.7.1).
+- WebFetch refuses `::ffff:0:a.b.c.d`, an IPv4 address in translated form, when the IPv4 address is internal (with trans v0.8.0).
 - `allow_internal` rejects entries that had no effect, such as `127.1` or `localhost,foo`, and networks with bits beyond their prefix, such as `127.0.0.1/8`, which allowed more than they seem to.
 - apply_patch told whether a line was in a file that `Read` rules deny, by applying or not finding it, and Write that the file existed. While keel wrote a file of `deny_read`, a command in the background could read the temporary copy, and on Linux the new file.
 - On macOS, rules did not see a file named by one of the system's other paths, such as `/System/Volumes/Data/…`, `/.nofollow/…` or `/.vol/…`, or by a link to one, and `deny_read` entries written that way had no effect. An entry whose real path the system does not tell is now an error.
