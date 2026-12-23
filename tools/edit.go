@@ -75,11 +75,7 @@ func (t *editTool) Scope(call *keel.Call) (keel.Scope, error) {
 	if err := call.Decode(&a); err != nil {
 		return keel.Scope{}, err
 	}
-	// The result shows the lines around the change.
-	if err := refuseUnreadable(t.o, call, a.FilePath); err != nil {
-		return keel.Scope{}, err
-	}
-	return scopeOf(t.o, call, a.FilePath)
+	return scopeOfEdit(t.o, call, a.FilePath, false)
 }
 
 const bom = "\uFEFF"
@@ -91,6 +87,9 @@ func (t *editTool) Run(_ context.Context, call *keel.Call) (keel.Result, error) 
 	}
 	p, err := t.o.resolve(call, a.FilePath)
 	if err != nil {
+		return keel.Result{}, err
+	}
+	if err := refuseEdit(t.o, call, p, false); err != nil {
 		return keel.Result{}, err
 	}
 	f, info, err := open(call, p)

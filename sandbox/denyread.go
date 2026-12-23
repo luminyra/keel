@@ -64,6 +64,32 @@ func denyRead(p Policy, dir string) ([]string, error) {
 	}), nil
 }
 
+// Hides reports whether DenyRead covers the file at the absolute path, for
+// programs that change files themselves while commands may be running in
+// the sandbox. dir is the directory the entries are relative to. It fails
+// as [Command] would.
+func (p Policy) Hides(dir, path string) (bool, error) {
+	if len(p.DenyRead) == 0 {
+		return false, nil
+	}
+	hidden, err := denyRead(p, dir)
+	if err != nil {
+		return false, err
+	}
+	path = fspath.Canonical(path)
+	sep := string(filepath.Separator)
+	for _, h := range hidden {
+		if strings.HasPrefix(path+sep, h+sep) || fspath.Within(path, []string{h}) {
+			return true, nil
+		}
+		// What does not exist yet may be created in another case.
+		if _, err := os.Lstat(h); err != nil && strings.HasPrefix(fspath.Fold(path)+sep, fspath.Fold(h)+sep) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // canonical returns the path by which the system knows p, which is what the
 // sandbox compares. What does not exist keeps its name.
 func canonical(p string) (string, error) {

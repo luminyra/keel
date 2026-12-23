@@ -223,7 +223,7 @@ A deny rule for `Read` with a path covers everything that reads files without a 
 
 - Grep and Glob leave out the files it denies, without saying so, and return the rest. A call that names a denied file or directory is denied. The same holds for every other read-only tool whose `Scoper` reports paths; a tool of yours that walks directories asks `Call.ReadRule` about each file.
 - The file that is read or changed is the one the rules were checked for: the tools compare the path of the opened file with it, so a command in the background cannot swap a symbolic link in between. The call then fails and can be tried again.
-- Edit, whose result shows the lines around a change, and `*** Move to:` in apply_patch refuse files that must not be read. To forbid all changes to a file, deny `Edit`, `Write` and `apply_patch` too.
+- Edit, Write and apply_patch do not change, replace, move or delete a file that must not be read, as their results and errors would tell what is in it. They can still create one; to forbid that too, deny `Edit`, `Write` and `apply_patch`.
 - The command `keel` leaves denied files out of the system prompt: instruction files, what they import with `@path`, and skills. With the library, pass `Policy.ReadDenied` to `project.InstructionOptions.Skip`.
 - Subagents have the same rules.
 
@@ -362,6 +362,9 @@ The system enforces the list, whatever program reads the file and however the pa
 - keel fails rather than run a command with an entry it cannot enforce: without a sandbox or in `full-access` mode, for a path that covers the working directory, or one that goes through a symbolic link the command could replace. The error names the path to list instead.
 - A path that does not exist when the command starts cannot be created on macOS. On Linux it is not covered until the next command, so a file that something else creates meanwhile can be read by a command already running in the background.
 - On Linux, each directory between the workspace and a denied file is a mount point during the command, so programs cannot rename or hard-link files into or out of it (`mv` copies instead), and processes a command leaves behind end with it.
+- keel's own Edit, Write and apply_patch refuse to change the listed files, as commands could read the copy they write. In a program, pass the policy as `Sandbox` in `tools.Options` as well.
+- On Linux, **a listed file that another program replaces is no longer covered** for commands that are already running: most editors, `git checkout` and `sed -i` write a new file and rename it over the old one, and the same goes for a directory that is moved away and made again. The cover returns with the next command. Stop background commands before you edit a listed file. macOS is not affected.
+- On Linux, a listed file is a device like `/dev/null` to commands. If git tracks it, `git status` in the sandbox shows it as modified, and `git diff` fails with `unsupported file type`; leave it out with `git diff -- . ':!.env'`. Outside the sandbox and on macOS, both work as usual.
 - Copies elsewhere are not covered: an existing hard link, or a file that was committed and is in `.git`.
 - `dangerously_disable_sandbox` runs a command without the list, after a person approved it. `strict = true` rules that out. MCP servers and hooks run outside the sandbox.
 

@@ -220,8 +220,12 @@ func (a *app) policy() (keel.Policy, error) {
 // localTools returns the file, todo, shell and web tools for a model that
 // speaks dialect.
 func (a *app) localTools(dialect string) ([]keel.Tool, error) {
+	bash, err := a.bashOptions()
+	if err != nil {
+		return nil, err
+	}
 	a.checkpoints = tools.NewCheckpoints(filepath.Join(a.keelHome, "checkpoints"))
-	files := tools.Options{Dir: a.dir, Checkpoints: a.checkpoints}
+	files := tools.Options{Dir: a.dir, Checkpoints: a.checkpoints, Sandbox: bash.Sandbox}
 	ts := tools.Files(files)
 	// GPT models are trained on apply_patch.
 	patch := dialect == "openai" || dialect == "responses"
@@ -232,10 +236,6 @@ func (a *app) localTools(dialect string) ([]keel.Tool, error) {
 		ts = append(ts, tools.ApplyPatch(files))
 	}
 	ts = append(ts, tools.TodoWrite())
-	bash, err := a.bashOptions()
-	if err != nil {
-		return nil, err
-	}
 	ts = append(ts, tools.Shell(bash)...)
 	a.closers = append(a.closers, func() error { tools.StopBackgroundShells(); return nil })
 	web := tools.WebOptions{AllowInternal: slices.Concat(a.cfg.Web.AllowInternal, a.opts.allowInternal)}

@@ -62,7 +62,7 @@ func (t *writeTool) Scope(call *keel.Call) (keel.Scope, error) {
 	if err := call.Decode(&a); err != nil {
 		return keel.Scope{}, err
 	}
-	return scopeOf(t.o, call, a.FilePath)
+	return scopeOfEdit(t.o, call, a.FilePath, true)
 }
 
 func (t *writeTool) Run(_ context.Context, call *keel.Call) (keel.Result, error) {
@@ -72,6 +72,9 @@ func (t *writeTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 	}
 	p, err := t.o.resolve(call, a.FilePath)
 	if err != nil {
+		return keel.Result{}, err
+	}
+	if err := refuseEdit(t.o, call, p, true); err != nil {
 		return keel.Result{}, err
 	}
 	at, _ := pinned(call, p)

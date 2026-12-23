@@ -130,16 +130,11 @@ func (t *patchTool) Scope(call *keel.Call) (keel.Scope, error) {
 	}
 	var sc keel.Scope
 	for _, op := range ops {
-		if op.moveTo != "" {
-			if err := refuseUnreadable(t.o, call, op.path); err != nil {
-				return keel.Scope{}, err
-			}
-		}
-		for _, p := range []string{op.path, op.moveTo} {
+		for i, p := range []string{op.path, op.moveTo} {
 			if p == "" {
 				continue
 			}
-			one, err := scopeOf(t.o, call, p)
+			one, err := scopeOfEdit(t.o, call, p, i == 1 || op.kind == PatchAdd)
 			if err != nil {
 				return keel.Scope{}, err
 			}
@@ -428,9 +423,12 @@ func (t *patchTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 	// Plan every file before writing any.
 	plan := map[string]*pending{}
 	var order []string
-	state := func(p string) (*pending, error) {
+	state := func(p string, create bool) (*pending, error) {
 		if f, ok := plan[p]; ok {
 			return f, nil
+		}
+		if err := refuseEdit(t.o, call, p, create); err != nil {
+			return nil, err
 		}
 		at, _ := pinned(call, p)
 		f := &pending{path: p, at: at, mode: 0o644}
@@ -460,7 +458,7 @@ func (t *patchTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 		if err != nil {
 			return keel.Result{}, err
 		}
-		f, err := state(p)
+		f, err := state(p, op.kind == PatchAdd)
 		if err != nil {
 			return keel.Result{}, err
 		}
@@ -496,7 +494,7 @@ func (t *patchTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 			if err != nil {
 				return keel.Result{}, err
 			}
-			g, err := state(dst)
+			g, err := state(dst, true)
 			if err != nil {
 				return keel.Result{}, err
 			}

@@ -12,6 +12,7 @@ import (
 	"github.com/luminyra/keel"
 	"github.com/luminyra/keel/keeltest"
 	"github.com/luminyra/keel/project"
+	"github.com/luminyra/keel/sandbox"
 	"github.com/luminyra/keel/tools"
 	"github.com/luminyra/loom"
 )
@@ -507,19 +508,103 @@ func TestDenyUnicodeWildcards(t *testing.T) {
 	}
 }
 
-// A patch cannot rename a denied file to a readable name, and Edit, whose
-// result shows the lines around the change, refuses it.
-func TestDenyEditsThatShow(t *testing.T) {
-	dir := denyTree(t)
-	rules := denyRules(t, "Read(secrets/**)")
-	patch := "*** Begin Patch\n*** Update File: secrets/key.txt\n*** Move to: open.txt\n*** End Patch"
-	r := toolCall(t, dir, rules, "apply_patch", args{"input": patch})
-	if _, err := os.Stat(filepath.Join(dir, "open.txt")); err == nil || !r.IsError {
-		t.Errorf("moved: %s", resultText(r))
+// Nothing changes, replaces, moves or deletes a file that must not be read,
+// or tells what is in it. New files can be created.
+func TestDenyEdits(t *testing.T) {
+	patch := func(s string) args { return args{"input": "*** Begin Patch\n" + s + "\n*** End Patch"} }
+	update := func(p, line string) args { return patch("*** Update File: " + p + "\n@@\n " + line + "\n+x") }
+	for _, tc := range []struct {
+		tool string
+		args func(p string) args
+	}{
+		{"Edit", func(p string) args { return args{"file_path": p, "old_string": "TOP", "new_string": "x"} }},
+		{"Edit", func(p string) args { return args{"file_path": p, "old_string": "guess", "new_string": "x"} }},
+		{"Write", func(p string) args { return args{"file_path": p, "content": "x"} }},
+		{"apply_patch", func(p string) args { return update(p, denySecret) }},
+		{"apply_patch", func(p string) args { return update(p, "guess") }},
+		{"apply_patch", func(p string) args {
+			return patch("*** Update File: " + p + "\n@@\n " + denySecret)
+		}},
+		{"apply_patch", func(p string) args { return patch("*** Update File: " + p + "\n@@\n+x") }},
+		{"apply_patch", func(p string) args { return patch("*** Update File: " + p + "\n*** Move to: open.txt") }},
+		{"apply_patch", func(p string) args { return patch("*** Delete File: " + p) }},
+		{"apply_patch", func(p string) args { return patch("*** Add File: " + p + "\n+x") }},
+		{"apply_patch", func(p string) args { return patch("*** Update File: ok.txt\n*** Move to: " + p) }},
+	} {
+		for _, p := range []string{".env", "env-link", "secrets/key.txt", "dir-link/key.txt", ".ENV"} {
+			dir := denyTree(t)
+			if p == ".ENV" && !insensitive(t, dir) {
+				continue
+			}
+			r := toolCall(t, dir, denyRules(t, "Read(.env)", "Read(secrets)"), tc.tool, tc.args(p))
+			if text := resultText(r); !r.IsError || !strings.Contains(text, "the permission rules deny reading "+dir) || strings.Contains(text, "find") || strings.Contains(text, denySecret) {
+				t.Errorf("%s %v: %s", tc.tool, tc.args(p), text)
+			}
+			for _, f := range []string{".env", "secrets/key.txt"} {
+				if b, err := os.ReadFile(filepath.Join(dir, f)); err != nil || string(b) != denySecret {
+					t.Errorf("%s %v: %s is now %q, %v", tc.tool, tc.args(p), f, b, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(dir, "open.txt")); err == nil {
+				t.Errorf("%s %v moved the file", tc.tool, tc.args(p))
+			}
+		}
 	}
-	r = toolCall(t, dir, rules, "Edit", args{"file_path": "secrets/key.txt", "old_string": "TOP", "new_string": "x"})
-	if text := resultText(r); !r.IsError || !strings.Contains(text, "permission rules") {
-		t.Errorf("Edit: %s", text)
+	// Whether a file exists is not told either, except by creating it.
+	dir := denyTree(t)
+	rules := denyRules(t, "Read(.env)", "Read(secrets)")
+	for tool, a := range map[string]args{
+		"Edit": {"file_path": "secrets/none", "old_string": "a", "new_string": "b"}, "apply_patch": patch("*** Delete File: secrets/none"),
+	} {
+		if text := resultText(toolCall(t, dir, rules, tool, a)); !strings.Contains(text, "the permission rules deny reading") {
+			t.Errorf("%s of a missing file: %s", tool, text)
+		}
+	}
+	for tool, a := range map[string]args{
+		"Write": {"file_path": "secrets/new1", "content": "x"}, "apply_patch": patch("*** Add File: secrets/new2\n+x"),
+	} {
+		if r := toolCall(t, dir, rules, tool, a); r.IsError {
+			t.Errorf("%s of a new file: %s", tool, resultText(r))
+		}
+	}
+}
+
+// The file tools leave alone what the sandbox hides from commands: a file
+// that is replaced loses its cover on Linux, and its temporary copy has none.
+func TestDenyReadEdits(t *testing.T) {
+	dir := denyTree(t)
+	o := tools.Options{Dir: dir, Sandbox: &sandbox.Policy{Mode: sandbox.WorkspaceWrite, DenyRead: []string{".env", "secrets", "none/x"}}}
+	patch := func(s string) string { return "*** Begin Patch\n" + s + "\n*** End Patch" }
+	for _, tc := range []struct {
+		tool keel.Tool
+		args args
+		want bool // refused
+	}{
+		{tools.Edit(o), args{"file_path": ".env", "old_string": "TOP", "new_string": "x"}, true},
+		{tools.Edit(o), args{"file_path": "dir-link/key.txt", "old_string": "TOP", "new_string": "x"}, true},
+		{tools.Write(o), args{"file_path": "secrets/new", "content": "x"}, true},
+		{tools.Write(o), args{"file_path": "none/x", "content": "x"}, true},
+		{tools.Write(o), args{"file_path": "none/y", "content": "x"}, false},
+		{tools.ApplyPatch(o), args{"input": patch("*** Update File: .env\n@@\n+x")}, true},
+		{tools.ApplyPatch(o), args{"input": patch("*** Delete File: env-link")}, true},
+		{tools.ApplyPatch(o), args{"input": patch("*** Update File: ok.txt\n*** Move to: secrets/ok")}, true},
+		{tools.ApplyPatch(o), args{"input": patch("*** Update File: ok.txt\n@@\n+x")}, false},
+	} {
+		b, err := json.Marshal(tc.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		call := &keel.Call{ID: "c", Dir: dir, Args: b}
+		_, scope := tc.tool.(keel.Scoper).Scope(call)
+		_, run := tc.tool.Run(t.Context(), call)
+		for _, err := range []error{scope, run} {
+			if got := err != nil && strings.Contains(err.Error(), "deny_read"); got != tc.want || !tc.want && err != nil {
+				t.Errorf("%s %v: %v", tc.tool.Spec().Name, tc.args, err)
+			}
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, ".env")); err != nil || string(b) != denySecret {
+		t.Errorf(".env is now %q, %v", b, err)
 	}
 }
 

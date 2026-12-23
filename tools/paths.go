@@ -11,6 +11,7 @@ import (
 
 	"github.com/luminyra/keel"
 	"github.com/luminyra/keel/internal/fspath"
+	"github.com/luminyra/keel/sandbox"
 )
 
 // Options configures the file tools.
@@ -22,6 +23,11 @@ type Options struct {
 	// Edit and apply_patch change, so that [Checkpoints.Restore] can undo
 	// the changes.
 	Checkpoints *Checkpoints
+	// Sandbox is the sandbox of the shell tools, if they have one. The file
+	// tools do not run in it, but Edit, Write and apply_patch refuse to
+	// change what its DenyRead lists: commands could read the temporary
+	// copy, and on Linux a file replaced while a command runs.
+	Sandbox *sandbox.Policy
 }
 
 // baseDir returns the directory relative paths of call resolve against.
@@ -146,14 +152,40 @@ func familiar(p, real string) string {
 	return real
 }
 
-// refuseUnreadable fails for a tool that would show the content of the file
-// at p, or move it where it can be read, although a rule denies reading it.
-func refuseUnreadable(o Options, call *keel.Call, p string) error {
-	abs, err := o.resolve(call, p)
-	if err != nil {
-		return err
+// scopeOfEdit is scopeOf for a tool that changes the file at p, with create
+// only if it does not exist.
+func scopeOfEdit(o Options, call *keel.Call, p string, create bool) (keel.Scope, error) {
+	sc, err := scopeOf(o, call, p)
+	if err == nil {
+		err = refuseEdit(o, call, sc.Paths[0], create)
 	}
-	return readable(call, abs)
+	return sc, err
+}
+
+// refuseEdit fails when a rule denies reading the file at abs, as the
+// result, or an error, would tell what is in it. The error is the same if
+// there is no such file, unless the tool would create it. It also fails for
+// files that the sandbox hides from commands.
+func refuseEdit(o Options, call *keel.Call, abs string, create bool) error {
+	at, _ := pinned(call, abs)
+	if _, err := os.Lstat(at.real); !create || !errors.Is(err, os.ErrNotExist) {
+		if err := readable(call, abs, at.real); err != nil {
+			return err
+		}
+	}
+	if o.Sandbox == nil {
+		return nil
+	}
+	for _, p := range []string{at.real, at.link} {
+		hidden, err := o.Sandbox.Hides(o.baseDir(call), p)
+		if err != nil {
+			return err
+		}
+		if hidden {
+			return fmt.Errorf("the sandbox's deny_read covers %s, so keel does not change it", abs)
+		}
+	}
+	return nil
 }
 
 // readFilter tells which files a search may read.
