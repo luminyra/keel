@@ -19,7 +19,7 @@ import (
 // The permission rules are checked for the paths a tool reports in Scope.
 // Until it runs, a command in the background may turn a symbolic link on
 // the way elsewhere. Scope therefore notes where each path leads, and the
-// tools use a file only if the one they opened is there.
+// tools go there, following no link.
 
 // pinKey is the keel.State key of where a call's path leads.
 type pinKey struct{ call, path string }
@@ -40,36 +40,36 @@ func locate(abs string) pin {
 	return pin{real: fspath.Canonical(link), link: link}
 }
 
-// pinned returns where abs led when the call's Scope looked. checked is
-// false when it did not, as in calls approved in another process; abs is
-// then looked up now.
-func pinned(call *keel.Call, abs string) (at pin, checked bool) {
+// pinned returns where abs led when the call's Scope looked, or outside a
+// session where it leads now.
+func pinned(call *keel.Call, abs string) pin {
 	if call != nil && call.State != nil {
 		if v, ok := call.State.Load(pinKey{call.ID, abs}); ok {
-			return v.(pin), true
+			return v.(pin)
 		}
 	}
-	return locate(abs), false
+	return locate(abs)
 }
 
-func movedError(p string) error {
-	return fmt.Errorf("%s leads to another file than when the call was checked. Try again", p)
+// moved explains [fspath.ErrMoved] for the path p to the model.
+func moved(p string, err error) error {
+	if errors.Is(err, fspath.ErrMoved) {
+		return fmt.Errorf("%s leads to another file than when the call was checked. Try again", p)
+	}
+	return err
 }
 
-// open opens the file or directory at abs for reading, if it is the one
-// that was checked. The errors are those of [os.Open].
+// open opens the file or directory that abs led to when the call was
+// checked, wherever it leads now. The errors are those of [os.Open].
 func open(call *keel.Call, abs string) (*os.File, os.FileInfo, error) {
-	at, checked := pinned(call, abs)
-	f, err := fspath.Open(abs)
+	at := pinned(call, abs)
+	f, err := fspath.OpenFile(at.real)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, moved(abs, err)
 	}
 	info, err := f.Stat()
-	if err == nil && !fspath.IsAt(f, at.real) {
-		err = movedError(abs)
-	}
-	if err == nil && !checked {
-		err = readable(call, abs, at.real)
+	if err == nil {
+		err = readable(call, abs, at)
 	}
 	if err != nil {
 		f.Close()
@@ -78,21 +78,34 @@ func open(call *keel.Call, abs string) (*os.File, os.FileInfo, error) {
 	return f, info, nil
 }
 
-// readable fails when a rule denies reading one of the paths.
-func readable(call *keel.Call, paths ...string) error {
+// readable fails when a rule denies reading the file that abs led to. It
+// goes by the paths that were noted, not by where abs leads now.
+func readable(call *keel.Call, abs string, at pin) error {
 	if call == nil {
 		return nil
 	}
-	rule := call.ReadRule("")
-	if rule == nil {
-		return nil
-	}
-	for _, p := range paths {
-		if r, _ := rule(p); r.Effect == keel.Deny {
-			return fmt.Errorf("the permission rules deny reading %s", paths[0])
-		}
+	if r, _ := call.ReadRules().Match(append(scoped(call, abs, at), at.real, at.link)...); r.Effect == keel.Deny {
+		return fmt.Errorf("the permission rules deny reading %s", abs)
 	}
 	return nil
+}
+
+// contentOf returns the content of the file at path, one that
+// [fspath.Canonical] returned.
+func contentOf(path string) ([]byte, error) {
+	f, err := fspath.OpenFile(path)
+	if err != nil {
+		return nil, moved(path, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return readAll(f, info)
 }
 
 // readAll returns the content of the open file f.
@@ -113,41 +126,20 @@ func readAll(f *os.File, info os.FileInfo) ([]byte, error) {
 	}
 }
 
-// openDir opens the directory at dir, a path that [fspath.Canonical]
-// returned, to change files in it.
-func openDir(dir string) (*os.Root, error) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return nil, err
-	}
-	f, err := root.Open(".")
-	if err != nil {
-		root.Close()
-		return nil, err
-	}
-	defer f.Close()
-	if !fspath.IsAt(f, dir) {
-		root.Close()
-		return nil, movedError(dir)
-	}
-	return root, nil
-}
-
 // writeAtomic replaces the content of the file at path with data through a
-// temporary file in the same directory. path is one that [fspath.Canonical]
-// returned, so a symbolic link stays a link.
+// temporary file in the same directory, which it creates if need be. path is
+// one that [fspath.Canonical] returned, so a symbolic link stays a link.
 func writeAtomic(path string, data []byte, mode os.FileMode) (os.FileInfo, error) {
-	root, err := openDir(filepath.Dir(path))
+	dir, err := fspath.MkdirAll(filepath.Dir(path), 0o755)
 	if err != nil {
-		return nil, err
+		return nil, moved(path, err)
 	}
-	defer root.Close()
+	defer dir.Close()
 	name := "." + filepath.Base(path) + ".keel-" + rand.Text()[:10]
-	tmp, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	tmp, err := dir.Create(name, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	defer root.Remove(name)
 	_, err = tmp.Write(data)
 	if err == nil {
 		err = tmp.Chmod(mode)
@@ -156,21 +148,24 @@ func writeAtomic(path string, data []byte, mode os.FileMode) (os.FileInfo, error
 	if err == nil {
 		info, err = tmp.Stat()
 	}
-	if err := errors.Join(err, tmp.Close()); err != nil {
-		return nil, err
+	if err = errors.Join(err, tmp.Close()); err == nil {
+		err = dir.Rename(name, filepath.Base(path))
 	}
-	return info, root.Rename(name, filepath.Base(path))
+	if err != nil {
+		return nil, errors.Join(err, dir.Remove(name))
+	}
+	return info, nil
 }
 
 // remove deletes the file at path, whose directory is one that
 // [fspath.Canonical] returned. Of a symbolic link it deletes the link.
 func remove(path string) error {
-	root, err := openDir(filepath.Dir(path))
+	dir, err := fspath.OpenDir(filepath.Dir(path))
 	if err != nil {
-		return err
+		return moved(path, err)
 	}
-	defer root.Close()
-	return root.Remove(filepath.Base(path))
+	defer dir.Close()
+	return dir.Remove(filepath.Base(path))
 }
 
 // treeFile is a file that [walkTree] found.
@@ -180,29 +175,24 @@ type treeFile struct {
 	// real is where the file really is.
 	real  string
 	entry fs.DirEntry
+	dir   *fspath.Dir
 }
 
-// open opens the file for reading. It fails if the file, or a directory
-// above, has become a symbolic link meanwhile.
-func (f *treeFile) open() (*os.File, error) { return openAt(f.path, f.real) }
-
-func openAt(path, real string) (*os.File, error) {
-	f, err := fspath.Open(path)
-	if err == nil && !fspath.IsAt(f, real) {
-		f.Close()
-		return nil, movedError(path)
-	}
-	return f, err
-}
+// open opens the file for reading. It fails if the file has become a
+// symbolic link meanwhile. It is for the function that walkTree calls.
+func (f *treeFile) open() (*os.File, error) { return f.dir.Open(f.entry.Name()) }
 
 // walkTree calls fn for the files under root in lexical order, skipping
 // .git directories and whatever .gitignore files exclude. It enters no
 // symbolic links beneath root, even if a directory becomes one meanwhile.
 func walkTree(ctx context.Context, call *keel.Call, root string, fn func(f *treeFile)) error {
-	at, _ := pinned(call, root)
-	dir, _, err := open(call, root)
-	if err != nil {
+	at := pinned(call, root)
+	if err := readable(call, root, at); err != nil {
 		return err
+	}
+	dir, err := fspath.OpenDir(at.real)
+	if err != nil {
+		return moved(root, err)
 	}
 	w := &walker{ctx: ctx, ig: newIgnorer(root), fn: fn}
 	return w.walk(dir, root, at.real, "")
@@ -216,9 +206,9 @@ type walker struct {
 
 // walk visits an open directory, given with its path, where it really is,
 // and the path beneath the root with a final slash, and closes it.
-func (w *walker) walk(dir *os.File, path, real, rel string) error {
-	entries, err := dir.ReadDir(-1)
-	dir.Close()
+func (w *walker) walk(dir *fspath.Dir, path, real, rel string) error {
+	defer dir.Close()
+	entries, err := dir.ReadDir()
 	if err != nil && len(entries) == 0 && rel == "" {
 		return err
 	}
@@ -232,7 +222,7 @@ func (w *walker) walk(dir *os.File, path, real, rel string) error {
 		if e.IsDir() && name == ".git" {
 			continue
 		}
-		f := &treeFile{path: join(path, name), real: join(real, name), rel: rel + name, entry: e}
+		f := &treeFile{path: join(path, name), real: join(real, name), rel: rel + name, entry: e, dir: dir}
 		if w.ig.ignored(f.path, e.IsDir()) {
 			continue
 		}
@@ -240,9 +230,9 @@ func (w *walker) walk(dir *os.File, path, real, rel string) error {
 			w.fn(f)
 			continue
 		}
-		sub, err := f.open()
+		sub, err := dir.Sub(name)
 		if err != nil {
-			continue // unreadable directories are skipped
+			continue // directories that may not be entered are skipped
 		}
 		if err := w.walk(sub, f.path, f.real, f.rel+"/"); err != nil {
 			return err

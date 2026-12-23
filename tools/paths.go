@@ -150,11 +150,11 @@ func scoped(call *keel.Call, abs string, at pin) []string {
 // another file.
 func familiar(p, real string) string {
 	for _, l := range topLinks() {
-		rest, ok := beneath(real, l.target)
-		if _, as := beneath(p, l.target); !ok || as {
+		rest, ok := beneath(real, l.real)
+		if _, as := beneath(p, l.real); !ok || as {
 			continue
 		}
-		if _, given := beneath(p, l.name); given || strings.HasPrefix(l.target, "/private/") {
+		if _, given := beneath(p, l.name); given || strings.HasPrefix(l.real, "/private/") {
 			return l.name + rest
 		}
 	}
@@ -167,16 +167,14 @@ func beneath(path, dir string) (rest string, ok bool) {
 	return rest, ok && (rest == "" || rest[0] == filepath.Separator)
 }
 
-type topLink struct{ name, target string }
-
 // topLinks returns the symbolic links in the root directory, which only
 // the system's administrator can change.
-var topLinks = sync.OnceValue(func() (out []topLink) {
+var topLinks = sync.OnceValue(func() (out []alias) {
 	entries, _ := os.ReadDir("/")
 	for _, e := range entries {
 		if e.Type()&os.ModeSymlink != 0 {
 			name := "/" + e.Name()
-			out = append(out, topLink{name, fspath.Canonical(name)})
+			out = append(out, alias{fspath.Canonical(name), name})
 		}
 	}
 	return out
@@ -186,10 +184,20 @@ var topLinks = sync.OnceValue(func() (out []topLink) {
 // only if it does not exist.
 func scopeOfEdit(o Options, call *keel.Call, p string, create bool) (keel.Scope, error) {
 	sc, err := scopeOf(o, call, p)
-	if err == nil {
-		err = refuseEdit(o, call, sc.Paths[0], create)
+	if err != nil {
+		return sc, err
 	}
-	return sc, err
+	if touches(pinned(call, sc.Paths[0]), create) {
+		sc.Reads = sc.Paths
+	}
+	return sc, refuseEdit(o, call, sc.Paths[0], create)
+}
+
+// touches reports whether an edit uses the content of a file: always, unless
+// the tool may create it and there is none.
+func touches(at pin, create bool) bool {
+	_, err := os.Lstat(at.real)
+	return !create || !errors.Is(err, os.ErrNotExist)
 }
 
 // refuseEdit fails when a rule denies reading the file at abs, as the
@@ -197,9 +205,9 @@ func scopeOfEdit(o Options, call *keel.Call, p string, create bool) (keel.Scope,
 // there is no such file, unless the tool would create it. It also fails for
 // files that the sandbox hides from commands.
 func refuseEdit(o Options, call *keel.Call, abs string, create bool) error {
-	at, _ := pinned(call, abs)
-	if _, err := os.Lstat(at.real); !create || !errors.Is(err, os.ErrNotExist) {
-		if err := readable(call, abs, at.real); err != nil {
+	at := pinned(call, abs)
+	if touches(at, create) {
+		if err := readable(call, abs, at); err != nil {
 			return err
 		}
 	}
@@ -220,74 +228,91 @@ func refuseEdit(o Options, call *keel.Call, abs string, create bool) error {
 
 // readFilter tells which files a search may read.
 type readFilter struct {
-	rule func(string) (keel.Rule, bool)
+	rules *keel.ReadRules
+	asks  []keel.Rule
 	// named holds files the call names, which were approved with it.
 	named []string
-	// linked reports that the root was named by a path with links beyond
-	// those to the working directory, for which other rules may hold.
-	linked bool
-	// asked counts the files left out because rules ask first.
-	asked int
-	rules []string
+	// roots are the paths by which rules may know the root, the first being
+	// the one given, and aliases those of directories beneath it.
+	roots   []string
+	aliases []alias
+	// asked reports that a file was left out because a rule asks first.
+	asked bool
 }
+
+// alias is another path of a directory.
+type alias struct{ real, name string }
 
 // newReadFilter returns the filter for a search of root.
 func newReadFilter(call *keel.Call, root string, named []string) *readFilter {
-	at, _ := pinned(call, root)
-	f := &readFilter{rule: call.ReadRule(root), named: named}
-	f.linked = f.rule != nil && (len(named) > 0 || len(scoped(call, root, at)) > 1)
+	at := pinned(call, root)
+	f := &readFilter{named: named, roots: []string{root}}
+	add := func(p string) {
+		if !slices.Contains(f.roots, p) {
+			f.roots = append(f.roots, p)
+		}
+	}
+	add(at.real)
+	names := topLinks()
+	if call.Dir != "" {
+		names = append(names[:len(names):len(names)], alias{fspath.Canonical(call.Dir), call.Dir})
+	}
+	for _, a := range names {
+		if rest, ok := beneath(at.real, a.real); ok {
+			add(a.name + rest)
+		} else if _, ok := beneath(a.real, at.real); ok && a.real != a.name {
+			f.aliases = append(f.aliases, a)
+		}
+	}
+	f.rules = call.ReadRules(append(scoped(call, root, at), f.roots...)...)
+	f.asks = f.rules.Asks()
 	return f
 }
 
-// skip reports whether the search must leave out the file at one of the
-// paths, the first being the one to show.
-func (f *readFilter) skip(paths ...string) bool {
-	if f.rule == nil {
-		return false
+// skip reports whether the search must leave out a file of the tree. wanted
+// is false for one that it does not look for: skip then only sees to it that
+// the note does not depend on what the search looks for, which would tell
+// the names of the files.
+func (f *readFilter) skip(t *treeFile, wanted bool) bool {
+	if f.rules == nil || !wanted && (f.asked || len(f.asks) == 0) {
+		return !wanted
 	}
-	var asks keel.Rule
-	for _, p := range paths {
-		switch r, _ := f.rule(p); {
-		case r.Effect == keel.Deny:
-			return true
-		case r.Effect == keel.Ask && !slices.Contains(f.named, paths[0]):
-			asks = r
+	paths := make([]string, 0, 4)
+	for _, r := range f.roots {
+		paths = append(paths, join(r, t.rel))
+	}
+	for _, a := range f.aliases {
+		if rest, ok := beneath(t.real, a.real); ok {
+			paths = append(paths, a.name+rest)
 		}
 	}
-	if asks.Effect == "" {
-		return false
+	find := f.rules.Match
+	if t.entry.Type()&os.ModeSymlink != 0 {
+		find = f.rules.Find
 	}
-	f.asked++
-	if s := asks.String(); !slices.Contains(f.rules, s) {
-		f.rules = append(f.rules, s)
+	r, _ := find(paths...)
+	if r.Effect == keel.Ask {
+		if slices.Contains(f.named, t.path) {
+			return !wanted
+		}
+		f.asked = true
 	}
-	return true
+	return !wanted || r.Effect != ""
 }
 
-// skipFile is skip for a file of a tree.
-func (f *readFilter) skipFile(t *treeFile) bool {
-	if f.rule == nil {
-		return false
-	}
-	if f.linked {
-		return f.skip(t.path, t.real)
-	}
-	return f.skip(t.real)
-}
-
-// note tells the model about files left out because of ask rules. Denied
-// files go unmentioned. The note goes after the end of a line of results, or
-// after a sentence.
+// note tells the model about files left out because of ask rules. It says
+// the same whichever they are. Denied files go unmentioned. The note goes
+// after the end of a line of results, or after a sentence.
 func (f *readFilter) note() string {
-	if f.asked == 0 {
+	if !f.asked {
 		return ""
 	}
-	files, them := "files were", "them"
-	if f.asked == 1 {
-		files, them = "file was", "it"
+	var rules []string
+	for _, r := range f.asks {
+		rules = append(rules, r.String())
 	}
-	return fmt.Sprintf("\n[%d %s not searched, because reading %s needs approval by the rules %s. To ask for it, search again with the file, or a directory such a rule covers, as the path.]\n",
-		f.asked, files, them, strings.Join(f.rules, ", "))
+	return fmt.Sprintf("\n[Not all files here were searched: reading those that the rules %s cover needs approval. To ask for it, search again with such a file, or a directory a rule covers, as the path.]\n",
+		strings.Join(rules, ", "))
 }
 
 // Files returns the file tools: Read, Write, Edit, Glob and Grep.

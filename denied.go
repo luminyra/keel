@@ -30,35 +30,80 @@ func (p *Policy) ReadDenied(dir string) func(path string) bool {
 	}
 }
 
-// ReadRule returns a function that reports the deny or ask rule that keeps
-// the file at an absolute path from being read without further ado, such as
-// Read(.env), for a tool that comes across files the call does not name. It
-// must leave out all of them, and tell the model about those it was only to
-// ask for. A deny rule goes before an ask rule. If the tool is read-only,
-// rules that name it count as well as those for Read.
+// ReadRules are the deny and ask rules that keep files from being read
+// without further ado, such as Read(.env), for a tool that comes across
+// files its call does not name. The tool must leave out the files they
+// cover. Nil has no rules. It is not safe for concurrent use.
+type ReadRules struct{ m *pathRules }
+
+// ReadRules returns the rules for reading files in the call. If the tool is
+// read-only, rules that name it count as well as those for Read.
 //
-// searched is the directory or file the tool searches, one of the paths its
-// [Scoper] reports, or empty. Ask rules that cover it do not count, because
-// the call was approved.
-//
-// Paths count as for [Policy.ReadDenied]. To be safe from links that change
-// between the question and the opening of the file, ask about the path
-// without links and check that it is the one opened. ReadRule returns nil when no rule
-// can apply to a file, and always outside a session. The function is not
-// safe for concurrent use.
-func (c *Call) ReadRule(searched string) func(path string) (Rule, bool) {
+// searched are the paths of the directory or file the tool searches, as its
+// [Scoper] reports them. Ask rules that cover one of them do not count,
+// because the call was approved. ReadRules returns nil when no rule can
+// apply to a file, and always outside a session.
+func (c *Call) ReadRules(searched ...string) *ReadRules {
 	name := "Read"
 	if c.readOnly {
 		name = c.Name
 	}
 	m := newPathRules(c.rules, name, true, c.Dir, Deny, Ask)
-	if m != nil && searched != "" {
-		m.settle(filepath.Clean(searched))
-	}
-	if m == nil || len(m.rules) == 0 {
+	if m == nil {
 		return nil
 	}
-	return func(p string) (Rule, bool) { return m.find(filepath.Clean(p)) }
+	for _, p := range searched {
+		m.settle(filepath.Clean(p))
+	}
+	if len(m.rules) == 0 {
+		return nil
+	}
+	return &ReadRules{m}
+}
+
+// Find returns the rule that covers the file at one of the absolute, clean
+// paths, a deny rule rather than an ask rule. Paths count as for
+// [Policy.ReadDenied]. Give it all paths by which the tool knows the file.
+// To be safe from links that change between the question and the opening of
+// the file, these should include the one without links, and be the file
+// that is opened.
+func (r *ReadRules) Find(paths ...string) (Rule, bool) {
+	if r == nil {
+		return Rule{}, false
+	}
+	return r.m.find(paths...)
+}
+
+// Match is Find for a file that is no symbolic link, by paths that are
+// clean and one of which has no links in it, as a tool knows them that walks
+// a directory. It does not look at the disk for where they lead, so it is
+// faster and cannot be told something else than the tool.
+func (r *ReadRules) Match(paths ...string) (Rule, bool) {
+	var found Rule
+	if r == nil {
+		return found, false
+	}
+	for _, p := range paths {
+		if r.m.cover(p, &found) {
+			break
+		}
+	}
+	return found, found.Effect != ""
+}
+
+// Asks returns the ask rules among them. A tool that left out files because
+// of one should tell the model so, in a way that does not depend on which
+// file it was, as the name may be what the rule is to keep.
+func (r *ReadRules) Asks() []Rule {
+	var out []Rule
+	if r != nil {
+		for _, one := range r.m.rules {
+			if one.rule.Effect == Ask && !slices.Contains(out, one.rule) {
+				out = append(out, one.rule)
+			}
+		}
+	}
+	return out
 }
 
 // pathRules matches paths against the deny and ask rules that apply to a

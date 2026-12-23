@@ -116,26 +116,6 @@ func Exact(p string) bool {
 // Reading from a regular file is as with [os.Open].
 func Open(p string) (*os.File, error) { return os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0) }
 
-// IsAt reports whether the open file f is the one that [Canonical] returned
-// path for. It is not when a symbolic link on the way was changed since.
-func IsAt(f *os.File, path string) bool {
-	p, known := FilePath(f)
-	if known && p == path {
-		return true
-	}
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	at, err := os.Lstat(path)
-	if err != nil || !os.SameFile(info, at) {
-		return false
-	}
-	// The system may give another of a file's hard links, and Canonical
-	// keeps the spelling it was given in directories that ignore case.
-	return !known || linked(info) || Fold(p) == Fold(path)
-}
-
 // IgnoresCase reports whether the directory dir looks up name without
 // regard to case. It asks the file system, with the name itself if it
 // exists or else another entry, and changes nothing. A directory that does

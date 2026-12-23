@@ -106,7 +106,7 @@ func (t *editTool) Run(_ context.Context, call *keel.Call) (keel.Result, error) 
 	if !info.Mode().IsRegular() {
 		return keel.Result{}, fmt.Errorf("%s is not a regular file (%s)", p, info.Mode().Type())
 	}
-	at, _ := pinned(call, p)
+	at := pinned(call, p)
 	rec, tracked, ok := recall(call, p)
 	if !ok {
 		return keel.Result{}, fmt.Errorf("%s has not been read in this session. Read it first, then edit it", p)

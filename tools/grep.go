@@ -229,7 +229,7 @@ func (t *grepTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	types := fileTypes[a.Type]
 	if info.IsDir() {
 		err = walkTree(ctx, call, root, func(t *treeFile) {
-			if !t.entry.Type().IsRegular() || !fileWanted(t.rel, globs, types) || filter.skipFile(t) {
+			if !t.entry.Type().IsRegular() || filter.skip(t, fileWanted(t.rel, globs, types)) {
 				return
 			}
 			f, err := t.open()
@@ -241,7 +241,7 @@ func (t *grepTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 		if err != nil {
 			return keel.Result{}, err
 		}
-	} else if fileWanted(filepath.Base(root), globs, types) && !filter.skip(root) {
+	} else if fileWanted(filepath.Base(root), globs, types) {
 		f, _, err := open(call, root)
 		if err != nil {
 			return keel.Result{}, err

@@ -54,6 +54,10 @@ type Scoper interface {
 type Scope struct {
 	// Paths are the files or directories, absolute and cleaned.
 	Paths []string
+	// Reads are those of the Paths whose content a tool that is not
+	// read-only uses or gives away: a file that an edit changes, moves or
+	// deletes. Deny and ask rules for Read cover them, whatever the mode.
+	Reads []string
 	// Commands are the simple commands of a shell command line, split at
 	// operators, each as written.
 	Commands []string
@@ -88,7 +92,7 @@ type Call struct {
 
 	session *Session
 	run     *Run
-	// For ReadRule: the policy's rules, and whether the tool only reads.
+	// For ReadRules: the policy's rules, and whether the tool only reads.
 	rules    []Rule
 	readOnly bool
 }

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/luminyra/keel"
 )
@@ -77,7 +76,7 @@ func (t *writeTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 	if err := refuseEdit(t.o, call, p, true); err != nil {
 		return keel.Result{}, err
 	}
-	at, _ := pinned(call, p)
+	at := pinned(call, p)
 	mode := os.FileMode(0o644)
 	f, info, err := open(call, p)
 	created := errors.Is(err, os.ErrNotExist)
@@ -86,9 +85,6 @@ func (t *writeTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 	}
 	switch {
 	case created:
-		if err := os.MkdirAll(filepath.Dir(at.real), 0o755); err != nil {
-			return keel.Result{}, err
-		}
 	case err != nil:
 		return keel.Result{}, err
 	case info.IsDir():

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"unicode"
@@ -139,6 +138,7 @@ func (t *patchTool) Scope(call *keel.Call) (keel.Scope, error) {
 				return keel.Scope{}, err
 			}
 			sc.Paths = append(sc.Paths, one.Paths...)
+			sc.Reads = append(sc.Reads, one.Reads...)
 		}
 	}
 	return sc, nil
@@ -393,11 +393,6 @@ func (f *pending) write() (err error) {
 		}
 		return nil
 	}
-	if f.before == nil {
-		if err := os.MkdirAll(filepath.Dir(f.at.real), 0o755); err != nil {
-			return err
-		}
-	}
 	f.info, err = writeAtomic(f.at.real, f.after, f.mode)
 	return err
 }
@@ -430,7 +425,7 @@ func (t *patchTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 		if err := refuseEdit(t.o, call, p, create); err != nil {
 			return nil, err
 		}
-		at, _ := pinned(call, p)
+		at := pinned(call, p)
 		f := &pending{path: p, at: at, mode: 0o644}
 		file, info, err := open(call, p)
 		switch {

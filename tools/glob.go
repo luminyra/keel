@@ -94,9 +94,9 @@ func (t *globTool) Scope(call *keel.Call) (keel.Scope, error) {
 	paths := withReal(call, dir)
 	// A pattern without wildcards names a file, for ask rules. For others,
 	// the directory counts.
-	if rule := call.ReadRule(dir); rule != nil {
+	if rules := newReadFilter(call, dir, nil).rules; rules != nil {
 		for _, p := range literals(dir, splitGlob(pattern)) {
-			if r, _ := rule(p); r.Effect == keel.Ask {
+			if r, _ := rules.Find(scoped(call, p, locate(p))...); r.Effect == keel.Ask {
 				paths = append(paths, p)
 			}
 		}
@@ -140,7 +140,7 @@ func (t *globTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	var hits []hit
 	filter := newReadFilter(call, root, literals(root, patterns))
 	err = walkTree(ctx, call, root, func(f *treeFile) {
-		if !matchAny(patterns, f.rel) || filter.skipFile(f) {
+		if filter.skip(f, matchAny(patterns, f.rel)) {
 			return
 		}
 		if info, err := f.entry.Info(); err == nil {

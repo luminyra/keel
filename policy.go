@@ -79,7 +79,8 @@ const (
 //
 // A deny or ask rule for Read also covers every other read-only tool that
 // reports paths: Grep and Glob leave out the files it matches unless they
-// were approved. Deny and ask rules ignore case where the file system does;
+// were approved. It also covers the change of an existing file, see
+// [Scope.Reads]. Deny and ask rules ignore case where the file system does;
 // allow rules never do. Path rules
 // do not cover Bash, whose commands are not searched for file names: what
 // commands may read is up to the sandbox, see DenyRead of sandbox.Policy.
@@ -351,6 +352,9 @@ func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdic
 	if r, ok := pathRulesFor(rules, Deny, spec, call, sc).find(sc.Paths...); ok {
 		return verdict{Deny, "denied by rule " + r.String()}
 	}
+	if r, ok := newPathRules(rules, "Read", true, call.Dir, Deny).find(sc.Reads...); ok {
+		return verdict{Deny, "denied by rule " + r.String()}
+	}
 	mode := p.Mode
 	if mode == "" {
 		mode = ModeDefault
@@ -367,6 +371,9 @@ func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdic
 		}
 	}
 	if r, ok := pathRulesFor(rules, Ask, spec, call, sc).find(sc.Paths...); ok {
+		return verdict{Ask, "rule " + r.String() + " asks for approval"}
+	}
+	if r, ok := newPathRules(rules, "Read", true, call.Dir, Ask).find(sc.Reads...); ok {
 		return verdict{Ask, "rule " + r.String() + " asks for approval"}
 	}
 	inside := len(sc.Paths) > 0 && allInside(sc.Paths, call.Dir)

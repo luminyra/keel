@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luminyra/keel"
 	"github.com/luminyra/keel/keeltest"
@@ -198,5 +199,99 @@ func TestDenyRaceWrite(t *testing.T) {
 				t.Errorf("secrets holds %q", left)
 			}
 		})
+	}
+}
+
+// A directory that turns into a link does not lead to a denied file either
+// if that has another name, which the system may give as its path. Nor are
+// directories made where it leads.
+func TestDenyRaceHardLinks(t *testing.T) {
+	top := t.TempDir()
+	dir := filepath.Join(top, "p")
+	for name, text := range map[string]string{"p/secrets/k": denySecret, "p/d/k": "harmless\n", "home/f": "x"} {
+		p := filepath.Join(top, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Link(filepath.Join(dir, "secrets/k"), filepath.Join(top, "other")); err != nil {
+		t.Skip(err)
+	}
+	d, away := filepath.Join(dir, "d"), filepath.Join(dir, "d0")
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			_ = os.Rename(d, away)
+			_ = os.Symlink([]string{"secrets", "../home"}[i%2], d)
+			time.Sleep(50 * time.Microsecond)
+			_ = os.Remove(d)
+			_ = os.Rename(away, d)
+			select {
+			case <-stop:
+				return
+			case <-time.After(100 * time.Microsecond):
+			}
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	policy := keel.Policy{Mode: keel.ModeAcceptEdits, Rules: denyRules(t, "Read(secrets)", "Edit(secrets)", "Write(secrets)", "apply_patch(secrets)")}
+	read := 0
+	for i, r := range flipCalls(t, dir, policy, 250,
+		[2]string{"Read", `{"file_path":"d/k"}`},
+		[2]string{"Grep", `{"pattern":"TOP|harm","path":"d","output_mode":"content"}`},
+		[2]string{"Grep", `{"pattern":"TOP|harm","path":"d/k","output_mode":"content"}`},
+		[2]string{"Grep", `{"pattern":"TOP|harm","output_mode":"content"}`},
+		[2]string{"Write", `{"file_path":"d/sub/n","content":"x"}`},
+		[2]string{"apply_patch", `{"input":"*** Begin Patch\n*** Add File: d/sub2/n\n+x\n*** End Patch"}`}) {
+		if text := resultText(r); strings.Contains(text, denySecret) {
+			t.Fatalf("call %d: %s", i, text)
+		} else if strings.Contains(text, "harmless") {
+			read++
+		}
+	}
+	if read == 0 {
+		t.Error("nothing was read")
+	}
+	for p, want := range map[string]int{filepath.Join(dir, "secrets"): 1, filepath.Join(top, "home"): 1} {
+		if es, err := os.ReadDir(p); err != nil || len(es) != want {
+			t.Errorf("%s has %v, %v", p, es, err)
+		}
+	}
+}
+
+// A directory that may be entered and written to, but not listed.
+func TestUnlistedDirectory(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root may list anything")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	if err := os.Mkdir(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "a"), []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(src, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(src, 0o755)
+	for _, r := range flipCalls(t, dir, keel.Policy{Mode: keel.ModeAcceptEdits, Rules: denyRules(t, "Read(.env)")}, 1,
+		[2]string{"Read", `{"file_path":"src/a"}`},
+		[2]string{"Edit", `{"file_path":"src/a","old_string":"one","new_string":"two"}`},
+		[2]string{"Write", `{"file_path":"src/a","content":"three\n"}`},
+		[2]string{"Write", `{"file_path":"src/new/b","content":"x"}`},
+		[2]string{"Grep", `{"pattern":"three","path":"src/a"}`},
+		[2]string{"apply_patch", `{"input":"*** Begin Patch\n*** Update File: src/a\n@@\n-three\n+four\n*** End Patch"}`}) {
+		if r.IsError {
+			t.Errorf("%s: %s", r.Name, resultText(r))
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(src, "a")); string(b) != "four\n" {
+		t.Errorf("%q %v", b, err)
 	}
 }

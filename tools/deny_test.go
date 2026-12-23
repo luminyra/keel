@@ -3,9 +3,11 @@ package tools_test
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -74,14 +76,18 @@ func toolCall(t testing.TB, dir string, rules []keel.Rule, name string, args any
 // askedCall is toolCall with someone to ask.
 func askedCall(t testing.TB, dir string, rules []keel.Rule, approver keel.Approver, name string, args any) *keel.ToolResult {
 	t.Helper()
+	return policyCall(t, dir, keel.Policy{Mode: keel.ModeBypass, Rules: rules, Approver: approver}, name, args)
+}
+
+func policyCall(t testing.TB, dir string, policy keel.Policy, name string, args any) *keel.ToolResult {
+	t.Helper()
 	b, err := json.Marshal(args)
 	if err != nil {
 		t.Fatal(err)
 	}
 	o := tools.Options{}
 	m := keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call(name, string(b))}}, keeltest.Reply{Text: "ok"})
-	a := &keel.Agent{Model: m, Tools: append(tools.Files(o), tools.ApplyPatch(o)), Dir: dir,
-		Policy: keel.Policy{Mode: keel.ModeBypass, Rules: rules, Approver: approver}}
+	a := &keel.Agent{Model: m, Tools: append(tools.Files(o), tools.ApplyPatch(o)), Dir: dir, Policy: policy}
 	s, err := a.Open(t.Context(), "s")
 	if err != nil {
 		t.Fatal(err)
@@ -232,28 +238,37 @@ func TestAskSearch(t *testing.T) {
 	for _, approver := range []keel.Approver{nil, never} {
 		for _, mode := range []string{"files_with_matches", "content", "count"} {
 			r := askedCall(t, dir, ask, approver, "Grep", args{"pattern": denySecret, "output_mode": mode})
-			checkAsked(t, "Grep "+mode, r, 2, "4 files", "Read(.env)", "Read(secrets/**)")
+			checkAsked(t, "Grep "+mode, r, 2, "Read(.env)", "Read(secrets/**)")
 		}
 		r := askedCall(t, dir, ask, approver, "Glob", args{"pattern": "**"})
-		checkAsked(t, "Glob", r, 3, "8 files", "Read(.env)", "Read(secrets/**)") // with links
+		checkAsked(t, "Glob", r, 3, "Read(.env)", "Read(secrets/**)") // with links
 		r = askedCall(t, dir, ask, approver, "Grep", args{"pattern": denySecret, "path": "sub"})
-		checkAsked(t, "Grep sub", r, 1, "1 file ", "Read(.env)")
+		checkAsked(t, "Grep sub", r, 1, "Read(.env)")
 	}
-	// Also when nothing else is found, but only for files the search wants.
-	for _, tc := range []struct {
-		tool string
-		args args
-		want bool
-	}{
-		{"Grep", args{"pattern": denySecret, "glob": ".env"}, true},
-		{"Grep", args{"pattern": denySecret, "glob": "*.go"}, false},
-		{"Glob", args{"pattern": "**/.en*"}, true},
-		{"Glob", args{"pattern": "**/*.go"}, false},
-	} {
-		r := askedCall(t, dir, ask, never, tc.tool, tc.args)
-		if text := resultText(r); r.IsError || !strings.HasPrefix(text, "No ") || strings.Contains(text, "Read(.env)") != tc.want || strings.Contains(text, "secrets") {
-			t.Errorf("%s %v: %s", tc.tool, tc.args, text)
+	// The note does not depend on what the search looks for: it would tell,
+	// letter by letter, what the files are called.
+	for tool, param := range map[string]string{"Grep": "glob", "Glob": "pattern"} {
+		var texts []string
+		for _, p := range []string{".env", "**/.e*", "**/.x*", "secrets/key.tx?", "**/*.go"} {
+			a := args{"pattern": "nothing"}
+			a[param] = p
+			approver := never
+			if tool == "Glob" && p == ".env" {
+				continue // names the file
+			}
+			texts = append(texts, resultText(askedCall(t, dir, ask, approver, tool, a)))
 		}
+		if tool == "Grep" {
+			texts = append(texts, resultText(askedCall(t, dir, ask, never, tool, args{"pattern": "nothing", "type": "go"})))
+		}
+		for _, text := range texts {
+			if text != texts[0] || !strings.HasPrefix(text, "No ") || !strings.Contains(text, "Read(.env)") {
+				t.Errorf("%s: %q, but also %q", tool, texts[0], text)
+			}
+		}
+	}
+	if r := askedCall(t, dir, ask, never, "Grep", args{"pattern": "nothing", "path": "ok.txt"}); strings.Contains(resultText(r), "Read(") {
+		t.Errorf("a search of one file: %s", resultText(r))
 	}
 	// A file under both kinds of rule is denied, in either order and also
 	// when the deny rule covers only where a link leads.
@@ -270,6 +285,233 @@ func TestAskSearch(t *testing.T) {
 		}
 		if r := askedCall(t, dir, rules, never, "Grep", args{"pattern": ".", "path": ".env"}); !strings.Contains(resultText(r), "denied by rule") {
 			t.Errorf("Grep .env: %s", resultText(r))
+		}
+	}
+}
+
+// Rules hold for all the paths a search and Read have in common: as given,
+// beneath the working directory as named, and where links lead.
+func TestDenySearchLinkedDir(t *testing.T) {
+	top, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"real/secrets/k", "real/sub/secrets/k"} {
+		p = filepath.Join(top, p)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(denySecret), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("real", filepath.Join(top, "via")); err != nil {
+		t.Fatal(err)
+	}
+	for _, rule := range []string{"Read(//**/via/secrets)", "Read(//**/via/**/secrets/**)", "Read(/" + top + "/v*/secrets)", "Read(/" + filepath.Dir(top) + "/*/via/secrets/**)", "Read(//**/real/secrets)"} {
+		for _, effect := range []keel.Effect{keel.Deny, keel.Ask} {
+			rules := parseRules(t, effect, rule)
+			for _, wd := range []string{"via", "real", "via/sub"} {
+				wd := filepath.Join(top, wd)
+				for _, root := range []string{"", filepath.Join(top, "via"), filepath.Join(top, "real"), top} {
+					file := filepath.Join(top, "real/secrets/k")
+					if root == filepath.Join(top, "via") || root == "" {
+						file = filepath.Join(wd, "secrets/k")
+						if root != "" {
+							file = filepath.Join(root, "secrets/k")
+						}
+					}
+					read := resultText(toolCall(t, wd, rules, "Read", args{"file_path": file}))
+					if !strings.Contains(read, "denied") {
+						continue // the rule does not hold there
+					}
+					for tool, a := range map[string]args{"Grep": {"pattern": denySecret}, "Glob": {"pattern": "**"}} {
+						if root != "" {
+							a["path"] = root
+						}
+						if text := resultText(toolCall(t, wd, rules, tool, a)); strings.Contains(text, file) {
+							t.Errorf("%s %s in %s of %s: %s", effect, rule, wd, root, text)
+						}
+					}
+				}
+			}
+		}
+	}
+	if r := toolCall(t, filepath.Join(top, "via"), denyRules(t, "Read(//**/via/secrets)"), "Read", args{"file_path": "secrets/k"}); !strings.Contains(resultText(r), "denied") {
+		t.Fatalf("Read: %s", resultText(r))
+	}
+}
+
+// Changing, moving or deleting a file that an ask rule for Read covers asks,
+// whatever the mode; creating one does not.
+func TestAskEdits(t *testing.T) {
+	patch := func(s string) args { return args{"input": "*** Begin Patch\n" + s + "\n*** End Patch"} }
+	rules := parseRules(t, keel.Ask, "Read(secrets)")
+	for _, tc := range []struct {
+		tool string
+		args args
+		asks bool
+	}{
+		{"apply_patch", patch("*** Update File: secrets/key.txt\n*** Move to: moved.txt"), true},
+		{"apply_patch", patch("*** Update File: secrets/key.txt\n@@\n " + denySecret), true},
+		{"apply_patch", patch("*** Update File: dir-link/key.txt\n@@\n guess"), true},
+		{"apply_patch", patch("*** Update File: secrets/none\n@@\n guess"), true}, // as it would for one that exists
+		{"apply_patch", patch("*** Delete File: secrets/key.txt"), true},
+		{"apply_patch", patch("*** Update File: ok.txt\n*** Move to: secrets/key.txt"), true},
+		{"apply_patch", patch("*** Add File: secrets/key.txt\n+x"), true},
+		{"apply_patch", patch("*** Add File: secrets/new\n+x"), false},
+		{"apply_patch", patch("*** Update File: ok.txt\n*** Move to: secrets/new"), false},
+		{"Write", args{"file_path": "secrets/key.txt", "content": "x"}, true},
+		{"Write", args{"file_path": "secrets/new", "content": "x"}, false},
+		{"Edit", args{"file_path": "secrets/key.txt", "old_string": "TOP", "new_string": "x"}, true},
+		{"Edit", args{"file_path": "ok.txt", "old_string": "TOP", "new_string": "x"}, false},
+	} {
+		for _, mode := range []keel.Mode{keel.ModeAcceptEdits, keel.ModeBypass} {
+			dir := denyTree(t)
+			asked := 0
+			policy := keel.Policy{Mode: mode, Rules: rules, Approver: keel.ApproverFunc(func(_ context.Context, r keel.ApprovalRequest) (keel.Decision, error) {
+				if asked++; !strings.Contains(r.Reason, "Read(secrets)") {
+					t.Errorf("reason %q", r.Reason)
+				}
+				return keel.Decision{}, nil
+			})}
+			r := policyCall(t, dir, policy, tc.tool, tc.args)
+			if asked != map[bool]int{true: 1}[tc.asks] {
+				t.Errorf("%s %v in %s: asked %d times: %s", tc.tool, tc.args, mode, asked, resultText(r))
+			}
+			if b, err := os.ReadFile(filepath.Join(dir, "secrets/key.txt")); err != nil || string(b) != denySecret {
+				t.Errorf("%s %v: key.txt is %q, %v", tc.tool, tc.args, b, err)
+			}
+		}
+	}
+}
+
+// An approval holds for the file it was given for, also in another process.
+func TestApprovedElsewhere(t *testing.T) {
+	for _, sameProcess := range []bool{true, false} {
+		for target, again := range map[string]bool{"../pub": false, "secrets/key.txt": true, "../beside/key.txt": true, "ok.txt": false} {
+			dir := denyTree(t)
+			if err := os.WriteFile(filepath.Join(dir, "../pub"), []byte("public"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			link := func(target string) {
+				_ = os.Remove(filepath.Join(dir, "x"))
+				if err := os.Symlink(target, filepath.Join(dir, "x")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			link("../pub")
+			asked := 0
+			call := keeltest.Call("Read", `{"file_path":"x"}`)
+			m := keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{call}}, keeltest.Reply{Text: "ok"})
+			a := &keel.Agent{Model: m, Tools: tools.Files(tools.Options{}), Dir: dir, Store: keel.NewMemoryStore(),
+				Policy: keel.Policy{Rules: parseRules(t, keel.Ask, "Read(secrets)"), Approver: keel.ApproverFunc(func(context.Context, keel.ApprovalRequest) (keel.Decision, error) {
+					asked++
+					return keel.Decision{}, keel.ErrPending
+				})}}
+			open := func() *keel.Session {
+				s, err := a.Open(t.Context(), "s")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return s
+			}
+			s := open()
+			run, err := s.Submit(t.Context(), keel.Input{Text: "go"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for round := 1; ; round++ {
+				if out, err := run.Wait(t.Context()); err != nil || out.Status != keel.StatusWaiting && round == 1 {
+					t.Fatalf("%+v %v", out, err)
+				}
+				if len(s.Pending()) == 0 {
+					break
+				}
+				if round == 1 {
+					link(target)
+				}
+				if !sameProcess {
+					s = open()
+				}
+				// Nothing but a decision about the new approval may run the call.
+				if n := len(s.Pending()); n != 1 || round > 2 {
+					t.Fatalf("round %d: %d approvals", round, n)
+				}
+				if run, err = s.Resolve(t.Context(), keel.Decision{ID: s.Pending()[0].ID, Allow: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if want := map[bool]int{false: 1, true: 2}[again]; asked != want {
+				t.Errorf("x leads to %s: asked %d times, want %d", target, asked, want)
+			}
+			results := 0
+			for _, e := range s.Entries() {
+				if e.Kind == keel.KindToolResult {
+					if results++; e.Result.IsError {
+						t.Errorf("x leads to %s: %s", target, resultText(e.Result))
+					}
+				}
+			}
+			if results != 1 {
+				t.Errorf("%d results", results)
+			}
+		}
+	}
+}
+
+// Nor does a call that a crash cut short run again on another file.
+func TestRerunElsewhere(t *testing.T) {
+	for _, approved := range []bool{false, true} {
+		dir := denyTree(t)
+		if err := os.Symlink("sub", filepath.Join(dir, "d")); err != nil {
+			t.Fatal(err)
+		}
+		store := keel.NewMemoryStore()
+		approver := keel.ApproverFunc(func(context.Context, keel.ApprovalRequest) (keel.Decision, error) {
+			return keel.Decision{Allow: true}, nil
+		})
+		policy := keel.Policy{Mode: keel.ModeAcceptEdits, Approver: approver}
+		if approved {
+			policy.Mode = keel.ModeDefault
+		}
+		call := keeltest.Call("Write", `{"file_path":"d/new","content":"x"}`)
+		a := &keel.Agent{Model: keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{call}}, keeltest.Reply{Text: "ok"}), Tools: tools.Files(tools.Options{}), Dir: dir, Store: store, Policy: policy}
+		s, err := a.Open(t.Context(), "s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		run, err := s.Submit(t.Context(), keel.Input{Text: "go"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := run.Wait(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		entries := s.Entries()
+		i := slices.IndexFunc(entries, func(e keel.Entry) bool { return e.Kind == keel.KindToolStart })
+		if i < 0 {
+			t.Fatal("the call did not start")
+		}
+		crashed := keel.NewMemoryStore()
+		if err := crashed.Append(t.Context(), "s", entries[:i+1]...); err != nil {
+			t.Fatal(err)
+		}
+		if err := errors.Join(os.Remove(filepath.Join(dir, "sub/new")), os.Remove(filepath.Join(dir, "d")), os.Symlink("../beside", filepath.Join(dir, "d"))); err != nil {
+			t.Fatal(err)
+		}
+		a.Store, a.Policy.Approver, a.Model = crashed, nil, keeltest.New(keeltest.Reply{Text: "ok"})
+		if s, err = a.Open(t.Context(), "s"); err != nil {
+			t.Fatal(err)
+		}
+		if run, err = s.Resume(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := run.Wait(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "../beside/new")); err == nil {
+			t.Errorf("approved %v: the call wrote outside the project", approved)
 		}
 	}
 }
@@ -315,8 +557,8 @@ func TestAskNamed(t *testing.T) {
 		{"Grep", args{"pattern": denySecret, "path": "secrets/deep"}, "Read(secrets/**)", "key.txt", 1, false},
 		{"Glob", args{"pattern": "**", "path": "secrets"}, "Read(secrets/**)", "key.txt", 2, true},
 		{"Glob", args{"pattern": dir + "/secrets/*"}, "Read(secrets/**)", "key.txt", 1, true},
-		{"Glob", args{"pattern": ".env"}, "Read(.env)", "/.env", 1, false},
-		{"Glob", args{"pattern": "./sub/{.env,x}"}, "Read(.env)", "/.env", 1, false},
+		{"Glob", args{"pattern": ".env"}, "Read(.env)", "/.env", 1, true},
+		{"Glob", args{"pattern": "./sub/{.env,x}"}, "Read(.env)", "/.env", 1, true},
 		{"Glob", args{"pattern": "{secrets/key.txt,**/*.txt}"}, "Read(secrets/**)", "key.txt", 1, true},
 	} {
 		id := fmt.Sprint(tc.tool, tc.args)
@@ -684,6 +926,7 @@ func BenchmarkSearch(b *testing.B) {
 	}{
 		{"none", nil},
 		{"five", []string{"Read(.env)", "Read(*.pem)", "Read(secrets/**)", "Read(~/.ssh/**)", "Read(//etc/**)"}},
+		{"ask", []string{"Read(.env)", "Read(*.pem)", "Read(secrets/**)"}},
 	} {
 		for _, tc := range []struct {
 			name string
@@ -698,7 +941,7 @@ func BenchmarkSearch(b *testing.B) {
 				g := &grab{Tool: tc.tool}
 				name := g.Spec().Name
 				m := keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call(name, tc.args)}}, keeltest.Reply{Text: "ok"})
-				a := &keel.Agent{Model: m, Tools: []keel.Tool{g}, Dir: dir, Policy: keel.Policy{Mode: keel.ModeBypass, Rules: denyRules(b, rc.rules...)}}
+				a := &keel.Agent{Model: m, Tools: []keel.Tool{g}, Dir: dir, Policy: keel.Policy{Mode: keel.ModeBypass, Rules: parseRules(b, map[bool]keel.Effect{false: keel.Deny, true: keel.Ask}[rc.name == "ask"], rc.rules...)}}
 				s, err := a.Open(b.Context(), "s")
 				if err != nil {
 					b.Fatal(err)

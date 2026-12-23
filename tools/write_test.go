@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/luminyra/keel/internal/fspath"
 	"time"
 
 	"github.com/luminyra/keel"
@@ -76,8 +78,12 @@ func TestWriteErrors(t *testing.T) {
 	if _, _, err := run(t, Write(Options{}), dir, nil, m{"file_path": "file/sub/a", "content": "x"}); err == nil {
 		t.Fatal("mkdir under file")
 	}
-	if _, err := writeAtomic(filepath.Join(dir, "missing", "a"), nil, 0o644); err == nil {
-		t.Fatal("temp in missing dir")
+	real := fspath.Canonical(dir)
+	if _, err := writeAtomic(filepath.Join(real, "file", "a"), nil, 0o644); err == nil {
+		t.Fatal("temp beneath a file")
+	}
+	if _, err := writeAtomic(filepath.Join(real, "missing", "a"), nil, 0o644); err != nil {
+		t.Fatal(err)
 	}
 	ro := filepath.Join(dir, "ro")
 	if err := os.Mkdir(ro, 0o500); err != nil {

@@ -156,7 +156,7 @@ func (c *Checkpoints) Restore(changes []FileChange, force bool) (RestoreReport, 
 		at[p] = locate(p)
 	}
 	current := func(p string) (string, error) {
-		b, err := os.ReadFile(at[p].real)
+		b, err := contentOf(at[p].real)
 		switch {
 		case err == nil:
 			return contentID(b), nil
@@ -204,9 +204,6 @@ func (c *Checkpoints) Restore(changes []FileChange, force bool) (RestoreReport, 
 		mode := os.FileMode(0o644)
 		if info, err := os.Stat(at[p].real); err == nil {
 			mode = info.Mode().Perm()
-		} else if err := os.MkdirAll(filepath.Dir(at[p].real), 0o755); err != nil {
-			errs = append(errs, err)
-			continue
 		}
 		if _, err := writeAtomic(at[p].real, b, mode); err != nil {
 			errs = append(errs, err)
