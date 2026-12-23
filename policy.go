@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/luminyra/keel/internal/fspath"
+	"github.com/luminyra/keel/internal/hostname"
 )
 
 // Mode is a permission mode: how much the agent may do without asking.
@@ -149,12 +150,10 @@ func (r Rule) match(name string, sc Scope, dir string) bool {
 }
 
 func matchDomain(pattern, host string) bool {
-	host = strings.ToLower(host)
-	pattern = strings.ToLower(pattern)
-	if rest, ok := strings.CutPrefix(pattern, "*."); ok {
-		return host == rest || strings.HasSuffix(host, "."+rest)
-	}
-	return host == pattern
+	host = hostname.Same(host)
+	name, below := strings.CutPrefix(pattern, "*.")
+	name = hostname.Same(name)
+	return host == name || below && strings.HasSuffix(host, "."+name)
 }
 
 // matchCommand matches a command against a pattern where "*" matches any

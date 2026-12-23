@@ -332,6 +332,22 @@ func TestPolicyCase(t *testing.T) {
 	}
 }
 
+// Domains compare in the form connections use.
+func TestMatchDomain(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, host string
+		want          bool
+	}{
+		{"go.dev", "GO.dev.", true}, {"go.dev.", "go.dev", true}, {"*.go.dev", "pkg.go.dev.", true}, {"*.go.dev", "go.dev", true}, {"go.dev", "ago.dev", false},
+		{"b\u00fccher.example", "xn--bcher-kva.example", true}, {"*.b\u00fccher.example", "a.xn--bcher-kva.example", true},
+		{"xn--bcher-kva.example", "BU\u0308CHER.example", true}, {"127.0.0.1", "\uff11\uff12\uff17.0.0.1", true},
+	} {
+		if got := matchDomain(tc.pattern, tc.host); got != tc.want {
+			t.Errorf("matchDomain(%q, %q) = %v", tc.pattern, tc.host, got)
+		}
+	}
+}
+
 // Naming a directory in an allow rule does not allow what is in it.
 func TestPolicyDirectory(t *testing.T) {
 	edit := ToolSpec{Name: "Edit", Edits: true}

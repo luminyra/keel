@@ -9,7 +9,9 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"time"
 
+	"github.com/luminyra/keel/internal/hostname"
 	"github.com/luminyra/keel/sandbox"
 	"github.com/luminyra/trans/client"
 )
@@ -53,25 +55,73 @@ func newWebTransport(base http.RoundTripper, allow []string) (*webTransport, err
 // names and addresses.
 func parseInternal(allow []string) (hosts []string, prefixes []netip.Prefix, err error) {
 	for _, entry := range allow {
+		bad := func(format string, args ...any) error {
+			return fmt.Errorf("allowed internal host %q: "+format+". Write a host name, an IP address or a network, such as \"localhost\", \"10.0.0.5\" or \"10.0.0.0/8\", without a scheme or port, each as an entry of its own",
+				append([]any{entry}, args...)...)
+		}
 		e := strings.TrimSpace(entry)
 		if p, err := netip.ParsePrefix(e); err == nil {
+			if p != p.Masked() {
+				return nil, nil, bad("the address goes on after the first %d bits; write %q for the network or %q for the address", p.Bits(), p.Masked(), p.Addr())
+			}
 			prefixes = append(prefixes, p)
 			continue
 		}
-		if ip, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(e, "["), "]")); err == nil {
+		addr := e
+		if in, ok := strings.CutPrefix(e, "["); ok && strings.HasSuffix(in, "]") && strings.Contains(in, ":") {
+			addr = in[:len(in)-1]
+		}
+		if ip, err := netip.ParseAddr(addr); err == nil {
 			ip = ip.WithZone("")
 			prefixes = append(prefixes, netip.PrefixFrom(ip, ip.BitLen()))
 			continue
 		}
-		if e == "" || strings.ContainsAny(strings.TrimPrefix(e, "*."), "*/:@ ") {
-			return nil, nil, fmt.Errorf("allowed internal host %q: want a host name, an IP address or a network, such as \"localhost\", \"10.0.0.5\" or \"10.0.0.0/8\", without a scheme or port", entry)
+		if strings.ContainsAny(e, "/:@") {
+			return nil, nil, bad("it is not a network, and neither a scheme, a port nor a path belongs here")
 		}
-		hosts = append(hosts, e)
+		name, below := strings.CutPrefix(e, "*.")
+		name, err := hostname.ASCII(name)
+		if err == nil {
+			err = hostname.Check(name)
+		}
+		if err != nil {
+			return nil, nil, bad("%w", err)
+		}
+		if below {
+			name = "*." + name
+		}
+		hosts = append(hosts, name)
 	}
 	return hosts, prefixes, nil
 }
 
+// withHost returns req for the ASCII form of its host. A proxy gets that
+// form, whatever the URL says, so it is the one to check.
+func withHost(req *http.Request) (*http.Request, error) {
+	old := req.URL.Hostname()
+	host, err := hostname.ASCII(old)
+	if err != nil || host == old {
+		return req, err
+	}
+	out := req.Clone(req.Context())
+	if req.Host == req.URL.Host {
+		out.Host = ""
+	}
+	out.URL.Host = host
+	if strings.Contains(host, ":") {
+		out.URL.Host = "[" + host + "]"
+	}
+	if port := req.URL.Port(); port != "" {
+		out.URL.Host += ":" + port
+	}
+	return out, nil
+}
+
 func (t *webTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req, err := withHost(req)
+	if err != nil {
+		return nil, err
+	}
 	host := req.URL.Hostname()
 	if sandbox.AllowsDomain(t.hosts, host) {
 		return t.base.RoundTrip(req)
@@ -102,10 +152,18 @@ func (t *webTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(req)
 }
 
+// lookupTimeout is how long checkHost waits for an answer. Where only the
+// proxy reaches a DNS server, there may never be one.
+const lookupTimeout = 2 * time.Second
+
 // checkHost refuses a host name that leads to an internal address. A name
-// that cannot be looked up passes: behind a proxy, often only the proxy can.
+// that cannot be looked up, or not in time, passes: behind a proxy, often
+// only the proxy can. The answer is not kept, as a name may lead elsewhere
+// at the next request.
 func (t *webTransport) checkHost(ctx context.Context, host string) error {
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	lookup, cancel := context.WithTimeout(ctx, lookupTimeout)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupNetIP(lookup, "ip", host)
 	if err != nil {
 		return ctx.Err()
 	}
@@ -142,6 +200,7 @@ func internalError(u *url.URL, err error) error {
 		err = next
 	}
 	_, reason, _ := strings.Cut(err.Error(), " blocked: ")
+	host := hostname.Same(u.Hostname())
 	return fmt.Errorf("WebFetch does not connect to internal addresses: %s. If this is intended, the user can allow it: "+
-		"add %q to allow_internal under [web] in keel's config.toml, pass --allow-internal %s, or, in a program, set WebOptions.AllowInternal", reason, u.Hostname(), u.Hostname())
+		"add %q to allow_internal under [web] in keel's config.toml, pass --allow-internal %s, or, in a program, set WebOptions.AllowInternal", reason, host, host)
 }

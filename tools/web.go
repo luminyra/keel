@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/internal/hostname"
 )
 
 // WebOptions configure the WebFetch tool.
@@ -149,7 +150,10 @@ func (t *webTool) Scope(call *keel.Call) (keel.Scope, error) {
 		return keel.Scope{}, err
 	}
 	u, _ := webParse(a.URL)
-	return keel.Scope{Domains: []string{strings.ToLower(u.Hostname())}}, nil
+	if _, err := hostname.ASCII(u.Hostname()); err != nil {
+		return keel.Scope{}, err
+	}
+	return keel.Scope{Domains: []string{hostname.Same(u.Hostname())}}, nil
 }
 
 // webRedirect reports a redirect to another host.

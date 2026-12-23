@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -9,6 +10,9 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/luminyra/keel"
 )
 
 // intranet is a server on loopback that counts the requests it gets.
@@ -33,6 +37,7 @@ func TestWebFetchInternal(t *testing.T) {
 	port, hits := intranet(t, nil)
 	for _, host := range []string{
 		"127.0.0.1", "localhost", "LOCALHOST.", "127.1", "2130706433", "0x7f000001", "127.0.0.1.", "0.0.0.0", "[::]", "[::1]", "[::ffff:127.0.0.1]", "[::ffff:7f00:1]",
+		"\uff11\uff12\uff17.\uff10.\uff10.\uff11", "127\u30020\u30020\u30021", "\uff4cocalhost",
 	} {
 		_, text, err := webFetch(t, WebFetch(WebOptions{}), shArgs{"url": "http://" + host + ":" + port + "/"})
 		if err == nil || strings.Contains(text, "INTERNAL") {
@@ -50,7 +55,7 @@ func TestWebFetchInternal(t *testing.T) {
 func TestWebFetchInternalRanges(t *testing.T) {
 	for _, host := range []string{
 		"10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.100.100.200", "224.0.0.1", "255.255.255.255", "198.18.0.1",
-		"[fd00::1]", "[fd00:ec2::254]", "[fe80::1]", "[ff02::1]", "[::ffff:10.0.0.1]", "[::ffff:169.254.169.254]", "[64:ff9b::a9fe:a9fe]", "[2002:7f00:1::]",
+		"[fd00::1]", "[fd00:ec2::254]", "[fe80::1]", "[ff02::1]", "[::ffff:10.0.0.1]", "[::ffff:169.254.169.254]", "[64:ff9b::a9fe:a9fe]", "[::ffff:0:127.0.0.1]", "[2002:7f00:1::]",
 	} {
 		_, _, err := webFetch(t, WebFetch(WebOptions{}), shArgs{"url": "http://" + host + "/"})
 		if err == nil || !strings.Contains(err.Error(), "internal address") {
@@ -68,6 +73,7 @@ func TestWebFetchAllowInternal(t *testing.T) {
 		{"localhost", "localhost", true}, {"LocalHost", "LOCALHOST", true}, {"localhost", "127.0.0.1", false},
 		{"127.0.0.1", "127.0.0.1", true}, {"127.0.0.1", "localhost", true}, {"127.0.0.0/8", "127.0.0.1", true}, {"[::1]", "127.0.0.1", false},
 		{"10.0.0.0/8", "127.0.0.1", false}, {"*.internal", "localhost", false},
+		{"localhost.", "localhost", true}, {"\uff4cocalhost", "localhost", true}, {"localhost", "\uff4cocalhost", true}, {"127.0.0.1", "\uff11\uff12\uff17.0.0.1", true},
 	} {
 		_, text, err := webFetch(t, WebFetch(WebOptions{AllowInternal: []string{tc.allow}}), shArgs{"url": "http://" + tc.host + ":" + port + "/"})
 		if ok := err == nil && strings.Contains(text, "INTERNAL"); ok != tc.ok {
@@ -80,7 +86,8 @@ func TestWebFetchAllowInternal(t *testing.T) {
 			t.Errorf("no %q in: %v", want, err)
 		}
 	}
-	for _, bad := range []string{"", "http://localhost", "localhost:3000", "*", "a.*.b", "10.0.0.0/99"} {
+	for _, bad := range []string{"", "http://localhost", "localhost:3000", "*", "a.*.b", "10.0.0.0/99",
+		"127.1", "10.0.0", "[::1", "::1]", "[10.0.0.1]", "localhost,foo", ".", "*.", "-x", "a\uff0fb", "127.0.0.1/8", "fd00::1/8"} {
 		o := WebOptions{AllowInternal: []string{bad}}
 		if o.Validate() == nil {
 			t.Errorf("%q accepted", bad)
@@ -183,5 +190,82 @@ func TestWebFetchProxy(t *testing.T) {
 	direct := &http.Transport{Proxy: func(*http.Request) (*url.URL, error) { return nil, nil }}
 	if _, _, err := webFetch(t, WebFetch(WebOptions{Client: &http.Client{Transport: direct}}), shArgs{"url": "http://localhost:" + port + "/"}); err == nil {
 		t.Error("a direct connection was not checked")
+	}
+}
+
+// connectProxy is a proxy that only notes what it is asked to connect to.
+func connectProxy(t *testing.T) (*url.URL, *[]string) {
+	t.Helper()
+	asked := new([]string)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		*asked = append(*asked, r.Host)
+		if r.Method == http.MethodConnect {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "PAGE")
+	}))
+	t.Cleanup(srv.Close)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u, asked
+}
+
+// A proxy gets host names in ASCII, so that is what must be checked.
+func TestWebFetchProxyUnicode(t *testing.T) {
+	proxy, asked := connectProxy(t)
+	o := WebOptions{Client: &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxy)}}}
+	for _, scheme := range []string{"http", "https"} {
+		for _, host := range []string{
+			"\uff11\uff12\uff17.\uff10.\uff10.\uff11", "\uff11\uff16\uff19\u3002\uff12\uff15\uff14\u3002\uff11\uff16\uff19\u3002\uff12\uff15\uff14", "127\u30020\u30020\u30021", "\uff4cocalhost", "\uff11\uff12\uff17.1", "a\uff0fb.test",
+		} {
+			if _, _, err := webFetch(t, WebFetch(o), shArgs{"url": scheme + "://" + host + "/"}); err == nil || len(*asked) > 0 {
+				t.Errorf("%s://%s: %v, the proxy was asked for %q", scheme, host, err, *asked)
+			}
+			*asked = nil
+		}
+	}
+	fakeDNS(t, "93.184.216.34")
+	if _, _, err := webFetch(t, WebFetch(o), shArgs{"url": "http://b\u00fccher.example/"}); err != nil || len(*asked) != 1 || (*asked)[0] != "xn--bcher-kva.example" {
+		t.Errorf("%v, the proxy was asked for %q", err, *asked)
+	}
+}
+
+// Without an answer from the local DNS, the proxy decides, and soon.
+func TestWebFetchProxyDeadDNS(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0") // never answers
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	old := net.DefaultResolver
+	defer func() { net.DefaultResolver = old }()
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, "udp", pc.LocalAddr().String())
+	}}
+	proxy, _ := connectProxy(t)
+	o := WebOptions{Client: &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxy)}}}
+	start := time.Now()
+	_, text, err := webFetch(t, WebFetch(o), shArgs{"url": "http://go.dev/"})
+	if took := time.Since(start); err != nil || !strings.Contains(text, "PAGE") || took > 10*time.Second {
+		t.Errorf("after %v: %q %v", took, text, err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := WebFetch(o).Run(ctx, &keel.Call{Args: []byte(`{"url":"http://go.dev/"}`)}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a call that is over: %v", err)
+	}
+}
+
+// Rules hold for every spelling of a host.
+func TestWebFetchScopeHost(t *testing.T) {
+	for in, want := range map[string]string{"GO.dev": "go.dev", "\uff47o.dev": "go.dev", "go.dev.": "go.dev", "b\u00fccher.example": "xn--bcher-kva.example", "a\uff0fb": ""} {
+		sc, err := WebFetch(WebOptions{}).(keel.Scoper).Scope(&keel.Call{Args: []byte(`{"url":"http://` + in + `/"}`)})
+		if want == "" && err == nil || want != "" && (err != nil || len(sc.Domains) != 1 || sc.Domains[0] != want) {
+			t.Errorf("scope of %q = %q, %v", in, sc.Domains, err)
+		}
 	}
 }

@@ -36,6 +36,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Behind a proxy, WebFetch waits two seconds at most for the local DNS before it leaves a name to the proxy. Where DNS never answered, every fetch failed after 30 seconds.
+- Rules such as `WebFetch(domain:bücher.example)` match the host however it is written: in Unicode, in its `xn--` form or with a trailing dot.
 - `Write` and `apply_patch` create the file that a dangling symbolic link names. They replaced the link with a file, though the permission rules were checked for the file it names.
 - `kimi-k3` models, `kimi-k3.1-pro` among them, have a context window of 1,048,576 tokens, accept images and answer with up to 131,072 tokens, the API's default. They were taken for K2 models, with 256,000 tokens and no images.
 - Grep and Glob search a directory that is a symbolic link. They found nothing in it, also when it was the working directory.
@@ -48,6 +50,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - WebFetch fetched whatever address the model gave it, such as `http://169.254.169.254/` or an admin port on localhost. It now checks the address of each connection, with the guard of trans, so that DNS names and redirects do not lead inside either. Behind a proxy it checks what names resolve to locally; the README says what is left to the proxy.
 - `Read` deny rules could be passed by: Grep on the file or a directory above it; Glob, for names; another case, such as `.ENV`, or another Unicode form of the name, on file systems that take them for the same file; `/private/tmp/…` for a file beneath `/tmp` on macOS, and the like, when the working directory or the rule was reached through a symbolic link; links whose target has `..` after another link; `*** Move to:` in apply_patch; `@path` imports in instruction files and skills, whose text went into the system prompt. Edit, Write and apply_patch rules had the same gaps with case and links.
 - A command in the background could turn a symbolic link elsewhere between the check of the permission rules and the use of the file. Read and Grep then returned the content of denied files, or of files outside the project that need approval, and Edit, Write and apply_patch changed or deleted them. The file tools now compare where the opened file really is with what was checked, and read from the file they opened. Instruction files are read the same way.
+- Behind a proxy, WebFetch let internal addresses through that were written in other characters, such as `https://１２７.０.０.１/`: it checked the host as written, and the proxy got `127.0.0.1`.
+- WebFetch refuses `::ffff:0:a.b.c.d`, an IPv4 address in translated form, when the IPv4 address is internal (needs the trans release after v0.7.1).
+- `allow_internal` rejects entries that had no effect, such as `127.1` or `localhost,foo`, and networks with bits beyond their prefix, such as `127.0.0.1/8`, which allowed more than they seem to.
 - apply_patch told whether a line was in a file that `Read` rules deny, by applying or not finding it, and Write that the file existed. While keel wrote a file of `deny_read`, a command in the background could read the temporary copy, and on Linux the new file.
 - On macOS, rules did not see a file named by one of the system's other paths, such as `/System/Volumes/Data/…`, `/.nofollow/…` or `/.vol/…`, or by a link to one, and `deny_read` entries written that way had no effect. An entry whose real path the system does not tell is now an error.
 - Rules with wildcards, such as `Read(config*)`, could be passed by with another Unicode form of the name, such as `conﬁg.json` with a ligature, and `Read(é*)` missed files whose name has `é` as two characters.
