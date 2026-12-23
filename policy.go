@@ -90,6 +90,9 @@ type Rule struct {
 }
 
 // ParseRule parses a rule such as "Bash(go test *)" with the given effect.
+// It fails for a pattern of a file tool or of WebFetch that cannot match
+// anything, such as Read({.env,x}) or WebFetch(go.dev), and says what to
+// write. "\\" before a character takes it as it is.
 func ParseRule(effect Effect, s string) (Rule, error) {
 	s = strings.TrimSpace(s)
 	r := Rule{Effect: effect, Tool: s}
@@ -106,6 +109,9 @@ func ParseRule(effect Effect, s string) (Rule, error) {
 	case Allow, Ask, Deny:
 	default:
 		return Rule{}, fmt.Errorf("keel: rule %q: unknown effect %q", s, effect)
+	}
+	if err := r.check(); err != nil {
+		return Rule{}, fmt.Errorf("keel: rule %s: %w", s, err)
 	}
 	return r, nil
 }
@@ -198,6 +204,9 @@ func matchPath(pattern, p, dir string) bool {
 }
 
 var globEscaper = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`)
+
+// plain escapes what ParseRule or a pattern would not take as it is.
+var plain = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`, `{`, `\{`, `}`, `\}`, `,`, `\,`)
 
 // literal returns a pattern that matches the directory itself, whatever
 // characters its name has.
@@ -506,7 +515,7 @@ func suggest(name string, sc Scope) string {
 	case len(sc.Domains) == 1:
 		return name + "(domain:" + sc.Domains[0] + ")"
 	case len(sc.Paths) == 1:
-		return name + "(//" + strings.TrimPrefix(filepath.ToSlash(filepath.Dir(sc.Paths[0])), "/") + "/**)"
+		return name + "(//" + strings.TrimPrefix(plain.Replace(filepath.ToSlash(filepath.Dir(sc.Paths[0]))), "/") + "/**)"
 	case len(sc.Commands) == 0 && len(sc.Paths) == 0 && len(sc.Domains) == 0:
 		return name
 	}

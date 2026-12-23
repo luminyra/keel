@@ -516,6 +516,21 @@ func TestProjectConfigTrust(t *testing.T) {
 	}
 }
 
+// A rule that cannot match stops the start; one for a tool that is not
+// there may be meant for another day.
+func TestRuleMistakes(t *testing.T) {
+	e := newEnv(t, turn{text: "ok"})
+	for _, args := range [][]string{{"--deny", "Read({.env,x})"}, {"--allow", "WebFetch(go.dev)"}} {
+		if code, _, errs := e.run("", append(args, "-p", "hi")...); code == 0 || !strings.Contains(errs, "write") || len(e.fake.requests()) != 0 {
+			t.Errorf("%s: %d %s", args, code, errs)
+		}
+	}
+	code, _, errs := e.run("", "-p", "--deny", "read(.env)", "--deny", "Nope", "--deny", "mcp__x__y", "--deny", "Rea*(.env)", "--deny", "apply_patch(x)", "hi")
+	if code != 0 || strings.Count(errs, "has no effect") != 2 || !strings.Contains(errs, "did you mean Read?") || !strings.Contains(errs, `"Nope"`) {
+		t.Errorf("%d %s", code, errs)
+	}
+}
+
 // Instructions import files from outside the project only when the user's
 // config or a flag allows it; the project cannot, even when trusted.
 func TestAllowImports(t *testing.T) {

@@ -3,6 +3,7 @@ package keel
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -329,6 +330,46 @@ func TestPolicyCase(t *testing.T) {
 	}
 	if got := check(Allow, "Read(x)", edit, ModeAcceptEdits, ".GIT/config"); got != want {
 		t.Errorf("edit of .GIT/config = %s, want %s", got, want)
+	}
+}
+
+// A rule that could never match is an error that says what to write.
+func TestParseRuleMistakes(t *testing.T) {
+	for rule, hint := range map[string]string{
+		"Read([.env)": "[", `Read(.env\)`: "\\", "Read({.env,x})": "Read(.env), Read(x)", "Edit(src/*.{ts,tsx})": "Edit(src/*.ts), Edit(src/*.tsx)", "Read(a{b)": "\\{",
+		"Read( .env )": "Read(.env)", "Read(.env, secrets)": "Read(.env), Read(secrets)", "Grep(.env,secrets)": "Grep(.env), Grep(secrets)",
+		`Read(".env")`: "Read(.env)", "Write('.env')": "Write(.env)", "Read(!.env)": "no exceptions", "Read(.env:*)": "Read(.env)",
+		"Read(domain:go.dev)": "WebFetch", "WebFetch(go.dev)": "WebFetch(domain:go.dev)", "WebFetch(https://go.dev/x)": "WebFetch(domain:go.dev)",
+		"WebFetch(domain:https://go.dev)": "WebFetch(domain:go.dev)", "WebFetch(domain:)": "domain:", "WebFetch(domain:*)": "WebFetch", "WebFetch(domain:go.dev:80)": "host",
+		"WebFetch(domain:a,b)": "host", "WebFetch(domain:a.*.b)": "host",
+	} {
+		for _, effect := range []Effect{Allow, Ask, Deny} {
+			if _, err := ParseRule(effect, rule); err == nil || !strings.Contains(err.Error(), hint) {
+				t.Errorf("%s: %v, want a hint at %q", rule, err, hint)
+			}
+		}
+	}
+	for _, rule := range []string{
+		"Read", "Read()", "Read(app/[slug]/*.tsx)", `Read(a\{b\,c)`, `Read(\!x)`, "Read(**.env)", "Read(a b.txt)", "Read(//C:/x)", `Bash(echo {a,b}, "c" *)`, "Bash(go test:*)", "mine({a,b)", "*(.env)",
+		"WebFetch(domain:*.go.dev)", "WebFetch(domain:127.0.0.1)", "WebFetch(domain:::1)", "WebFetch(domain:[::1])", "WebFetch(domain:b\u00fccher.example)", "mcp__x__*",
+	} {
+		if _, err := ParseRule(Deny, rule); err != nil {
+			t.Errorf("%s: %v", rule, err)
+		}
+	}
+}
+
+// The rule offered for a call covers it, whatever its path contains.
+func TestSuggestCovers(t *testing.T) {
+	for _, dir := range []string{"/w/app/[slug]", "/w/{a,b}", "/w/ a, b ", `/w/"q"`, "/w/a*?", "/w/!x", "/w/b\u00e9:*"} {
+		sc := Scope{Paths: []string{dir + "/f"}}
+		s := suggest("Edit", sc)
+		r, err := ParseRule(Allow, s)
+		if err != nil {
+			t.Errorf("%s: %v", s, err)
+		} else if !r.match("Edit", sc, "/elsewhere") || r.match("Edit", Scope{Paths: []string{"/w/other/f"}}, "/elsewhere") {
+			t.Errorf("%s does not cover %s alone", s, sc.Paths)
+		}
 	}
 }
 

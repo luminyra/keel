@@ -129,6 +129,7 @@ func (a *app) setup() error {
 	for i, t := range ts {
 		toolNames[i] = t.Spec().Name
 	}
+	a.checkRuleTools(policy.Rules, toolNames)
 	appendText := strings.TrimSpace(strings.TrimSpace(a.cfg.SystemAppend+"\n\n"+a.opts.appendSystem) + mcpPrompt)
 	system := project.SystemPrompt(project.PromptOptions{Dir: a.dir, Append: appendText, Docs: docs, Skills: skills, ToolNames: toolNames})
 
@@ -215,6 +216,26 @@ func (a *app) policy() (keel.Policy, error) {
 		return keel.Policy{}, err
 	}
 	return keel.Policy{Mode: mode, Rules: rules}, nil
+}
+
+// checkRuleTools warns about rules for tools that do not exist. They may be
+// tools of an MCP server that is not there now, so it is not an error.
+func (a *app) checkRuleTools(rules []keel.Rule, names []string) {
+	// Tools that depend on the model or the project.
+	names = append(slices.Clone(names), "apply_patch", "Skill")
+	for _, r := range rules {
+		prefix, wild := strings.CutSuffix(r.Tool, "*")
+		if strings.HasPrefix(r.Tool, "mcp__") || slices.ContainsFunc(names, func(n string) bool {
+			return n == r.Tool || wild && strings.HasPrefix(n, prefix)
+		}) {
+			continue
+		}
+		hint := ""
+		if i := slices.IndexFunc(names, func(n string) bool { return strings.EqualFold(n, r.Tool) }); i >= 0 {
+			hint = "; did you mean " + names[i] + "?"
+		}
+		a.warn("the %s rule %q has no effect: there is no tool named %q%s", r.Effect, r, r.Tool, hint)
+	}
 }
 
 // localTools returns the file, todo, shell and web tools for a model that

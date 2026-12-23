@@ -25,6 +25,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Behavior change:** `@path` imports in the instruction files of a project load only files of the project, by where the path really leads. Before, `AGENTS.md` could import `@~/notes.md` or any other file. `keel` warns about what it left out and how to allow it; `project.Load` leaves it out silently. An `AGENTS.md` that is a link out of the project needs the same permission. Imports of your global instruction file are not restricted, unless it is in the project.
 - **Behavior change:** Edit, Write and apply_patch refuse to change, replace, move or delete a file that a `Read` rule denies, with the same error whether it exists or not. They can still create one. Before, only Edit and `*** Move to:` did.
 - **Behavior change:** Edit, Write and apply_patch refuse to change files that the sandbox's `deny_read` lists. In a program, set `tools.Options.Sandbox`.
+- **Behavior change:** `ParseRule` fails for patterns of the file tools and WebFetch that have braces, commas, quotes or spaces around them, `!`, unclosed brackets or no `domain:`, and says what to write. Such rules were accepted and matched nothing, so a deny rule like `Read({.env,x})` protected nothing. `keel` does not start with one. It warns about rules that name no tool, such as `read(.env)`.
 - **Behavior change:** deny and ask rules ignore case where the file system does. A rule such as `Read(Makefile)` now also covers `makefile` on a Mac.
 - `sqlstore` requires the cask release after v0.7.0, for `cask.SplitName`.
 - `sqlstore.Store.List` returns the 1,000 most recently updated sessions instead of all of them, and reads them with their titles in one query instead of one query per session.
@@ -36,6 +37,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- "Always allow" for a file in a directory whose name has `*`, `?`, `[` or `\` in it, such as `app/[slug]`, covers that directory. The rule matched nothing, so the next call asked again.
 - Behind a proxy, WebFetch waits two seconds at most for the local DNS before it leaves a name to the proxy. Where DNS never answered, every fetch failed after 30 seconds.
 - Rules such as `WebFetch(domain:bücher.example)` match the host however it is written: in Unicode, in its `xn--` form or with a trailing dot.
 - `Write` and `apply_patch` create the file that a dangling symbolic link names. They replaced the link with a file, though the permission rules were checked for the file it names.
