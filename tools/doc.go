@@ -27,8 +27,8 @@
 // keeps track of the reads. Edit keeps a file's line endings and byte order
 // mark, and when old_string does not match exactly, it accepts a single
 // match that differs only in typographic quotes, dashes, spaces or trailing
-// whitespace. Glob and Grep skip the .git directory and what .gitignore
-// files exclude.
+// whitespace. Glob and Grep skip the .git directory, what .gitignore files
+// exclude, and files that a deny rule for Read, such as Read(.env), covers.
 //
 // With [Options].Checkpoints, Write, Edit and apply_patch keep each file's
 // content before and after they change it, so that [Checkpoints.Rewind]

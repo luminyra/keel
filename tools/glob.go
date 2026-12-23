@@ -20,7 +20,7 @@ const globDescription = `Finds files by name pattern.
 
 - Patterns use "*" within a path segment, "**" across directories and {a,b} alternatives, such as "**/*.go" or "src/**/*.{ts,tsx}".
 - path is the directory to search, by default the working directory.
-- Files ignored by .gitignore and the .git directory are skipped.
+- Files ignored by .gitignore, the .git directory and files the permission rules deny are skipped.
 - Returns absolute paths, most recently modified first, at most 100.`
 
 type globArgs struct {
@@ -113,8 +113,9 @@ func (t *globTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 		mod  time.Time
 	}
 	var hits []hit
+	denied := call.ReadDenied()
 	err = walkTree(ctx, root, func(abs, rel string, d fs.DirEntry) error {
-		if d.IsDir() || !matchAny(patterns, rel) {
+		if d.IsDir() || !matchAny(patterns, rel) || denied != nil && denied(abs) {
 			return nil
 		}
 		info, err := d.Info()
@@ -205,9 +206,11 @@ func expandBraces(p string) []string {
 // the slash path relative to root.
 func walkTree(ctx context.Context, root string, fn func(abs, rel string, d fs.DirEntry) error) error {
 	ig := newIgnorer(root)
-	return filepath.WalkDir(root, func(abs string, d fs.DirEntry, err error) error {
+	// The separator makes the walk enter a root that is a symbolic link.
+	top := strings.TrimSuffix(root, string(filepath.Separator)) + string(filepath.Separator)
+	return filepath.WalkDir(top, func(abs string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if abs == root {
+			if abs == top {
 				return err
 			}
 			return nil // unreadable entries are skipped
@@ -215,9 +218,9 @@ func walkTree(ctx context.Context, root string, fn func(abs, rel string, d fs.Di
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if abs == root {
+		if abs == top {
 			if d.IsDir() {
-				ig.load(abs)
+				ig.load(root)
 			}
 			return nil
 		}

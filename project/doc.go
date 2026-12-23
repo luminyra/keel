@@ -12,7 +12,8 @@
 // CLAUDE.local.md. A global file comes first: ~/.keel/AGENTS.md, or
 // ~/.claude/CLAUDE.md when there is no keel one. Lines may import other
 // files with @path; imports are followed up to four levels deep, outside
-// code blocks, and each file is read once. The total is capped at 32 KiB.
+// code blocks, and each file is read once. [InstructionOptions].Skip leaves
+// out files, such as those the permission rules deny. The total is capped at 32 KiB.
 //
 // # Skills
 //

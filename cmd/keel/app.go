@@ -107,7 +107,7 @@ func (a *app) setup() error {
 	if err != nil {
 		return err
 	}
-	docs, skills := a.projectFiles()
+	docs, skills := a.projectFiles(policy.ReadDenied(a.dir))
 	if len(skills) > 0 {
 		ts = append(ts, project.SkillTool(skills))
 	}
@@ -257,9 +257,16 @@ func (a *app) bashOptions() (tools.BashOptions, error) {
 }
 
 // projectFiles reads the instruction files and skills. Files that cannot
-// be read are left out with a warning.
-func (a *app) projectFiles() ([]project.Doc, []project.Skill) {
-	docs, err := project.Instructions(a.dir, project.InstructionOptions{})
+// be read, or that denied reports, are left out with a warning.
+func (a *app) projectFiles(denied func(path string) bool) ([]project.Doc, []project.Skill) {
+	skip := func(p string) bool {
+		if denied == nil || !denied(p) {
+			return false
+		}
+		a.warn("the permission rules deny reading %s; it is left out of the prompt", p)
+		return true
+	}
+	docs, err := project.Instructions(a.dir, project.InstructionOptions{Skip: skip})
 	if err != nil {
 		a.warn("instructions: %v", err)
 	}
@@ -267,7 +274,7 @@ func (a *app) projectFiles() ([]project.Doc, []project.Skill) {
 	if err != nil {
 		a.warn("skills: %v", err)
 	}
-	return docs, skills
+	return docs, slices.DeleteFunc(skills, func(s project.Skill) bool { return skip(s.Path) })
 }
 
 // connectMCP connects to the configured MCP servers and returns their tools

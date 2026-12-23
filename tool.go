@@ -88,6 +88,9 @@ type Call struct {
 
 	session *Session
 	run     *Run
+	// For ReadDenied: the policy's rules, and whether the tool only reads.
+	rules    []Rule
+	readOnly bool
 }
 
 // EndRun ends the run the call belongs to, for hooks and tools that find it

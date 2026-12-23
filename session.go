@@ -857,6 +857,7 @@ func (s *Session) execute(rs *runState, last *Message, calls []loom.ToolCall) (S
 			continue
 		}
 		p.tool, p.spec = tool, tool.Spec()
+		call.rules, call.readOnly = s.agent.Policy.Rules, p.spec.ReadOnly
 		if started[tc.ID] {
 			if p.spec.ReadOnly || p.spec.Idempotent {
 				p.rerun = true

@@ -35,6 +35,11 @@ type InstructionOptions struct {
 	// exist. Nil reads ~/.keel/AGENTS.md, or ~/.claude/CLAUDE.md when the
 	// first does not exist. An empty, non-nil slice reads none.
 	Global []string
+	// Skip, when not nil, leaves out the files it reports true for, among
+	// them files that others import with @path. Give it
+	// [keel.Policy.ReadDenied], so that a project cannot put a file into
+	// the prompt that the permission rules deny reading.
+	Skip func(path string) bool
 	// Budget caps the total bytes of all files. Zero is 32 KiB.
 	Budget int
 }
@@ -93,7 +98,7 @@ func Instructions(dir string, o InstructionOptions) ([]Doc, error) {
 		}
 	}
 
-	c := &collector{seen: map[string]bool{}, left: budget, budget: budget}
+	c := &collector{seen: map[string]bool{}, left: budget, budget: budget, skip: o.Skip}
 	for _, f := range files {
 		if err := c.add(f, 0); err != nil {
 			return c.docs, err
@@ -155,6 +160,7 @@ type collector struct {
 	left   int
 	budget int
 	full   bool
+	skip   func(path string) bool
 }
 
 // add reads file p, unless it was read before, then the files it imports.
@@ -171,7 +177,7 @@ func (c *collector) add(p string, depth int) error {
 	if real, err := filepath.EvalSymlinks(abs); err == nil {
 		key = real
 	}
-	if c.seen[key] {
+	if c.seen[key] || c.skip != nil && isFile(abs) && c.skip(abs) {
 		return nil
 	}
 	data, err := os.ReadFile(abs)

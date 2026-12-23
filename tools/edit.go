@@ -75,6 +75,10 @@ func (t *editTool) Scope(call *keel.Call) (keel.Scope, error) {
 	if err := call.Decode(&a); err != nil {
 		return keel.Scope{}, err
 	}
+	// The result shows the lines around the change.
+	if err := refuseUnreadable(t.o, call, a.FilePath); err != nil {
+		return keel.Scope{}, err
+	}
 	return scopeOf(t.o, call, a.FilePath)
 }
 

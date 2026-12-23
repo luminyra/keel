@@ -337,7 +337,7 @@ func SkillTool(skills []Skill) keel.Tool {
 		Skill string `json:"skill"`
 		Args  string `json:"args,omitzero"`
 	}
-	return keel.Func(spec, func(_ context.Context, _ *keel.Call, in args) (keel.Result, error) {
+	return keel.Func(spec, func(_ context.Context, call *keel.Call, in args) (keel.Result, error) {
 		name := strings.TrimPrefix(strings.TrimSpace(in.Skill), "/")
 		sk, ok := byName[name]
 		if !ok {
@@ -345,6 +345,9 @@ func SkillTool(skills []Skill) keel.Tool {
 		}
 		if sk.DisableModelInvocation {
 			return keel.Errorf("The skill %q can only be invoked by the user.", name), nil
+		}
+		if denied := call.ReadDenied(); denied != nil && denied(sk.Path) {
+			return keel.Errorf("The permission rules deny reading the skill %q.", name), nil
 		}
 		body := sk.Body
 		if strings.Contains(body, "$ARGUMENTS") {

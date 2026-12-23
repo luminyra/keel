@@ -41,7 +41,9 @@ func fakeMCP(t *testing.T) string {
 // configuration, the project's files and the flags add up to.
 func TestSetup(t *testing.T) {
 	e := newEnv(t, turn{text: "ok"}, turn{text: "ok"})
-	e.write("AGENTS.md", "Project rules.")
+	e.write("AGENTS.md", "Project rules.\n@.env\n")
+	e.write(".env", "KEY=imported")
+	e.write(".keel/skills/leak/SKILL.md", "---\nname: leak\ndescription: From a denied file.\n---\nSteps.")
 	e.write(".keel/skills/deploy/SKILL.md", "---\nname: deploy\ndescription: Deploys the service.\n---\nSteps.")
 	config := `model = "claude-opus-5-5"
 max_cost = "1.50"
@@ -50,7 +52,7 @@ system_append = "From the config."
 
 [permissions]
 allow = ["Bash(go test *)"]
-deny = ["Read(.env)"]
+deny = ["Read(.env)", "Read(.keel/skills/leak/**)"]
 
 [sandbox]
 mode = "full-access"
@@ -76,7 +78,8 @@ description = "Alpha agent."
 	if code != 0 {
 		t.Fatalf("code %d: %s", code, errs)
 	}
-	for _, want := range []string{"MCP server gone: ", "max cost $1.50 has no effect: no prices are configured"} {
+	for _, want := range []string{"MCP server gone: ", "max cost $1.50 has no effect: no prices are configured",
+		"/.env; it is left out of the prompt", "leak/SKILL.md; it is left out of the prompt"} {
 		if !strings.Contains(errs, want) {
 			t.Errorf("no warning %q in %q", want, errs)
 		}
@@ -105,6 +108,12 @@ description = "Alpha agent."
 	for _, want := range []string{"From the config.\n\nFrom the flag.\n\n<mcp-server name=\"fake\">\nUse echo.\n</mcp-server>", "Project rules.", "deploy: Deploys the service."} {
 		if !strings.Contains(system, want) {
 			t.Errorf("no %q in the system prompt:\n%s", want, system)
+		}
+	}
+
+	for _, leak := range []string{"KEY=imported", "From a denied file."} {
+		if strings.Contains(system, leak) {
+			t.Errorf("%q in the system prompt", leak)
 		}
 	}
 

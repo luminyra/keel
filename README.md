@@ -210,6 +210,17 @@ The decision for each call, in order:
 
 Paths follow gitignore: `src/**`, `/src/**` and `./src/**` are relative to the working directory, `../shared/**` is beside it, `//etc/**` is absolute, `~/` is your home, a trailing `/` covers what is beneath a directory, and a bare name such as `.env` matches at any depth, while `/.env` and `./.env` match only the one in the working directory. A path reached through a symbolic link counts as both the link and where it leads: a link inside the project to a file outside is outside, and deny rules for either path apply. `Bash(npm run *)` matches `npm run test` and also `npm run`; a command line joined with `&&`, `;` or `|` must have every part allowed. Variable assignments before a command stay part of it, except harmless ones such as `LANG`, `LC_*` and `TZ`: `Bash(git diff *)` does not cover `GIT_EXTERNAL_DIFF=x git diff`. Hooks run first and may allow, deny, ask, rewrite the arguments, or end the run with `Call.EndRun`.
 
+A deny rule for `Read` with a path covers everything that reads files without a shell:
+
+- Grep and Glob leave out the files it denies, without saying so, and return the rest. A call that names a denied file or directory is denied. The same holds for every other read-only tool whose `Scoper` reports paths; a tool of yours that walks directories asks `Call.ReadDenied` about each file.
+- Edit, whose result shows the lines around a change, and `*** Move to:` in apply_patch refuse files that must not be read. To forbid all changes to a file, deny `Edit`, `Write` and `apply_patch` too.
+- The command `keel` leaves denied files out of the system prompt: instruction files, what they import with `@path`, and skills. With the library, pass `Policy.ReadDenied` to `project.InstructionOptions.Skip`.
+- Subagents have the same rules.
+
+Deny and ask rules ignore case where the file system does, so `Read(.env)` also stops `.ENV` on a Mac. keel asks the file system that holds the file, not the operating system, and assumes the stricter answer when it cannot tell. Allow rules always match the exact spelling. A rule without a pattern, such as `Read`, denies that tool only, and an ask rule asks only for the tool it names.
+
+Path rules do not cover MCP tools, whose arguments keel does not understand: deny the tool itself, such as `mcp__files__*`. They do not see hard links either.
+
 Shell commands that only read, such as `ls`, `git status` or `go list`, run without approval. Keel refuses that shortcut for commands with options that write or run programs (`sort --compress-program`, `git grep -O`, `go list -toolexec`, `tree -o`), commands named by a path outside `/bin` and `/usr/bin`, commands after variable assignments, and, for commands other than plain readers like `cat` and `grep`, words the shell expands from a glob or substitution, which could turn into such options. Shell commands run with git's `safe.bareRepository` set to `explicit`, so that a repository the agent wrote cannot configure programs for git to run.
 
 ### Approve calls

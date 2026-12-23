@@ -11,8 +11,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `sqlstore.Store.CreateTables` creates the tables and indexes that do not exist, in the transaction in its context if there is one, for programs that do not add `Schema` to their migrations.
 - `Call.EndRun` lets a `BeforeTool` or `AfterTool` hook, or a tool, end the run: calls that have not started are not run, the model is not asked again, and the run ends as `StatusAborted` with the reason in `Outcome.Error`. In a subagent it ends the parent's run too.
 
+- `Policy.ReadDenied` and `Call.ReadDenied` report whether a deny rule keeps a file from being read, for tools that walk directories and programs that build prompts. `project.InstructionOptions.Skip` leaves files out of the instructions.
+
 ### Changed
 
+- **Behavior change:** deny rules for `Read` with a path, such as `Read(.env)` or `Read(secrets/**)`, cover every read-only tool that reports paths. Grep and Glob leave out denied files and return the rest; a call that names a denied file or directory is denied. Deny rules for `Grep` and `Glob` filter their results the same way. See Security.
+- **Behavior change:** deny and ask rules ignore case where the file system does. A rule such as `Read(Makefile)` now also covers `makefile` on a Mac.
 - `sqlstore` requires the cask release after v0.7.0, for `cask.SplitName`.
 - `sqlstore.Store.List` returns the 1,000 most recently updated sessions instead of all of them, and reads them with their titles in one query instead of one query per session.
 - The sandbox's network proxy keeps connections for plain HTTP requests instead of dialing for each one. HTTPS goes through tunnels and is not affected.
@@ -23,11 +27,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Grep and Glob search a directory that is a symbolic link. They found nothing in it, also when it was the working directory.
 - `keel` picks a default model, `kimi-k3.1-pro`, when `MOONSHOT_API_KEY` is the only key set. It said that no model was configured.
 - `keel` honors `"continue": false` and `stopReason` in the output of command hooks, as Claude Code does. They were read and ignored, so the run went on. A `pre_tool_use` or `post_tool_use` hook ends the run, `user_prompt_submit` rejects the prompt, and `stop` lets the run finish whatever other stop hooks want.
 
 ### Security
 
+- `Read` deny rules could be passed by: Grep on the file or a directory above it; Glob, for names; another case, such as `.ENV`, or another Unicode form of the name, on file systems that take them for the same file; `/private/tmp/…` for a file beneath `/tmp` on macOS, and the like, when the working directory or the rule was reached through a symbolic link; links whose target has `..` after another link; `*** Move to:` in apply_patch; `@path` imports in instruction files and skills, whose text went into the system prompt. Edit, Write and apply_patch rules had the same gaps with case and links.
+- Edits in `.GIT` or `.Keel` ask for approval, as those in `.git` and `.keel` do, where the file system takes them for the same directory.
 - Path rules with a leading `./` or `/` apply to dotfiles. `Read(./.env)`, `Edit(/.env)` or `Write(./.github/**)` lost the dot along with the prefix and matched nothing, so a deny or ask rule was skipped without a word, and `./.env` matched a file named `env` instead.
 - Path rules also hold when they contain `../`, `.//` or `/./`, when they end in `/` after a `./`, `/`, `~/` or `//` prefix, such as `Read(~/.ssh/)`, and when the name of the working directory contains `*`, `?`, `[` or `\`. Such rules matched nothing, or `./../x` a file inside the working directory. Allow rules written this way now take effect too, so review them.
 

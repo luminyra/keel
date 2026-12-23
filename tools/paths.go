@@ -2,12 +2,14 @@ package tools
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/internal/fspath"
 )
 
 // Options configures the file tools.
@@ -148,48 +150,23 @@ func withReal(call *keel.Call, abs string) []string {
 	return []string{abs, real}
 }
 
-// realPath resolves the symbolic links in an absolute path, including a
-// dangling last one, and keeps the part that does not exist as it is.
-// Links directly beneath the root, such as /tmp on macOS, are kept: the
-// system made them, and rules name their paths.
-func realPath(p string) string {
-	for range 40 {
-		next, done := realStep(p)
-		if done {
-			return next
-		}
-		p = next
-	}
-	return p
-}
+// realPath resolves the symbolic links in an absolute path. Links directly
+// beneath the root, such as /tmp on macOS, are kept: the system made them,
+// and rules name their paths.
+func realPath(p string) string { return fspath.Real(p, true) }
 
-// realStep resolves the first symbolic link of p. done reports that p has
-// none left.
-func realStep(p string) (string, bool) {
-	segs := strings.Split(strings.TrimPrefix(filepath.Clean(p), string(filepath.Separator)), string(filepath.Separator))
-	cur := string(filepath.Separator)
-	for i, seg := range segs {
-		if seg == "" {
-			continue
-		}
-		next := filepath.Join(cur, seg)
-		info, err := os.Lstat(next)
-		if err != nil {
-			return filepath.Join(append([]string{next}, segs[i+1:]...)...), true
-		}
-		if info.Mode()&os.ModeSymlink != 0 && cur != string(filepath.Separator) {
-			target, err := os.Readlink(next)
-			if err != nil {
-				return p, true
-			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(cur, target)
-			}
-			return filepath.Join(append([]string{target}, segs[i+1:]...)...), false
-		}
-		cur = next
+// refuseUnreadable fails for a tool that would show the content of the file
+// at p, or move it where it can be read, although a rule denies reading it.
+func refuseUnreadable(o Options, call *keel.Call, p string) error {
+	denied := call.ReadDenied()
+	if denied == nil {
+		return nil
 	}
-	return cur, true
+	abs, err := o.resolve(call, p)
+	if err == nil && denied(abs) {
+		err = fmt.Errorf("the permission rules deny reading %s", abs)
+	}
+	return err
 }
 
 // Files returns the file tools: Read, Write, Edit, Glob and Grep.

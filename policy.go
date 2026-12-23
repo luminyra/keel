@@ -5,11 +5,12 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
-	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/luminyra/keel/internal/fspath"
 )
 
 // Mode is a permission mode: how much the agent may do without asking.
@@ -72,6 +73,12 @@ const (
 // directory, with or without a leading "/" or "./", "~/" for the home
 // directory, "//" for the file system root. A trailing "/" covers what is
 // beneath a directory.
+//
+// A deny rule for Read also covers every other read-only tool that reports
+// paths: Grep and Glob leave out the files it denies. Deny and ask rules
+// ignore case where the file system does; allow rules never do. Path rules
+// do not cover Bash, whose commands are not searched for file names: what
+// commands may read is up to the sandbox, see the package sandbox.
 type Rule struct {
 	Effect  Effect
 	Tool    string
@@ -182,29 +189,10 @@ func wildcard(pattern, s string) bool {
 }
 
 // matchPath matches an absolute, clean path against a gitignore-style
-// pattern.
+// pattern, exactly as spelled.
 func matchPath(pattern, p, dir string) bool {
-	if strings.HasSuffix(pattern, "/") {
-		pattern += "**"
-	}
-	switch {
-	case strings.HasPrefix(pattern, "//"):
-		pattern = pattern[1:]
-	case strings.HasPrefix(pattern, "~/"):
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return false
-		}
-		pattern = literal(home) + pattern[1:]
-	case !strings.Contains(strings.TrimSuffix(strings.TrimSuffix(pattern, "**"), "/"), "/"):
-		// A bare name matches at any depth, as in gitignore.
-		pattern = literal(dir) + "/**/" + pattern
-	default:
-		pattern = literal(dir) + "/" + pattern
-	}
-	// Clean drops "./" and repeated slashes and resolves "..", which the
-	// path to match no longer has.
-	return Glob(path.Clean(pattern), filepath.ToSlash(p))
+	base, rest, ok := splitPattern(pattern, dir)
+	return ok && Glob(joinPattern(base, rest), filepath.ToSlash(p))
 }
 
 var globEscaper = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`)
@@ -218,40 +206,46 @@ func literal(dir string) string { return globEscaper.Replace(filepath.ToSlash(di
 // trailing "/" or "/**" also matches everything beneath a directory.
 func Glob(pattern, name string) bool {
 	pattern = strings.TrimSuffix(pattern, "/")
-	if before, ok := strings.CutSuffix(pattern, "/**"); ok {
-		base := before
-		if globSegs(strings.Split(base, "/"), strings.Split(name, "/"), true) {
-			return true
-		}
-	}
-	return globSegs(strings.Split(pattern, "/"), strings.Split(name, "/"), false)
+	return globPath(strings.Split(pattern, "/"), strings.Split(name, "/"), matchSeg)
 }
 
-// globSegs matches path segments; prefix reports a match when the pattern
-// is used up before the name, so that a directory covers its contents.
-func globSegs(pat, name []string, prefix bool) bool {
+// matchSeg matches the i-th segment of a path.
+func matchSeg(pat, name string, _ int) bool {
+	ok, _ := path.Match(pat, name)
+	return ok
+}
+
+// globPath is [Glob] on split paths, with match for the single segments.
+func globPath(pat, name []string, match func(pat, name string, i int) bool) bool {
+	if n := len(pat) - 1; n > 0 && pat[n] == "**" && globSegs(pat[:n], name, 0, true, match) {
+		return true
+	}
+	return globSegs(pat, name, 0, false, match)
+}
+
+// globSegs matches path segments from the i-th name on; prefix reports a
+// match when the pattern is used up before the name, so that a directory
+// covers its contents.
+func globSegs(pat, name []string, i int, prefix bool, match func(pat, name string, i int) bool) bool {
 	for len(pat) > 0 {
 		if pat[0] == "**" {
 			pat = pat[1:]
 			if len(pat) == 0 {
 				return true
 			}
-			for i := 0; i <= len(name); i++ {
-				if globSegs(pat, name[i:], prefix) {
+			for ; i <= len(name); i++ {
+				if globSegs(pat, name, i, prefix, match) {
 					return true
 				}
 			}
 			return false
 		}
-		if len(name) == 0 {
+		if i == len(name) || !match(pat[0], name[i], i) {
 			return false
 		}
-		if ok, _ := path.Match(pat[0], name[0]); !ok {
-			return false
-		}
-		pat, name = pat[1:], name[1:]
+		pat, i = pat[1:], i+1
 	}
-	return len(name) == 0 || prefix
+	return i == len(name) || prefix
 }
 
 // Policy decides which tool calls run, which are denied and which need a
@@ -336,6 +330,9 @@ func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdic
 			return verdict{Deny, "denied by rule " + r.String()}
 		}
 	}
+	if r, ok := pathRulesFor(rules, Deny, spec, call, sc).find(sc.Paths...); ok {
+		return verdict{Deny, "denied by rule " + r.String()}
+	}
 	mode := p.Mode
 	if mode == "" {
 		mode = ModeDefault
@@ -350,6 +347,9 @@ func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdic
 		if r.Effect == Ask && r.match(spec.Name, sc, call.Dir) {
 			return verdict{Ask, "rule " + r.String() + " asks for approval"}
 		}
+	}
+	if r, ok := pathRulesFor(rules, Ask, spec, call, sc).find(sc.Paths...); ok {
+		return verdict{Ask, "rule " + r.String() + " asks for approval"}
 	}
 	inside := len(sc.Paths) > 0 && allInside(sc.Paths, call.Dir)
 	if spec.Edits && mode != ModeBypass && slices.ContainsFunc(sc.Paths, protected) {
@@ -384,6 +384,15 @@ func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdic
 		return verdict{Deny, "this call needs approval and the agent runs without asking"}
 	}
 	return verdict{Ask, "needs approval"}
+}
+
+// pathRulesFor returns the deny or ask rules for the paths of a call. A tool
+// that reports commands is matched by those alone.
+func pathRulesFor(rules []Rule, effect Effect, spec ToolSpec, call *Call, sc Scope) *pathRules {
+	if len(sc.Commands) > 0 || len(sc.Paths) == 0 {
+		return nil
+	}
+	return newPathRules(rules, effect, spec.Name, spec.ReadOnly, call.Dir)
 }
 
 // allowed reports whether allow rules cover the call: the tool as a whole,
@@ -428,12 +437,19 @@ func allowed(rules []Rule, name string, sc Scope, dir string) bool {
 	return items > 0
 }
 
-// protected reports whether a path is in a .git or .keel directory.
+// protected reports whether a path is in a .git or .keel directory, also
+// under another spelling where the file system ignores case.
 func protected(p string) bool {
-	for seg := range strings.SplitSeq(filepath.ToSlash(p), "/") {
+	p = filepath.ToSlash(p)
+	start := 0
+	for seg := range strings.SplitSeq(p, "/") {
 		if seg == ".git" || seg == ".keel" {
 			return true
 		}
+		if f := fspath.Fold(seg); (f == ".git" || f == ".keel") && fspath.IgnoresCase(filepath.FromSlash(p[:max(start, 1)]), seg) {
+			return true
+		}
+		start += len(seg) + 1
 	}
 	return false
 }

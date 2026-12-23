@@ -1,0 +1,423 @@
+package tools_test
+
+import (
+	"context"
+	"encoding/json/v2"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/keeltest"
+	"github.com/luminyra/keel/project"
+	"github.com/luminyra/keel/tools"
+	"github.com/luminyra/loom"
+)
+
+const denySecret = "TOPSECRET"
+
+// denyTree returns a project with secrets, reached by name, by links and
+// from outside, and its directory.
+func denyTree(t testing.TB) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "proj")
+	for name, text := range map[string]string{
+		".env": denySecret, "sub/.env": denySecret, "secrets/key.txt": denySecret, "secrets/deep/key.txt": denySecret,
+		"ok.txt": denySecret + " fine", "sub/ok.txt": denySecret + " fine", "../beside/key.txt": denySecret,
+	} {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for link, target := range map[string]string{
+		"env-link": ".env", "dir-link": "secrets", "ok-link": "ok.txt", "sub/up": "../secrets/deep", "sub/odd": "up/../key.txt",
+	} {
+		if err := os.Symlink(target, filepath.Join(dir, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func denyRules(t testing.TB, rules ...string) []keel.Rule {
+	t.Helper()
+	var out []keel.Rule
+	for _, s := range rules {
+		r, err := keel.ParseRule(keel.Deny, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// toolCall runs one call through a session with deny rules, in the mode
+// that lets everything run that no deny rule forbids.
+func toolCall(t testing.TB, dir string, rules []keel.Rule, name string, args any) *keel.ToolResult {
+	t.Helper()
+	b, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := tools.Options{}
+	m := keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call(name, string(b))}}, keeltest.Reply{Text: "ok"})
+	a := &keel.Agent{Model: m, Tools: append(tools.Files(o), tools.ApplyPatch(o)), Dir: dir,
+		Policy: keel.Policy{Mode: keel.ModeBypass, Rules: rules}}
+	s, err := a.Open(t.Context(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := s.Submit(t.Context(), keel.Input{Text: "go"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run.Wait(t.Context()); err != nil || out.Status != keel.StatusDone {
+		t.Fatalf("%+v %v", out, err)
+	}
+	for _, e := range s.Entries() {
+		if e.Kind == keel.KindToolResult {
+			return e.Result
+		}
+	}
+	t.Fatal("no tool result")
+	return nil
+}
+
+func resultText(r *keel.ToolResult) string {
+	var b strings.Builder
+	for _, p := range r.Content {
+		b.WriteString(p.Text)
+	}
+	return b.String()
+}
+
+type args = map[string]any
+
+// A search leaves out the files that Read rules deny and returns the rest.
+func TestDenySearch(t *testing.T) {
+	dir := denyTree(t)
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	via := filepath.Join(t.TempDir(), "via")
+	if err := os.Symlink(dir, via); err != nil {
+		t.Fatal(err)
+	}
+	for name, rules := range map[string][]string{
+		"relative": {"Read(.env)", "Read(secrets/**)"},
+		"dot":      {"Read(.env)", "Read(./secrets/)"},
+		"dotdot":   {"Read(sub/../.env)", "Read(sub/.env)", "Read(../proj/secrets/**)"},
+		"absolute": {"Read(/" + dir + "/**/.env)", "Read(/" + dir + "/secrets/**)"},
+		"real":     {"Read(/" + real + "/**/.env)", "Read(/" + real + "/secrets/**)"},
+		"linked":   {"Read(/" + via + "/**/.env)", "Read(/" + via + "/secrets/**)"},
+	} {
+		for _, root := range []string{"", ".", "./sub/..", dir, real, via} {
+			for _, wd := range []string{dir, via} {
+				id := fmt.Sprintf("%s from %q in %s", name, root, filepath.Base(wd))
+				for _, mode := range []string{"files_with_matches", "content", "count"} {
+					r := toolCall(t, wd, denyRules(t, rules...), "Grep", args{"pattern": denySecret, "path": root, "output_mode": mode})
+					checkSearch(t, "Grep "+mode+" "+id, r, 2)
+				}
+				r := toolCall(t, wd, denyRules(t, rules...), "Glob", args{"pattern": "**", "path": root})
+				checkSearch(t, "Glob "+id, r, 3) // ok-link too
+			}
+		}
+	}
+}
+
+func checkSearch(t *testing.T, id string, r *keel.ToolResult, ok int) {
+	t.Helper()
+	text := resultText(r)
+	if r.IsError {
+		t.Errorf("%s: failed: %s", id, text)
+		return
+	}
+	for _, leak := range []string{".env", "secrets", "key.txt", "env-link", "dir-link", "sub/up", "sub/odd"} {
+		if strings.Contains(text, leak) || strings.Contains(string(r.Details), leak) {
+			t.Errorf("%s: shows %s:\n%s", id, leak, text)
+		}
+	}
+	if n := strings.Count(text, "ok"); n != ok {
+		t.Errorf("%s: %d results, want %d:\n%s", id, n, ok, text)
+	}
+}
+
+// Only what the rule covers is left out.
+func TestDenySearchExact(t *testing.T) {
+	dir := denyTree(t)
+	r := toolCall(t, dir, denyRules(t, "Read(secrets/*)", "Glob(ok.txt)"), "Grep", args{"pattern": denySecret})
+	if text := resultText(r); strings.Contains(text, "secrets/key.txt") || !strings.Contains(text, "secrets/deep/key.txt") || !strings.Contains(text, "ok.txt") {
+		t.Errorf("Grep:\n%s", text)
+	}
+	r = toolCall(t, dir, denyRules(t, "Glob(ok.txt)"), "Glob", args{"pattern": "**/*.txt"})
+	if text := resultText(r); strings.Contains(text, "ok.txt") || !strings.Contains(text, "key.txt") {
+		t.Errorf("a rule for Glob itself:\n%s", text)
+	}
+}
+
+// A call that names a denied file or directory is denied.
+func TestDenyNamed(t *testing.T) {
+	dir := denyTree(t)
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := denyRules(t, "Read(.env)", "Read(secrets/**)", "Read(../beside/**)")
+	for _, p := range []string{
+		".env", "./.env", "sub/../.env", "sub/.env", dir + "/.env", real + "/.env", "env-link", "secrets/key.txt", "dir-link/key.txt",
+		"sub/up/key.txt", "sub/odd", "../beside/key.txt", dir + "/../beside/key.txt",
+	} {
+		for tool, a := range map[string]args{
+			"Read": {"file_path": p},
+			"Grep": {"path": p, "pattern": denySecret, "output_mode": "content"},
+		} {
+			r := toolCall(t, dir, rules, tool, a)
+			if text := resultText(r); !r.IsError || !strings.Contains(text, "denied by rule Read(") || strings.Contains(text, denySecret) {
+				t.Errorf("%s %s: %s", tool, p, text)
+			}
+		}
+	}
+	for _, p := range []string{"secrets", "./secrets/", "dir-link", "sub/up", dir + "/secrets", "secrets/deep"} {
+		for _, tool := range []string{"Grep", "Glob"} {
+			r := toolCall(t, dir, rules, tool, args{"path": p, "pattern": "T*"})
+			if text := resultText(r); !r.IsError || !strings.Contains(text, "denied by rule Read(") {
+				t.Errorf("%s %s: %s", tool, p, text)
+			}
+		}
+	}
+	r := toolCall(t, dir, rules, "Glob", args{"pattern": dir + "/secrets/*"})
+	if !r.IsError {
+		t.Errorf("Glob with an absolute pattern: %s", resultText(r))
+	}
+}
+
+// insensitive reports whether the file system of dir ignores case.
+func insensitive(t testing.TB, dir string) bool {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "case-probe"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := os.Stat(filepath.Join(dir, "CASE-PROBE"))
+	_ = os.Remove(filepath.Join(dir, "case-probe"))
+	return err == nil
+}
+
+// Another spelling of a name is denied exactly when the file system takes
+// it for the same file.
+func TestDenyCase(t *testing.T) {
+	dir := denyTree(t)
+	folds := insensitive(t, dir)
+	if !folds {
+		for _, f := range []string{".ENV", "Secrets/key.txt"} {
+			_ = os.MkdirAll(filepath.Dir(filepath.Join(dir, f)), 0o755)
+			if err := os.WriteFile(filepath.Join(dir, f), []byte("other"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	read := denyRules(t, "Read(.env)", "Read(secrets/**)")
+	write := denyRules(t, "Write(.env)", "Write(secrets/**)", "Write(new/*.pem)",
+		"Edit(.env)", "Edit(secrets/**)", "apply_patch(.env)", "apply_patch(secrets/**)")
+	denied := func(r *keel.ToolResult) bool { return r.IsError && strings.Contains(resultText(r), "denied by rule") }
+	for _, p := range []string{".ENV", ".Env", "Secrets/key.txt", "SECRETS/KEY.TXT", strings.ToUpper(dir) + "/.env"} {
+		patch := "*** Begin Patch\n*** Add File: " + p + "\n+x\n*** End Patch"
+		for tool, a := range map[string]args{
+			"Read":        {"file_path": p},
+			"Grep":        {"path": p, "pattern": "."},
+			"Write":       {"file_path": p, "content": "x"},
+			"Edit":        {"file_path": p, "old_string": "a", "new_string": "b"},
+			"apply_patch": {"input": patch},
+		} {
+			if !folds && strings.HasPrefix(p, "/") && !strings.HasPrefix(tool, "Read") {
+				continue // would create files outside
+			}
+			rules := write
+			if tool == "Read" || tool == "Grep" {
+				rules = read
+			}
+			if r := toolCall(t, dir, rules, tool, a); denied(r) != folds {
+				t.Errorf("%s %s: denied = %v on a file system that ignores case: %v\n%s", tool, p, denied(r), folds, resultText(r))
+			}
+		}
+	}
+	// The rule and the disk may differ, too, and the file may be new.
+	r := toolCall(t, dir, denyRules(t, "Read(.EnV)", "Read(SECRETS/**)"), "Grep", args{"pattern": denySecret})
+	if text := resultText(r); strings.Contains(text, "/.env") == folds || strings.Contains(text, "key.txt") == folds {
+		t.Errorf("Grep with rules in another case:\n%s", text)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "new", "a.txt"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := toolCall(t, dir, write, "Write", args{"file_path": "new/Key.PEM", "content": "x"}); denied(r) != folds {
+		t.Errorf("Write of a new file: %s", resultText(r))
+	}
+}
+
+// File systems may equate more than case, such as é in one or two runes.
+func TestDenyUnicode(t *testing.T) {
+	dir := denyTree(t)
+	for _, tc := range [][2]string{{"caf\u00e9.txt", "cafe\u0301.txt"}, {"stra\u00dfe", "STRASSE"}, {"\u017fecret", "secret"}, {"\ufb01le", "file"}} {
+		for _, x := range [][3]string{{tc[0], tc[0], tc[1]}, {tc[1], tc[1], tc[0]}, {tc[0], tc[1], tc[1]}, {tc[1], tc[0], tc[0]}} {
+			rule, disk, name := x[0], x[1], x[2]
+			p := filepath.Join(dir, "uni", disk)
+			_ = os.RemoveAll(filepath.Dir(p))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(denySecret), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "uni", rule)); err != nil {
+				continue // not the same file here
+			}
+			for _, r := range []*keel.ToolResult{
+				toolCall(t, dir, denyRules(t, "Read("+rule+")"), "Read", args{"file_path": "uni/" + name}),
+				toolCall(t, dir, denyRules(t, "Read("+rule+")"), "Grep", args{"pattern": denySecret, "path": "uni", "output_mode": "content"}),
+			} {
+				if strings.Contains(resultText(r), denySecret) {
+					t.Errorf("rule %q, file %q, name %q: %s", rule, disk, name, resultText(r))
+				}
+			}
+		}
+	}
+}
+
+// A patch cannot rename a denied file to a readable name, and Edit, whose
+// result shows the lines around the change, refuses it.
+func TestDenyEditsThatShow(t *testing.T) {
+	dir := denyTree(t)
+	rules := denyRules(t, "Read(secrets/**)")
+	patch := "*** Begin Patch\n*** Update File: secrets/key.txt\n*** Move to: open.txt\n*** End Patch"
+	r := toolCall(t, dir, rules, "apply_patch", args{"input": patch})
+	if _, err := os.Stat(filepath.Join(dir, "open.txt")); err == nil || !r.IsError {
+		t.Errorf("moved: %s", resultText(r))
+	}
+	r = toolCall(t, dir, rules, "Edit", args{"file_path": "secrets/key.txt", "old_string": "TOP", "new_string": "x"})
+	if text := resultText(r); !r.IsError || !strings.Contains(text, "permission rules") {
+		t.Errorf("Edit: %s", text)
+	}
+}
+
+// Subagents and skills are bound by the same rules.
+func TestDenySubagentAndSkill(t *testing.T) {
+	dir := denyTree(t)
+	skill := filepath.Join(dir, "secrets", "s", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(skill), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skill, []byte("---\nname: s\n---\n"+denySecret), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sk, err := project.ReadSkill(skill)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := keeltest.New(
+		keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("Task", `{"description":"d","prompt":"p"}`)}},
+		keeltest.Reply{Calls: []loom.ToolCall{
+			keeltest.Call("Grep", `{"pattern":"SECRET","output_mode":"content","glob":"{.env,key.txt}"}`),
+			keeltest.Call("Read", `{"file_path":".env"}`),
+			keeltest.Call("Skill", `{"skill":"s"}`),
+		}},
+		keeltest.Reply{Text: "ok"}, keeltest.Reply{Text: "ok"})
+	a := &keel.Agent{Model: m, Tools: append(tools.Files(tools.Options{}), keel.TaskTool(), project.SkillTool([]project.Skill{sk})), Dir: dir,
+		Policy: keel.Policy{Mode: keel.ModeBypass, Rules: denyRules(t, "Read(.env)", "Read(secrets/**)")}}
+	s, err := a.Open(t.Context(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := s.Submit(t.Context(), keel.Input{Text: "go"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run.Wait(t.Context()); err != nil || out.Status != keel.StatusDone {
+		t.Fatalf("%+v %v", out, err)
+	}
+	reqs := m.Requests()
+	if len(reqs) != 4 {
+		t.Fatalf("%d requests", len(reqs))
+	}
+	if b, _ := json.Marshal(reqs[2]); strings.Contains(string(b), denySecret) || !strings.Contains(string(b), "No matches found.") {
+		t.Errorf("the subagent saw a denied file: %s", b)
+	}
+}
+
+// grab keeps the call of a tool, to run it again without the session.
+type grab struct {
+	keel.Tool
+	call *keel.Call
+}
+
+func (g *grab) Run(ctx context.Context, c *keel.Call) (keel.Result, error) {
+	g.call = c
+	return g.Tool.Run(ctx, c)
+}
+
+// BenchmarkSearch searches 20,000 files in 400 directories.
+func BenchmarkSearch(b *testing.B) {
+	dir := b.TempDir()
+	text := []byte(strings.Repeat("some line of source text\n", 40))
+	for i := range 400 {
+		d := filepath.Join(dir, fmt.Sprintf("pkg%02d", i/20), fmt.Sprintf("Sub%02d", i%20))
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			b.Fatal(err)
+		}
+		for j := range 50 {
+			if err := os.WriteFile(filepath.Join(d, fmt.Sprintf("file%02d.go", j)), text, 0o644); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
+	for _, rc := range []struct {
+		name  string
+		rules []string
+	}{
+		{"none", nil},
+		{"five", []string{"Read(.env)", "Read(*.pem)", "Read(secrets/**)", "Read(~/.ssh/**)", "Read(//etc/**)"}},
+	} {
+		for _, tc := range []struct {
+			name string
+			tool keel.Tool
+			args string
+		}{
+			{"Grep", tools.Grep(tools.Options{}), `{"pattern":"nothing here"}`},
+			{"GlobAll", tools.Glob(tools.Options{}), `{"pattern":"**/*.go"}`},
+			{"GlobFew", tools.Glob(tools.Options{}), `{"pattern":"**/file07.go"}`},
+		} {
+			b.Run(tc.name+"/rules="+rc.name, func(b *testing.B) {
+				g := &grab{Tool: tc.tool}
+				name := g.Spec().Name
+				m := keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call(name, tc.args)}}, keeltest.Reply{Text: "ok"})
+				a := &keel.Agent{Model: m, Tools: []keel.Tool{g}, Dir: dir, Policy: keel.Policy{Mode: keel.ModeBypass, Rules: denyRules(b, rc.rules...)}}
+				s, err := a.Open(b.Context(), "s")
+				if err != nil {
+					b.Fatal(err)
+				}
+				run, err := s.Submit(b.Context(), keel.Input{Text: "go"})
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, err := run.Wait(b.Context()); err != nil || g.call == nil {
+					b.Fatal(err)
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := tc.tool.Run(b.Context(), g.call); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}

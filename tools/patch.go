@@ -130,6 +130,11 @@ func (t *patchTool) Scope(call *keel.Call) (keel.Scope, error) {
 	}
 	var sc keel.Scope
 	for _, op := range ops {
+		if op.moveTo != "" {
+			if err := refuseUnreadable(t.o, call, op.path); err != nil {
+				return keel.Scope{}, err
+			}
+		}
 		for _, p := range []string{op.path, op.moveTo} {
 			if p == "" {
 				continue

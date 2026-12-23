@@ -278,3 +278,83 @@ func TestSuggest(t *testing.T) {
 		t.Error("empty dir")
 	}
 }
+
+// Deny and ask rules follow the file system in ignoring case; allow rules
+// do not get wider.
+func TestPolicyCase(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "probe"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := os.Stat(filepath.Join(dir, "PROBE"))
+	folds := err == nil
+	read, edit := ToolSpec{Name: "Read", ReadOnly: true}, ToolSpec{Name: "Edit", Edits: true}
+	check := func(effect Effect, rule string, spec ToolSpec, mode Mode, name string) Effect {
+		r, err := ParseRule(effect, rule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := Policy{Mode: mode, Rules: []Rule{r}}
+		return p.check(spec, &Call{Dir: dir}, Scope{Paths: []string{filepath.Join(dir, name)}}, nil).effect
+	}
+	for _, tc := range []struct {
+		rule, name string
+	}{
+		{"Read(*.pem)", "Key.PEM"}, {"Read([a-c]x)", "BX"}, {"Read(**/k?y)", "sub/KEY"}, {"Read(//" + dir[1:] + "/A/**)", "a/b"},
+	} {
+		want := Allow
+		if folds {
+			want = Deny
+		}
+		if got := check(Deny, tc.rule, read, ModeBypass, tc.name); got != want {
+			t.Errorf("deny %s on %s = %s, want %s", tc.rule, tc.name, got, want)
+		}
+		if folds {
+			want = Ask
+		}
+		if got := check(Ask, tc.rule, read, ModeBypass, tc.name); got != want {
+			t.Errorf("ask %s on %s = %s, want %s", tc.rule, tc.name, got, want)
+		}
+	}
+	// A negated class matches as written, too.
+	if check(Deny, "Read([^A]x)", read, ModeBypass, "ax") != Deny {
+		t.Error("a negated class lost a match")
+	}
+	if got := check(Allow, "Edit(src/**)", edit, ModeDefault, "SRC/a.go"); got != Ask {
+		t.Errorf("an allow rule covers another case: %s", got)
+	}
+	want := Allow
+	if folds {
+		want = Ask
+	}
+	if got := check(Allow, "Read(x)", edit, ModeAcceptEdits, ".GIT/config"); got != want {
+		t.Errorf("edit of .GIT/config = %s, want %s", got, want)
+	}
+}
+
+// Deny rules for Read cover the paths of other read-only tools, not those
+// of tools that write, nor commands.
+func TestPolicyReadCoversReaders(t *testing.T) {
+	p := Policy{Mode: ModeBypass, Rules: []Rule{{Effect: Deny, Tool: "Read", Pattern: ".env"}, {Effect: Deny, Tool: "Read", Pattern: "domain:x"}}}
+	env := Scope{Paths: []string{"/work/.env"}}
+	for _, tc := range []struct {
+		spec ToolSpec
+		sc   Scope
+		want Effect
+	}{
+		{ToolSpec{Name: "Outline", ReadOnly: true}, env, Deny},
+		{ToolSpec{Name: "Write", Edits: true}, env, Allow},
+		{ToolSpec{Name: "Bash"}, Scope{Commands: []string{"cat .env"}, Safe: true}, Allow},
+	} {
+		if got := p.check(tc.spec, &Call{Dir: "/work"}, tc.sc, nil).effect; got != tc.want {
+			t.Errorf("%s: %s, want %s", tc.spec.Name, got, tc.want)
+		}
+	}
+	if f := p.ReadDenied("/work"); !f("/work/a/.env") || f("/work/a/env") {
+		t.Error("ReadDenied")
+	}
+	p.Rules = []Rule{{Effect: Deny, Tool: "Read"}, {Effect: Allow, Tool: "Read", Pattern: "x"}}
+	if p.ReadDenied("/work") != nil {
+		t.Error("a function without a rule for files")
+	}
+}

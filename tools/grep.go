@@ -23,7 +23,7 @@ const maxGrepLineBytes = 500
 
 const grepDescription = `Searches file contents with a regular expression (RE2 syntax, as in Go).
 
-- path is a file or directory to search, by default the working directory. Files ignored by .gitignore, the .git directory, binary files and files over 10 MB are skipped.
+- path is a file or directory to search, by default the working directory. Files ignored by .gitignore, the .git directory, binary files, files over 10 MB and files the permission rules deny are skipped.
 - glob filters files by name, such as "*.go" or "**/*.{ts,tsx}"; type filters by language, such as "go", "py" or "ts".
 - output_mode: "files_with_matches" (default) lists matching files; "content" shows matching lines as path:line:text; "count" shows match counts per file.
 - "-i" ignores case. In content mode, "-n" shows line numbers (default true) and "-A", "-B" and "-C" show lines after, before and around each match.
@@ -205,8 +205,9 @@ func (t *grepTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	}
 	var entries []string
 	d := GrepDetails{Mode: mode}
+	denied := call.ReadDenied()
 	search := func(abs, rel string) {
-		if !fileWanted(rel, globs, fileTypes[a.Type]) {
+		if !fileWanted(rel, globs, fileTypes[a.Type]) || denied != nil && denied(abs) {
 			return
 		}
 		data, ok := readText(abs)
