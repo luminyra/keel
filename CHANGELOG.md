@@ -53,6 +53,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `keel` honors `"continue": false` and `stopReason` in the output of command hooks, as Claude Code does. They were read and ignored, so the run went on. A `pre_tool_use` or `post_tool_use` hook ends the run, `user_prompt_submit` rejects the prompt, and `stop` lets the run finish whatever other stop hooks want.
 
 - Grep and Glob say so when directories were left out because the system allows no more open files, as in trees of a thousand levels. Glob lists files whose path is too long to look up; it left them out without a word.
+- `ParseRule` no longer suggests a rule that it rejects itself, as for `Read(a{b)`, or one that covers every call of the tool, as for `Read(.env,)`.
 
 ### Security
 

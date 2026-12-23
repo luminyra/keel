@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/luminyra/keel/internal/hostname"
@@ -30,7 +31,7 @@ func (r Rule) check() error {
 		if u, err := url.Parse(host); err == nil && u.Host != "" {
 			host = u.Hostname()
 		}
-		return fmt.Errorf("its pattern names a host: write WebFetch(domain:%s)", host)
+		return fmt.Errorf("its pattern names a host: write %s", r.advice("domain:"+host, "WebFetch(domain:go.dev), with the name of the host"))
 	case !fileTools[r.Tool]:
 		return nil
 	case isDomain:
@@ -38,23 +39,19 @@ func (r Rule) check() error {
 	}
 	p := r.Pattern
 	if t := strings.TrimSpace(p); t != p && !strings.HasSuffix(p, `\ `) {
-		return fmt.Errorf(`it starts or ends with a space: write %s(%s), or "\ " if the name has the space`, r.Tool, t)
+		return fmt.Errorf(`it starts or ends with a space: write %s, or "\ " if the name has the space`, r.advice(t, "it without"))
 	}
 	if n := len(p) - 1; n > 0 && p[0] == p[n] && strings.ContainsRune("\"'`", rune(p[0])) {
-		return fmt.Errorf(`quotes are part of the name: write %s(%s), or \%c if the name has them`, r.Tool, p[1:n], p[0])
+		return fmt.Errorf(`quotes are part of the name: write %s, or \%c if the name has them`, r.advice(p[1:n], "it without"), p[0])
 	}
 	if p[0] == '!' {
 		return fmt.Errorf(`patterns have no exceptions with "!"; an allow rule does not lift a deny or ask rule. Write \! if the name starts with it`)
 	}
 	if t, ok := strings.CutSuffix(p, ":*"); ok {
-		return fmt.Errorf("\":*\" is for Bash: write %s(%s) for the file or directory", r.Tool, t)
+		return fmt.Errorf(`":*" is for Bash: write %s for the file or directory`, r.advice(t, "a pattern without it"))
 	}
 	if parts, ok := alternatives(p); ok {
-		for i, a := range parts {
-			parts[i] = r.Tool + "(" + strings.TrimSpace(a) + ")"
-		}
-		return fmt.Errorf(`a pattern is one path: write a rule for each, %s, or %s(%s) if the name has these characters`,
-			strings.Join(parts, ", "), r.Tool, escapeAlternatives(p))
+		return r.oneEach(parts)
 	}
 	for seg := range strings.SplitSeq(p, "/") {
 		if _, err := path.Match(seg, "x"); err != nil {
@@ -64,11 +61,48 @@ func (r Rule) check() error {
 	return nil
 }
 
+// advice returns the rule to write instead of r, with the pattern p, or
+// other if that is no good either, or would cover every call of the tool.
+func (r Rule) advice(p, other string) string {
+	better := Rule{Tool: r.Tool, Pattern: p}
+	if _, more := alternatives(p); p == "" || more && r.Tool != "WebFetch" || better.check() != nil {
+		return other
+	}
+	return better.String()
+}
+
+// oneEach reports a pattern with commas or braces, which stands for parts or
+// is a name that has these characters.
+func (r Rule) oneEach(parts []string) error {
+	var each []string
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p == "" {
+			continue // from a comma at the end
+		}
+		one := r.advice(p, "")
+		if one == "" {
+			each = nil // the braces are not in pairs, so they may be the name's
+			break
+		}
+		if !slices.Contains(each, one) {
+			each = append(each, one)
+		}
+	}
+	name := r.advice(escapeAlternatives(r.Pattern), `"\" before each comma and brace`) + " if the name has these characters"
+	switch len(each) {
+	case 0:
+		return errors.New("commas and braces have no meaning in a pattern: write " + name)
+	case 1:
+		return fmt.Errorf("commas and braces have no meaning in a pattern: write %s, or %s", each[0], name)
+	}
+	return fmt.Errorf("a pattern is one path: write a rule for each, %s, or %s", strings.Join(each, ", "), name)
+}
+
 var errAllHosts = errors.New("write WebFetch, without a pattern, for all hosts")
 
 func (r Rule) checkDomain(domain string) error {
 	if u, err := url.Parse(domain); err == nil && u.Host != "" {
-		return fmt.Errorf("a domain has no scheme or path: write WebFetch(domain:%s)", u.Hostname())
+		return fmt.Errorf("a domain has no scheme or path: write %s", r.advice("domain:"+u.Hostname(), "WebFetch(domain:go.dev), with the name of the host"))
 	}
 	if domain == "*" {
 		return errAllHosts

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -357,6 +358,39 @@ func TestParseRuleMistakes(t *testing.T) {
 	} {
 		if _, err := ParseRule(Deny, rule); err != nil {
 			t.Errorf("%s: %v", rule, err)
+		}
+	}
+}
+
+// What an error says to write is itself accepted, and no rule for all calls.
+func TestParseRuleAdvice(t *testing.T) {
+	rules := regexp.MustCompile(`(?:Read|WebFetch)\((?:[^()\\]|\\.)*\)`)
+	for p, want := range map[string]string{
+		"a{b": `write Read(a\{b) if`, "a}b": `write Read(a\}b) if`, "x,{y": `write Read(x\,\{y) if`, "a{b,c": `write Read(a\{b\,c) if`,
+		"app/{id}/x": `write Read(app/id/x), or Read(app/\{id\}/x) if`, ".env,": `write Read(.env), or Read(.env\,) if`, "a,a": "write Read(a), or",
+		",": `write Read(\,) if`, "{}": `write Read(\{\}) if`, "{[,x}": `write "\" before`, "a{b[": `write "\" before`, "a{,b}": "Read(a), Read(ab), or",
+		" {a ": "write it without", `""`: "write it without", `"[a"`: "write it without", " ": "write it without", ":*": "write a pattern without", "{a:*": "write a pattern without",
+	} {
+		_, err := ParseRule(Deny, "Read("+p+")")
+		if err == nil {
+			t.Errorf("Read(%s) is no error", p)
+			continue
+		}
+		_, says, _ := strings.Cut(err.Error(), ": ") // "keel: rule ...: ..."
+		says = strings.TrimPrefix(says, "rule Read("+p+"): ")
+		if !strings.Contains(says, want) {
+			t.Errorf("Read(%s): %s, want %s", p, says, want)
+		}
+		for _, r := range rules.FindAllString(says, -1) {
+			if got, err := ParseRule(Deny, r); err != nil || got.Pattern == "" {
+				t.Errorf("Read(%s): %s suggests %s: %v", p, says, r, err)
+			}
+		}
+	}
+	for _, s := range []string{"WebFetch({a,b})", "WebFetch(http://:80)", "WebFetch(domain:http://:80)", "WebFetch(domain:http://a_b,c)"} {
+		_, err := ParseRule(Deny, s)
+		if err == nil || !strings.Contains(err.Error(), "WebFetch(domain:go.dev), with the name") {
+			t.Errorf("%s: %v", s, err)
 		}
 	}
 }

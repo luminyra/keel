@@ -240,7 +240,7 @@ Deny and ask rules ignore case where the file system does, so `Read(.env)` also 
 
 `ParseRule` rejects patterns of the file tools and WebFetch that could not match what they seem to say, with the rule to write instead: `Read({.env,x})` or `Read(.env, x)` (write two rules), `Read(".env")`, `Read( .env )`, `Read([.env)`, `Read(!x)`, `WebFetch(go.dev)` (write `WebFetch(domain:go.dev)`), `WebFetch(*)` (write `WebFetch`).
 
-If a name really has commas, braces, quotes or the like, put a `\` before each: `Read(a\,b.txt)`, `Edit(app/\{id\}/**)`. The error shows the rule to write. In TOML, use single quotes, which keep the `\`: `deny = ['Read(a\,b.txt)']`; so does the shell: `--allow 'Edit(app/\{id\}/**)'`.
+If a name really has commas, braces, quotes or the like, put a `\` before each: `Read(a\,b.txt)`, `Edit(app/\{id\}/**)`. The error shows the rule to write if there is one. In TOML, use single quotes, which keep the `\`: `deny = ['Read(a\,b.txt)']`; so does the shell: `--allow 'Edit(app/\{id\}/**)'`.
 
 IP addresses in `WebFetch(domain:…)` match however they are written: `[::1]` and `::1`, `2606:4700::1111` and `2606:4700:0::1111`, `1.1.1.1` and `::ffff:1.1.1.1`. A name with a part that starts or ends with `-`, such as `foo-.example.com`, is rejected: it is not a valid host name, though some DNS servers have such names.
 
