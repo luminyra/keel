@@ -925,7 +925,7 @@ func samePaths(tool Tool, call *Call, approved []string) bool {
 		return true
 	}
 	sc, err := scoper.Scope(call)
-	return err == nil && slices.Equal(sc.Paths, approved)
+	return err == nil && slices.Equal(sc.all(), approved)
 }
 
 // settle gives the calls left when a hook or tool ended the run a result,
@@ -1016,7 +1016,7 @@ func (s *Session) permit(ctx context.Context, p *prepared, rules []Rule) (Status
 		return "", nil
 	}
 	req := ApprovalRequest{Session: s.id, Call: call, Spec: p.spec, Scope: sc, Reason: v.reason, Suggest: suggest(p.spec.Name, sc)}
-	a := Approval{ID: "apv_" + newID(), CallID: call.ID, Tool: call.Name, Args: call.Args, Paths: sc.Paths, Reason: req.Reason, Suggest: req.Suggest}
+	a := Approval{ID: "apv_" + newID(), CallID: call.ID, Tool: call.Name, Args: call.Args, Paths: sc.all(), Reason: req.Reason, Suggest: req.Suggest}
 	d, err := approver.Approve(ctx, req)
 	if errors.Is(err, ErrPending) {
 		if err := s.commit(ctx, Entry{Kind: KindApproval, Approval: &a}); err != nil {

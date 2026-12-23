@@ -188,7 +188,7 @@ deploy := keel.Func(keel.ToolSpec{
 })
 ```
 
-`ToolSpec` tells keel how to treat a tool: `ReadOnly` tools may run in parallel and without approval inside the project; `ReadOnly` or `Idempotent` tools are rerun after a crash; `Edits` marks tools that change files, which `acceptEdits` mode allows and `Edit` rules cover. `Result.Details` is stored and sent with events but never shown to the model, for interfaces that render diffs or tables. A tool that implements `Scoper` reports the paths, commands and domains it touches, so rules can match them.
+`ToolSpec` tells keel how to treat a tool: `ReadOnly` tools may run in parallel and without approval inside the project; `ReadOnly` or `Idempotent` tools are rerun after a crash; `Edits` marks tools that change files, which `acceptEdits` mode allows and `Edit` rules cover. `Result.Details` is stored and sent with events but never shown to the model, for interfaces that render diffs or tables. A tool that implements `Scoper` reports the paths, commands and domains it touches, so rules can match them. `Scope.Aliases` are other names of the same files, such as the real path when the working directory is a link on another machine: deny and ask rules cover them, and nothing is allowed because of them.
 
 ### Set permissions
 

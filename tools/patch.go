@@ -138,6 +138,7 @@ func (t *patchTool) Scope(call *keel.Call) (keel.Scope, error) {
 				return keel.Scope{}, err
 			}
 			sc.Paths = append(sc.Paths, one.Paths...)
+			sc.Aliases = append(sc.Aliases, one.Aliases...)
 			sc.Reads = append(sc.Reads, one.Reads...)
 		}
 	}

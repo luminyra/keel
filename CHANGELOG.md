@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `Scope.Aliases` are other paths of a call's files, for tools whose files are where keel cannot follow links itself, such as in a remote sandbox. Deny and ask rules cover them, and so does the protection of `.git` and `.keel`; they never allow a call or put it outside the working directory. `Approval.Paths` includes them.
+
+### Fixed
+
+- Write, Edit and apply_patch ask before they change a file in `.git` or `.keel` also when the working directory is a link that leads into one. Such calls ran without approval in `acceptEdits` mode or with an allow rule.
+
 ## [0.5.0] - 2026-12-23
 
 Released as `v0.5.0`.

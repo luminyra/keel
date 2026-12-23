@@ -342,6 +342,57 @@ func TestDenySearchLinkedDir(t *testing.T) {
 	}
 }
 
+// Rules by the real path hold when the working directory is a link, for keel's
+// own tools too, and work there needs nobody to approve it.
+func TestDenyRealPathInLinkedDir(t *testing.T) {
+	top, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	via, real := filepath.Join(top, "via"), filepath.Join(top, "real")
+	if err := errors.Join(os.MkdirAll(filepath.Join(real, ".git/hooks"), 0o755), os.WriteFile(filepath.Join(real, ".env"), []byte(denySecret), 0o600), os.WriteFile(filepath.Join(real, "a"), []byte("a"), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", via); err != nil {
+		t.Fatal(err)
+	}
+	for _, rule := range []string{"Read(/" + real + "/.env)", "Edit(/" + real + "/.env)"} {
+		policy := keel.Policy{Mode: keel.ModeBypass, Rules: denyRules(t, rule)}
+		for tool, a := range map[string]args{
+			"Read":  {"file_path": ".env"},
+			"Write": {"file_path": ".env", "content": ""},
+			"Edit":  {"file_path": ".env", "old_string": "a", "new_string": "b"},
+		} {
+			if tool == "Read" && strings.HasPrefix(rule, "Edit") {
+				continue
+			}
+			if text := resultText(policyCall(t, via, policy, tool, a)); !strings.Contains(text, "denied by rule") && !strings.Contains(text, "rules deny reading") {
+				t.Errorf("%s with %s: %s", tool, rule, text)
+			}
+		}
+	}
+	policy := keel.Policy{Mode: keel.ModeDontAsk, Rules: append(denyRules(t, "Read(/"+real+"/.env)"), parseRules(t, keel.Allow, "Write(new/**)")...)}
+	if r := policyCall(t, via, policy, "Read", args{"file_path": "a"}); r.IsError {
+		t.Errorf("Read: %s", resultText(r))
+	}
+	if r := policyCall(t, via, policy, "Write", args{"file_path": "new/b", "content": "b"}); r.IsError {
+		t.Errorf("Write: %s", resultText(r))
+	}
+	// A link into .git as the working directory.
+	hooks := filepath.Join(top, "hooks")
+	if err := os.Symlink("real/.git/hooks", hooks); err != nil {
+		t.Fatal(err)
+	}
+	for tool, a := range map[string]args{
+		"Write":       {"file_path": "post-commit", "content": "b"},
+		"apply_patch": {"input": "*** Begin Patch\n*** Add File: post-commit\n+b\n*** End Patch"},
+	} {
+		if text := resultText(policyCall(t, hooks, keel.Policy{Mode: keel.ModeAcceptEdits}, tool, a)); !strings.Contains(text, "denied") {
+			t.Errorf("%s wrote a hook: %s", tool, text)
+		}
+	}
+}
+
 // Changing, moving or deleting a file that an ask rule for Read covers asks,
 // whatever the mode; creating one does not.
 func TestAskEdits(t *testing.T) {

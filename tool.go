@@ -55,9 +55,18 @@ type Scoper interface {
 type Scope struct {
 	// Paths are the files or directories, absolute and cleaned.
 	Paths []string
+	// Aliases are other paths, absolute and cleaned, that the files of Paths
+	// go by, such as the one without links when the working directory is
+	// reached through one. Deny and ask rules and the protection of .git and
+	// .keel cover them like Paths. They only ever make a decision stricter:
+	// allow rules, and whether a call stays in the working directory, go by
+	// Paths alone. Rules follow links on the machine keel runs on by
+	// themselves; a tool whose files are elsewhere names them here.
+	Aliases []string
 	// Reads are those of the Paths whose content a tool that is not
 	// read-only uses or gives away: a file that an edit changes, moves or
-	// deletes. Deny and ask rules for Read cover them, whatever the mode.
+	// deletes, with its Aliases. Deny and ask rules for Read cover them,
+	// whatever the mode.
 	Reads []string
 	// Commands are the simple commands of a shell command line, split at
 	// operators, each as written.
@@ -72,6 +81,11 @@ type Scope struct {
 	// needs a person's approval even in bypassPermissions mode, and is
 	// denied in plan and dontAsk modes. Approving it once adds no rule.
 	Unsandboxed bool
+}
+
+// all returns the Paths and the Aliases.
+func (s Scope) all() []string {
+	return append(s.Paths[:len(s.Paths):len(s.Paths)], s.Aliases...)
 }
 
 // Call is one tool call being executed.

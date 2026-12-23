@@ -433,6 +433,88 @@ func TestEditRulesCoverEdits(t *testing.T) {
 	}
 }
 
+// TestAliases: the working directory /home is a link to /work in a place that
+// keel cannot look at. The names there restrict a call, and allow none.
+func TestAliases(t *testing.T) {
+	read, edit := ToolSpec{Name: "Read", ReadOnly: true}, ToolSpec{Name: "Edit", Edits: true}
+	at := func(rest string) Scope {
+		sc := Scope{Paths: []string{"/home/" + rest}, Aliases: []string{"/work/" + rest}}
+		sc.Reads = sc.all()
+		return sc
+	}
+	for _, tt := range []struct {
+		mode   Mode
+		effect Effect
+		rule   string
+		spec   ToolSpec
+		sc     Scope
+		want   Effect
+	}{
+		{ModeBypass, Deny, "Read(//work/.env)", read, at(".env"), Deny},
+		{ModeBypass, Deny, "Read(//work/.env)", edit, at(".env"), Deny},
+		{ModeBypass, Deny, "Edit(//work/secrets)", edit, at("secrets/a"), Deny},
+		{ModeBypass, Deny, "Edit(//work/secrets)", ToolSpec{Name: "Write", Edits: true}, at("secrets/a"), Deny},
+		{ModeBypass, Ask, "Read(//work/.env)", read, at(".env"), Ask},
+		{ModeBypass, Ask, "Edit(//work/.env)", edit, at(".env"), Ask},
+		{ModeDontAsk, Deny, "Read(//work/.env)", read, at(".env"), Deny},
+		{ModeBypass, Deny, "Read(/.env)", read, at(".env"), Deny},
+		// Work in the directory goes on without anybody to ask.
+		{ModeDontAsk, Deny, "Read(//work/.env)", read, at("a"), Allow},
+		{ModeDontAsk, Allow, "Edit(src/**)", edit, at("src/a"), Allow},
+		{ModeAcceptEdits, Deny, "Edit(//work/.env)", edit, at("a"), Allow},
+		{ModeDefault, Deny, "Read(//work/.env)", read, at("a"), Allow},
+		// Nothing is allowed because of an alias.
+		{ModeDontAsk, Allow, "Edit(//work/**)", edit, at("a"), Deny},
+		{ModeDefault, Allow, "Edit(//work/**)", edit, at("a"), Ask},
+		{ModeAcceptEdits, Allow, "Read", edit, Scope{Paths: []string{"/elsewhere/a"}, Aliases: []string{"/home/a"}}, Ask},
+		{ModeDefault, Allow, "Edit", read, Scope{Paths: []string{"/elsewhere/a"}, Aliases: []string{"/home/a"}}, Ask},
+		{ModeAcceptEdits, Allow, "Read", edit, Scope{Paths: []string{"/home/hooks/a"}, Aliases: []string{"/work/.git/hooks/a"}}, Ask},
+	} {
+		r, err := ParseRule(tt.effect, tt.rule)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := Policy{Mode: tt.mode, Rules: []Rule{r}}
+		if got := p.check(tt.spec, &Call{Dir: "/home"}, tt.sc, nil); got.effect != tt.want {
+			t.Errorf("%s with %s %s: %s of %v = %s (%s), want %s", tt.mode, tt.effect, tt.rule, tt.spec.Name, tt.sc.Paths, got.effect, got.reason, tt.want)
+		}
+	}
+}
+
+// TestAliasesOnlyRestrict compares calls with and without aliases: with them
+// none is decided more freely.
+func TestAliasesOnlyRestrict(t *testing.T) {
+	strict := map[Effect]int{Allow: 0, Ask: 1, Deny: 2}
+	paths := []string{"/home/a", "/work/a", "/home/.git/a", "/work/src/b", "/etc/c"}
+	n := 0
+	for _, mode := range []Mode{ModeDefault, ModeAcceptEdits, ModePlan, ModeDontAsk, ModeBypass} {
+		for _, spec := range []ToolSpec{{Name: "Read", ReadOnly: true}, {Name: "Edit", Edits: true}, {Name: "other"}} {
+			for _, rule := range []string{"Read(//work/**)", "Read(a)", "Read", "Edit(//work/**)", "Edit(src/**)", "Edit(//home/**)", "other", "other(//work/**)"} {
+				for _, effect := range []Effect{Allow, Ask, Deny} {
+					r, err := ParseRule(effect, rule)
+					if err != nil {
+						t.Fatal(err)
+					}
+					p := Policy{Mode: mode, Rules: []Rule{r}}
+					for _, sc := range []Scope{{}, {Paths: paths[:1]}, {Paths: paths[1:2]}, {Paths: paths[4:]}, {Paths: paths[:1], Safe: true}, {Commands: []string{"ls"}}, {Domains: []string{"example.com"}}} {
+						was := p.check(spec, &Call{Dir: "/home"}, sc, nil)
+						for _, alias := range paths {
+							sc.Aliases = []string{alias}
+							if is := p.check(spec, &Call{Dir: "/home"}, sc, nil); strict[is.effect] < strict[was.effect] {
+								t.Errorf("%s with %s %s: %s of %+v went from %s to %s", mode, effect, rule, spec.Name, sc, was.effect, is.effect)
+							}
+							n++
+						}
+					}
+				}
+			}
+		}
+	}
+	if n < 10_000 {
+		t.Errorf("only %d cases", n)
+	}
+}
+
 // The rule offered for a call covers it, whatever its path contains.
 func TestSuggestCovers(t *testing.T) {
 	for _, dir := range []string{"/w/app/[slug]", "/w/{a,b}", "/w/ a, b ", `/w/"q"`, "/w/a*?", "/w/!x", "/w/b\u00e9:*"} {

@@ -248,6 +248,49 @@ func TestPendingApprovalAcrossProcesses(t *testing.T) {
 	}
 }
 
+// far is a tool whose files keel cannot look at. lead is where they are.
+type far struct {
+	keel.Tool
+	lead *string
+}
+
+func (f far) Scope(*keel.Call) (keel.Scope, error) {
+	return keel.Scope{Paths: []string{"/home/a"}, Aliases: []string{*f.lead}}, nil
+}
+
+// TestApprovalOfAliases: an approval holds only for the file that it was asked
+// for, by all its names.
+func TestApprovalOfAliases(t *testing.T) {
+	for _, moves := range []bool{false, true} {
+		var n atomic.Int32
+		lead := "/work/a"
+		deny, err := keel.ParseRule(keel.Deny, "write(//secret/**)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("write", `{"text":"x"}`)}}, keeltest.Reply{Text: "ok"})
+		s := open(t, &keel.Agent{Model: m, Dir: "/home", Tools: []keel.Tool{far{counter(&n, false), &lead}}, Policy: keel.Policy{Rules: []keel.Rule{deny}, Approver: keel.ApproverFunc(
+			func(context.Context, keel.ApprovalRequest) (keel.Decision, error) {
+				return keel.Decision{}, keel.ErrPending
+			})}}, "aliases")
+		out := submit(t, s, "go")
+		pending := s.Pending()
+		if len(pending) != 1 || fmt.Sprint(pending[0].Paths) != "[/home/a /work/a]" {
+			t.Fatalf("outcome %+v, pending %+v", out, pending)
+		}
+		if moves {
+			lead = "/secret/a"
+		}
+		r, err := s.Resolve(t.Context(), keel.Decision{ID: pending[0].ID, Allow: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wait(t, r); (n.Load() == 1) == moves {
+			t.Errorf("moved %v: ran %d times", moves, n.Load())
+		}
+	}
+}
+
 func TestSubmitWhileWaitingDeniesPending(t *testing.T) {
 	m := keeltest.New(
 		keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("write", `{}`)}},

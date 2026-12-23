@@ -315,9 +315,9 @@ type Approval struct {
 	CallID string         `json:"call_id"`
 	Tool   string         `json:"tool"`
 	Args   jsontext.Value `json:"args,omitzero"`
-	// Paths are those of the call's [Scope], among them where symbolic
-	// links lead. If they lead elsewhere when the call runs, the approval is
-	// void and the policy decides anew.
+	// Paths are the Paths and Aliases of the call's [Scope], among them
+	// where symbolic links lead. If they lead elsewhere when the call runs,
+	// the approval is void and the policy decides anew.
 	Paths   []string `json:"paths,omitzero"`
 	Reason  string   `json:"reason,omitzero"`
 	Suggest string   `json:"suggest,omitzero"`
@@ -344,15 +344,30 @@ type verdict struct {
 	reason string
 }
 
-// check applies rules and mode to a call. Hooks ran before it.
+// check applies rules and mode to a call. Hooks ran before it. The call's
+// Aliases can make the verdict stricter, and never more lenient.
 func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdict {
 	rules := append(p.Rules[:len(p.Rules):len(p.Rules)], extra...)
+	v := p.decide(spec, call, sc, sc, rules)
+	if len(sc.Aliases) > 0 {
+		known := sc
+		known.Paths = sc.all()
+		if strict := p.decide(spec, call, sc, known, rules); v.effect == Allow || strict.effect == Deny && v.effect != Deny {
+			v = strict
+		}
+	}
+	return v
+}
+
+// decide is check for the paths of known in all that restricts a call, and
+// those of sc in what allows it.
+func (p *Policy) decide(spec ToolSpec, call *Call, sc, known Scope, rules []Rule) verdict {
 	for _, r := range rules {
-		if r.Effect == Deny && r.match(spec.Name, sc, call.Dir) {
+		if r.Effect == Deny && r.match(spec.Name, known, call.Dir) {
 			return verdict{Deny, "denied by rule " + r.String()}
 		}
 	}
-	if r, ok := pathRulesFor(rules, Deny, spec, call, sc).find(sc.Paths...); ok {
+	if r, ok := pathRulesFor(rules, Deny, spec, call, known).find(known.Paths...); ok {
 		return verdict{Deny, "denied by rule " + r.String()}
 	}
 	if r, ok := newPathRules(rules, "Read", "", call.Dir, Deny).find(sc.Reads...); ok {
@@ -369,18 +384,18 @@ func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdic
 		return verdict{Ask, "wants to run outside the sandbox"}
 	}
 	for _, r := range rules {
-		if r.Effect == Ask && r.match(spec.Name, sc, call.Dir) {
+		if r.Effect == Ask && r.match(spec.Name, known, call.Dir) {
 			return verdict{Ask, "rule " + r.String() + " asks for approval"}
 		}
 	}
-	if r, ok := pathRulesFor(rules, Ask, spec, call, sc).find(sc.Paths...); ok {
+	if r, ok := pathRulesFor(rules, Ask, spec, call, known).find(known.Paths...); ok {
 		return verdict{Ask, "rule " + r.String() + " asks for approval"}
 	}
 	if r, ok := newPathRules(rules, "Read", "", call.Dir, Ask).find(sc.Reads...); ok {
 		return verdict{Ask, "rule " + r.String() + " asks for approval"}
 	}
 	inside := len(sc.Paths) > 0 && allInside(sc.Paths, call.Dir)
-	if spec.Edits && mode != ModeBypass && slices.ContainsFunc(sc.Paths, protected) {
+	if spec.Edits && mode != ModeBypass && slices.ContainsFunc(known.Paths, protected) {
 		// Hooks, git configuration and keel's project configuration run
 		// programs or grant permissions later; neither the accept-edits
 		// mode nor allow rules cover editing them.

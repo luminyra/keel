@@ -109,7 +109,13 @@ func scopeOf(o Options, call *keel.Call, p string) (keel.Scope, error) {
 	if err != nil {
 		return keel.Scope{}, err
 	}
-	return keel.Scope{Paths: withReal(call, abs)}, nil
+	paths := withReal(call, abs)
+	sc := keel.Scope{Paths: paths}
+	// The working directory may be a link into .git.
+	if real := familiar(abs, pinned(call, abs).real); !slices.Contains(paths, real) {
+		sc.Aliases = []string{real}
+	}
+	return sc, nil
 }
 
 // withReal returns abs and, when symbolic links lead elsewhere, the path
@@ -188,7 +194,7 @@ func scopeOfEdit(o Options, call *keel.Call, p string, create bool) (keel.Scope,
 		return sc, err
 	}
 	if touches(pinned(call, sc.Paths[0]), create) {
-		sc.Reads = sc.Paths
+		sc.Reads = append(sc.Paths[:len(sc.Paths):len(sc.Paths)], sc.Aliases...)
 	}
 	return sc, refuseEdit(o, call, sc.Paths[0], create)
 }
