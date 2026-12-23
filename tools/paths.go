@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -158,15 +159,66 @@ func realPath(p string) string { return fspath.Real(p, true) }
 // refuseUnreadable fails for a tool that would show the content of the file
 // at p, or move it where it can be read, although a rule denies reading it.
 func refuseUnreadable(o Options, call *keel.Call, p string) error {
-	denied := call.ReadDenied()
-	if denied == nil {
+	rule := call.ReadRule("")
+	if rule == nil {
 		return nil
 	}
 	abs, err := o.resolve(call, p)
-	if err == nil && denied(abs) {
-		err = fmt.Errorf("the permission rules deny reading %s", abs)
+	if err != nil {
+		return err
 	}
-	return err
+	if r, _ := rule(abs); r.Effect == keel.Deny {
+		return fmt.Errorf("the permission rules deny reading %s", abs)
+	}
+	return nil
+}
+
+// readFilter tells which files a search may read.
+type readFilter struct {
+	rule func(string) (keel.Rule, bool)
+	// named holds files the call names, which were approved with it.
+	named []string
+	// asked counts the files left out because rules ask first.
+	asked int
+	rules []string
+}
+
+// newReadFilter returns the filter for a search of root.
+func newReadFilter(call *keel.Call, root string, named []string) *readFilter {
+	return &readFilter{rule: call.ReadRule(root), named: named}
+}
+
+// skip reports whether the search must leave out the file at abs.
+func (f *readFilter) skip(abs string) bool {
+	if f.rule == nil {
+		return false
+	}
+	r, ok := f.rule(abs)
+	if !ok || r.Effect == keel.Ask && slices.Contains(f.named, abs) {
+		return false
+	}
+	if r.Effect == keel.Ask {
+		f.asked++
+		if s := r.String(); !slices.Contains(f.rules, s) {
+			f.rules = append(f.rules, s)
+		}
+	}
+	return true
+}
+
+// note tells the model about files left out because of ask rules. Denied
+// files go unmentioned. The note goes after the end of a line of results, or
+// after a sentence.
+func (f *readFilter) note() string {
+	if f.asked == 0 {
+		return ""
+	}
+	files, them := "files were", "them"
+	if f.asked == 1 {
+		files, them = "file was", "it"
+	}
+	return fmt.Sprintf("\n[%d %s not searched, because reading %s needs approval by the rules %s. To ask for it, search again with the file, or a directory such a rule covers, as the path.]\n",
+		f.asked, files, them, strings.Join(f.rules, ", "))
 }
 
 // Files returns the file tools: Read, Write, Edit, Glob and Grep.

@@ -88,7 +88,7 @@ type Call struct {
 
 	session *Session
 	run     *Run
-	// For ReadDenied: the policy's rules, and whether the tool only reads.
+	// For ReadRule: the policy's rules, and whether the tool only reads.
 	rules    []Rule
 	readOnly bool
 }

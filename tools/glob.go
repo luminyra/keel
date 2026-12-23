@@ -20,7 +20,7 @@ const globDescription = `Finds files by name pattern.
 
 - Patterns use "*" within a path segment, "**" across directories and {a,b} alternatives, such as "**/*.go" or "src/**/*.{ts,tsx}".
 - path is the directory to search, by default the working directory.
-- Files ignored by .gitignore, the .git directory and files the permission rules deny are skipped.
+- Files ignored by .gitignore, the .git directory and files the permission rules deny are skipped. So are files that need approval first, unless the pattern or path names them or their directory; the result says so.
 - Returns absolute paths, most recently modified first, at most 100.`
 
 type globArgs struct {
@@ -88,11 +88,37 @@ func (t *globTool) Scope(call *keel.Call) (keel.Scope, error) {
 	if err := call.Decode(&a); err != nil {
 		return keel.Scope{}, err
 	}
-	dir, _, err := t.root(call, a)
+	dir, pattern, err := t.root(call, a)
 	if err != nil {
 		return keel.Scope{}, err
 	}
-	return keel.Scope{Paths: withReal(call, dir)}, nil
+	paths := withReal(call, dir)
+	// A pattern without wildcards names a file, for ask rules. For others,
+	// the directory counts.
+	if rule := call.ReadRule(dir); rule != nil {
+		for _, p := range literals(dir, splitGlob(pattern)) {
+			if r, _ := rule(p); r.Effect == keel.Ask {
+				paths = append(paths, p)
+			}
+		}
+	}
+	return keel.Scope{Paths: paths}, nil
+}
+
+func splitGlob(pattern string) []string {
+	return expandBraces(strings.TrimPrefix(pattern, "./"))
+}
+
+// literals returns the paths beneath root of the patterns that match one
+// file only.
+func literals(root string, patterns []string) []string {
+	var out []string
+	for _, p := range patterns {
+		if !strings.ContainsAny(p, `*?[\`) {
+			out = append(out, filepath.Join(root, filepath.FromSlash(p)))
+		}
+	}
+	return out
 }
 
 func (t *globTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error) {
@@ -107,15 +133,15 @@ func (t *globTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	if info, err := os.Stat(root); err != nil || !info.IsDir() {
 		return keel.Result{}, fmt.Errorf("%s is not a directory", root)
 	}
-	patterns := expandBraces(strings.TrimPrefix(pattern, "./"))
+	patterns := splitGlob(pattern)
 	type hit struct {
 		path string
 		mod  time.Time
 	}
 	var hits []hit
-	denied := call.ReadDenied()
+	filter := newReadFilter(call, root, literals(root, patterns))
 	err = walkTree(ctx, root, func(abs, rel string, d fs.DirEntry) error {
-		if d.IsDir() || !matchAny(patterns, rel) || denied != nil && denied(abs) {
+		if d.IsDir() || !matchAny(patterns, rel) || filter.skip(abs) {
 			return nil
 		}
 		info, err := d.Info()
@@ -142,13 +168,13 @@ func (t *globTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 		d.Files = append(d.Files, h.path)
 	}
 	if len(hits) == 0 {
-		return keel.Result{Content: keel.Text("No files found.").Content, Details: d}, nil
+		return keel.Result{Content: keel.Text("No files found." + filter.note()).Content, Details: d}, nil
 	}
 	text := strings.Join(d.Files, "\n") + "\n"
 	if d.Truncated {
 		text += fmt.Sprintf("\n[Showing %d of %d files. Use a more specific pattern or path.]\n", maxGlobResults, d.Total)
 	}
-	return keel.Result{Content: keel.Text(text).Content, Details: d}, nil
+	return keel.Result{Content: keel.Text(text + filter.note()).Content, Details: d}, nil
 }
 
 func matchAny(patterns []string, rel string) bool {

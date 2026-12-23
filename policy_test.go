@@ -332,8 +332,8 @@ func TestPolicyCase(t *testing.T) {
 	}
 }
 
-// Deny rules for Read cover the paths of other read-only tools, not those
-// of tools that write, nor commands.
+// Deny and ask rules for Read cover the paths of other read-only tools, not
+// those of tools that write, nor commands.
 func TestPolicyReadCoversReaders(t *testing.T) {
 	p := Policy{Mode: ModeBypass, Rules: []Rule{{Effect: Deny, Tool: "Read", Pattern: ".env"}, {Effect: Deny, Tool: "Read", Pattern: "domain:x"}}}
 	env := Scope{Paths: []string{"/work/.env"}}
@@ -350,6 +350,17 @@ func TestPolicyReadCoversReaders(t *testing.T) {
 			t.Errorf("%s: %s, want %s", tc.spec.Name, got, tc.want)
 		}
 	}
+	p.Rules[0].Effect = Ask
+	if got := p.check(ToolSpec{Name: "Outline", ReadOnly: true}, &Call{Dir: "/work"}, env, nil).effect; got != Ask {
+		t.Errorf("an ask rule: %s", got)
+	}
+	if got := p.check(ToolSpec{Name: "Write", Edits: true}, &Call{Dir: "/work"}, env, nil).effect; got != Allow {
+		t.Errorf("an ask rule for Read on Write: %s", got)
+	}
+	if p.ReadDenied("/work") != nil {
+		t.Error("an ask rule denies")
+	}
+	p.Rules[0].Effect = Deny
 	if f := p.ReadDenied("/work"); !f("/work/a/.env") || f("/work/a/env") {
 		t.Error("ReadDenied")
 	}

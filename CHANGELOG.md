@@ -10,7 +10,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `sqlstore.Store.CreateTables` creates the tables and indexes that do not exist, in the transaction in its context if there is one, for programs that do not add `Schema` to their migrations.
 - `Call.EndRun` lets a `BeforeTool` or `AfterTool` hook, or a tool, end the run: calls that have not started are not run, the model is not asked again, and the run ends as `StatusAborted` with the reason in `Outcome.Error`. In a subagent it ends the parent's run too.
-- `Policy.ReadDenied` and `Call.ReadDenied` report whether a deny rule keeps a file from being read, for tools that walk directories and programs that build prompts. `project.InstructionOptions.Skip` leaves files out of the instructions.
+- `Policy.ReadDenied` reports whether a deny rule keeps a file from being read, for programs that build prompts, and `Call.ReadRule` which deny or ask rule does, for tools that walk directories. `project.InstructionOptions.Skip` leaves files out of the instructions.
 - `sandbox.Policy.DenyRead`, and `deny_read` under `[sandbox]`, keep files and directories from sandboxed commands, which could read everything until now: no reading, writing, renaming, deleting or hard-linking, and no renaming of the directories above. The list is empty by default. It takes paths, not patterns, and entries that cannot be enforced are errors. Deny rules such as `Read(.env)` do not cover Bash and are not added to it.
 - `tools.WebOptions.AllowInternal`, `allow_internal` under `[web]` and the flag `--allow-internal` name internal hosts, IP addresses and networks that WebFetch may fetch from.
 
@@ -18,6 +18,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Behavior change:** WebFetch refuses internal addresses: loopback, private, link-local, carrier-grade NAT, multicast, unspecified and reserved ones. To fetch from a development server, allow it, for example with `--allow-internal localhost`. The error says how. See Security.
 - **Behavior change:** deny rules for `Read` with a path, such as `Read(.env)` or `Read(secrets/**)`, cover every read-only tool that reports paths. Grep and Glob leave out denied files and return the rest; a call that names a denied file or directory is denied. Deny rules for `Grep` and `Glob` filter their results the same way. See Security.
+- **Behavior change:** ask rules for `Read` with a path cover every read-only tool that reports paths, too. A Grep or Glob call that names such a file or directory asks for approval; before, only Read did. A search from a directory above leaves the files out without asking and says how many, and by which rules; before, it returned them. Ask rules for `Grep` and `Glob` work the same way.
 - **Behavior change:** deny and ask rules ignore case where the file system does. A rule such as `Read(Makefile)` now also covers `makefile` on a Mac.
 - `sqlstore` requires the cask release after v0.7.0, for `cask.SplitName`.
 - `sqlstore.Store.List` returns the 1,000 most recently updated sessions instead of all of them, and reads them with their titles in one query instead of one query per session.

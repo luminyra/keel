@@ -346,8 +346,10 @@ func SkillTool(skills []Skill) keel.Tool {
 		if sk.DisableModelInvocation {
 			return keel.Errorf("The skill %q can only be invoked by the user.", name), nil
 		}
-		if denied := call.ReadDenied(); denied != nil && denied(sk.Path) {
-			return keel.Errorf("The permission rules deny reading the skill %q.", name), nil
+		if rule := call.ReadRule(""); rule != nil {
+			if r, _ := rule(sk.Path); r.Effect == keel.Deny {
+				return keel.Errorf("The permission rules deny reading the skill %q.", name), nil
+			}
 		}
 		body := sk.Body
 		if strings.Contains(body, "$ARGUMENTS") {

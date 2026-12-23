@@ -20,39 +20,61 @@ import (
 // relative to. ReadDenied returns nil when no rule can deny a file. The
 // function is not safe for concurrent use.
 func (p *Policy) ReadDenied(dir string) func(path string) bool {
-	return newPathRules(p.Rules, Deny, "Read", true, dir).denied()
+	m := newPathRules(p.Rules, "Read", true, dir, Deny)
+	if m == nil {
+		return nil
+	}
+	return func(p string) bool {
+		_, ok := m.find(filepath.Clean(p))
+		return ok
+	}
 }
 
-// ReadDenied is [Policy.ReadDenied] for a tool that comes across files the
-// call does not name, such as those beneath a directory it searches: it
-// must leave out the denied ones. If the tool is read-only, deny rules that
-// name it count as well. It returns nil when no rule can deny a file, and always outside a
-// session.
-func (c *Call) ReadDenied() func(path string) bool {
+// ReadRule returns a function that reports the deny or ask rule that keeps
+// the file at an absolute path from being read without further ado, such as
+// Read(.env), for a tool that comes across files the call does not name. It
+// must leave out all of them, and tell the model about those it was only to
+// ask for. A deny rule goes before an ask rule. If the tool is read-only,
+// rules that name it count as well as those for Read.
+//
+// searched is the directory or file the tool searches, one of the paths its
+// [Scoper] reports, or empty. Ask rules that cover it do not count, because
+// the call was approved.
+//
+// Paths count as for [Policy.ReadDenied]. ReadRule returns nil when no rule
+// can apply to a file, and always outside a session. The function is not
+// safe for concurrent use.
+func (c *Call) ReadRule(searched string) func(path string) (Rule, bool) {
 	name := "Read"
 	if c.readOnly {
 		name = c.Name
 	}
-	return newPathRules(c.rules, Deny, name, true, c.Dir).denied()
+	m := newPathRules(c.rules, name, true, c.Dir, Deny, Ask)
+	if m != nil && searched != "" {
+		m.settle(filepath.Clean(searched))
+	}
+	if m == nil || len(m.rules) == 0 {
+		return nil
+	}
+	return func(p string) (Rule, bool) { return m.find(filepath.Clean(p)) }
 }
 
-// pathRules matches paths against the deny or the ask rules that apply to
-// a tool. Unlike the matching of allow rules, it errs on the side of a
-// match.
+// pathRules matches paths against the deny and ask rules that apply to a
+// tool. Unlike the matching of allow rules, it errs on the side of a match.
 type pathRules struct {
 	rules []pathRule
 	// dirs maps directories to where their links lead.
 	dirs map[string]string
 }
 
-// newPathRules returns the rules with the given effect and a path pattern
-// that apply to the tool name; deny rules for Read apply to everything that
-// reads. It returns nil when there are none.
-func newPathRules(rules []Rule, effect Effect, name string, reads bool, dir string) *pathRules {
+// newPathRules returns the rules with one of the given effects and a path
+// pattern that apply to the tool name; rules for Read apply to everything
+// that reads. It returns nil when there are none.
+func newPathRules(rules []Rule, name string, reads bool, dir string, effects ...Effect) *pathRules {
 	var m *pathRules
 	for _, r := range rules {
-		if r.Effect != effect || r.Pattern == "" || strings.HasPrefix(r.Pattern, "domain:") ||
-			!r.matchTool(name) && !(reads && effect == Deny && r.matchTool("Read")) {
+		if !slices.Contains(effects, r.Effect) || r.Pattern == "" || strings.HasPrefix(r.Pattern, "domain:") ||
+			!r.matchTool(name) && !(reads && r.matchTool("Read")) {
 			continue
 		}
 		if m == nil {
@@ -63,15 +85,19 @@ func newPathRules(rules []Rule, effect Effect, name string, reads bool, dir stri
 	return m
 }
 
-// denied returns m as a function, or nil.
-func (m *pathRules) denied() func(string) bool {
-	if m == nil {
-		return nil
+// settle drops the ask rules that cover the path p.
+func (m *pathRules) settle(p string) {
+	var asked []Rule
+	for _, r := range m.rules {
+		if r.rule.Effect != Ask || slices.Contains(asked, r.rule) {
+			continue
+		}
+		one := &pathRules{rules: []pathRule{r}, dirs: m.dirs}
+		if _, ok := one.find(p); ok {
+			asked = append(asked, r.rule)
+		}
 	}
-	return func(p string) bool {
-		_, ok := m.find(filepath.Clean(p))
-		return ok
-	}
+	m.rules = slices.DeleteFunc(m.rules, func(r pathRule) bool { return slices.Contains(asked, r.rule) })
 }
 
 // pathRule is a rule's pattern, made absolute and split into segments.
@@ -139,28 +165,29 @@ func (m *pathRules) real(p string) string {
 }
 
 // find returns the first rule that matches one of the absolute, clean
-// paths, or the paths their symbolic links lead to.
+// paths, or the paths their symbolic links lead to, a deny rule if any does.
 func (m *pathRules) find(paths ...string) (Rule, bool) {
+	var found Rule
 	if m == nil {
-		return Rule{}, false
+		return found, false
 	}
 	for _, p := range paths {
-		if r, ok := m.match(p); ok {
-			return r, true
+		if m.match(p, &found) {
+			return found, true
 		}
 		if !filepath.IsAbs(p) {
 			continue
 		}
-		if real := m.real(p); real != p {
-			if r, ok := m.match(real); ok {
-				return r, true
-			}
+		if real := m.real(p); real != p && m.match(real, &found) {
+			return found, true
 		}
 	}
-	return Rule{}, false
+	return found, found.Effect != ""
 }
 
-func (m *pathRules) match(p string) (Rule, bool) {
+// match sets found to the first rule that matches p, unless it is set, or
+// to a deny rule, and reports whether that settles the matter.
+func (m *pathRules) match(p string, found *Rule) bool {
 	p = filepath.ToSlash(p)
 	fold := fspath.Fold(p)
 	base := fold[strings.LastIndexByte(fold, '/')+1:]
@@ -168,17 +195,20 @@ func (m *pathRules) match(p string) (Rule, bool) {
 	var names, folded []string
 	for i := range m.rules {
 		r := &m.rules[i]
-		if ascii && r.rulesOut(fold, base) {
+		if r.rule.Effect != Deny && found.Effect != "" || ascii && r.rulesOut(fold, base) {
 			continue
 		}
 		if names == nil {
 			names, folded = strings.Split(p, "/"), strings.Split(fold, "/")
 		}
 		if r.match(names, folded, ascii) {
-			return r.rule, true
+			*found = r.rule
+			if r.rule.Effect == Deny {
+				return true
+			}
 		}
 	}
-	return Rule{}, false
+	return false
 }
 
 // rulesOut reports that the rule cannot match a path, given folded, and its

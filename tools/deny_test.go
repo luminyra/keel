@@ -47,9 +47,14 @@ func denyTree(t testing.TB) string {
 
 func denyRules(t testing.TB, rules ...string) []keel.Rule {
 	t.Helper()
+	return parseRules(t, keel.Deny, rules...)
+}
+
+func parseRules(t testing.TB, effect keel.Effect, rules ...string) []keel.Rule {
+	t.Helper()
 	var out []keel.Rule
 	for _, s := range rules {
-		r, err := keel.ParseRule(keel.Deny, s)
+		r, err := keel.ParseRule(effect, s)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -62,6 +67,12 @@ func denyRules(t testing.TB, rules ...string) []keel.Rule {
 // that lets everything run that no deny rule forbids.
 func toolCall(t testing.TB, dir string, rules []keel.Rule, name string, args any) *keel.ToolResult {
 	t.Helper()
+	return askedCall(t, dir, rules, nil, name, args)
+}
+
+// askedCall is toolCall with someone to ask.
+func askedCall(t testing.TB, dir string, rules []keel.Rule, approver keel.Approver, name string, args any) *keel.ToolResult {
+	t.Helper()
 	b, err := json.Marshal(args)
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +80,7 @@ func toolCall(t testing.TB, dir string, rules []keel.Rule, name string, args any
 	o := tools.Options{}
 	m := keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call(name, string(b))}}, keeltest.Reply{Text: "ok"})
 	a := &keel.Agent{Model: m, Tools: append(tools.Files(o), tools.ApplyPatch(o)), Dir: dir,
-		Policy: keel.Policy{Mode: keel.ModeBypass, Rules: rules}}
+		Policy: keel.Policy{Mode: keel.ModeBypass, Rules: rules, Approver: approver}}
 	s, err := a.Open(t.Context(), "s")
 	if err != nil {
 		t.Fatal(err)
@@ -196,6 +207,130 @@ func TestDenyNamed(t *testing.T) {
 	r := toolCall(t, dir, rules, "Glob", args{"pattern": dir + "/secrets/*"})
 	if !r.IsError {
 		t.Errorf("Glob with an absolute pattern: %s", resultText(r))
+	}
+}
+
+// A search of a directory above files that an ask rule covers leaves them
+// out without asking, and says so. Nothing is said about denied files.
+func TestAskSearch(t *testing.T) {
+	dir := denyTree(t)
+	never := keel.ApproverFunc(func(context.Context, keel.ApprovalRequest) (keel.Decision, error) {
+		t.Error("asked")
+		return keel.Decision{}, nil
+	})
+	ask := parseRules(t, keel.Ask, "Read(.env)", "Read(secrets/**)")
+	for _, approver := range []keel.Approver{nil, never} {
+		for _, mode := range []string{"files_with_matches", "content", "count"} {
+			r := askedCall(t, dir, ask, approver, "Grep", args{"pattern": denySecret, "output_mode": mode})
+			checkAsked(t, "Grep "+mode, r, 2, "4 files", "Read(.env)", "Read(secrets/**)")
+		}
+		r := askedCall(t, dir, ask, approver, "Glob", args{"pattern": "**"})
+		checkAsked(t, "Glob", r, 3, "8 files", "Read(.env)", "Read(secrets/**)") // with links
+		r = askedCall(t, dir, ask, approver, "Grep", args{"pattern": denySecret, "path": "sub"})
+		checkAsked(t, "Grep sub", r, 1, "1 file ", "Read(.env)")
+	}
+	// Also when nothing else is found, but only for files the search wants.
+	for _, tc := range []struct {
+		tool string
+		args args
+		want bool
+	}{
+		{"Grep", args{"pattern": denySecret, "glob": ".env"}, true},
+		{"Grep", args{"pattern": denySecret, "glob": "*.go"}, false},
+		{"Glob", args{"pattern": "**/.en*"}, true},
+		{"Glob", args{"pattern": "**/*.go"}, false},
+	} {
+		r := askedCall(t, dir, ask, never, tc.tool, tc.args)
+		if text := resultText(r); r.IsError || !strings.HasPrefix(text, "No ") || strings.Contains(text, "Read(.env)") != tc.want || strings.Contains(text, "secrets") {
+			t.Errorf("%s %v: %s", tc.tool, tc.args, text)
+		}
+	}
+	// A file under both kinds of rule is denied, in either order and also
+	// when the deny rule covers only where a link leads.
+	for _, rules := range [][]keel.Rule{
+		append(parseRules(t, keel.Ask, "Read(.env)", "Read(env-link)", "Read(**/key.txt)", "Read(sub/**)"), denyRules(t, "Read(.env)", "Read(secrets/**)", "Read(sub/**)")...),
+		append(denyRules(t, "Read(.env)", "Read(secrets/**)", "Read(sub/**)"), parseRules(t, keel.Ask, "Read(.env)", "Read(env-link)", "Read(**/key.txt)", "Read(sub/**)")...),
+	} {
+		for _, tool := range []string{"Grep", "Glob"} {
+			pattern := map[string]string{"Grep": denySecret, "Glob": "**"}[tool]
+			r := askedCall(t, dir, rules, never, tool, args{"pattern": pattern})
+			if text := resultText(r); r.IsError || strings.Contains(text, "Read(") || strings.Contains(text, ".env") || !strings.Contains(text, "ok.txt") {
+				t.Errorf("%s with both kinds of rule: %s", tool, text)
+			}
+		}
+		if r := askedCall(t, dir, rules, never, "Grep", args{"pattern": ".", "path": ".env"}); !strings.Contains(resultText(r), "denied by rule") {
+			t.Errorf("Grep .env: %s", resultText(r))
+		}
+	}
+}
+
+// checkAsked is checkSearch for a result that ends in a note about files
+// left out, which must contain all of note.
+func checkAsked(t *testing.T, id string, r *keel.ToolResult, ok int, note ...string) {
+	t.Helper()
+	text := resultText(r)
+	found, last, cut := strings.Cut(text, "\n[")
+	if !cut {
+		t.Errorf("%s: no note:\n%s", id, text)
+		return
+	}
+	for _, s := range note {
+		if !strings.Contains(last, s) {
+			t.Errorf("%s: the note lacks %q: %s", id, s, last)
+		}
+	}
+	checkSearch(t, id, &keel.ToolResult{Content: keel.Text(found).Content, Details: r.Details, IsError: r.IsError}, ok)
+}
+
+// A search that names a file or directory an ask rule covers asks, and once
+// approved searches it. What another ask rule covers stays out.
+func TestAskNamed(t *testing.T) {
+	dir := denyTree(t)
+	if err := os.WriteFile(filepath.Join(dir, "secrets", ".env"), []byte(denySecret), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rules := parseRules(t, keel.Ask, "Read(.env)", "Read(secrets/**)")
+	for _, tc := range []struct {
+		tool  string
+		args  args
+		rule  string
+		want  string
+		count int
+		note  bool
+	}{
+		{"Grep", args{"pattern": denySecret, "path": ".env"}, "Read(.env)", ".env", 1, false},
+		{"Grep", args{"pattern": denySecret, "path": "env-link"}, "Read(.env)", "env-link", 1, false},
+		{"Grep", args{"pattern": denySecret, "path": "secrets"}, "Read(secrets/**)", "key.txt", 2, true},
+		{"Grep", args{"pattern": denySecret, "path": "dir-link"}, "Read(secrets/**)", "key.txt", 2, true},
+		{"Grep", args{"pattern": denySecret, "path": "secrets/deep"}, "Read(secrets/**)", "key.txt", 1, false},
+		{"Glob", args{"pattern": "**", "path": "secrets"}, "Read(secrets/**)", "key.txt", 2, true},
+		{"Glob", args{"pattern": dir + "/secrets/*"}, "Read(secrets/**)", "key.txt", 1, true},
+		{"Glob", args{"pattern": ".env"}, "Read(.env)", "/.env", 1, false},
+		{"Glob", args{"pattern": "./sub/{.env,x}"}, "Read(.env)", "/.env", 1, false},
+		{"Glob", args{"pattern": "{secrets/key.txt,**/*.txt}"}, "Read(secrets/**)", "key.txt", 1, true},
+	} {
+		id := fmt.Sprint(tc.tool, tc.args)
+		asked := 0
+		allow := true
+		approver := keel.ApproverFunc(func(_ context.Context, req keel.ApprovalRequest) (keel.Decision, error) {
+			asked++
+			if !strings.Contains(req.Reason, tc.rule) {
+				t.Errorf("%s: asked because %q", id, req.Reason)
+			}
+			return keel.Decision{Allow: allow}, nil
+		})
+		r := askedCall(t, dir, rules, approver, tc.tool, tc.args)
+		text, note, _ := strings.Cut(resultText(r), "\n[")
+		if asked != 1 || r.IsError || strings.Count(text, tc.want) != tc.count || (note != "") != tc.note {
+			t.Errorf("%s: asked %d times:\n%s", id, asked, resultText(r))
+		}
+		allow = false
+		for _, approver := range []keel.Approver{approver, nil} {
+			r := askedCall(t, dir, rules, approver, tc.tool, tc.args)
+			if text := resultText(r); !r.IsError || strings.Contains(text, denySecret) || strings.Contains(text, "key.txt") {
+				t.Errorf("%s without approval: %s", id, text)
+			}
+		}
 	}
 }
 

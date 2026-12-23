@@ -392,7 +392,7 @@ func pathRulesFor(rules []Rule, effect Effect, spec ToolSpec, call *Call, sc Sco
 	if len(sc.Commands) > 0 || len(sc.Paths) == 0 {
 		return nil
 	}
-	return newPathRules(rules, effect, spec.Name, spec.ReadOnly, call.Dir)
+	return newPathRules(rules, spec.Name, spec.ReadOnly, call.Dir, effect)
 }
 
 // allowed reports whether allow rules cover the call: the tool as a whole,

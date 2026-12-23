@@ -216,12 +216,18 @@ Paths follow gitignore: `src/**`, `/src/**` and `./src/**` are relative to the w
 
 A deny rule for `Read` with a path covers everything that reads files without a shell:
 
-- Grep and Glob leave out the files it denies, without saying so, and return the rest. A call that names a denied file or directory is denied. The same holds for every other read-only tool whose `Scoper` reports paths; a tool of yours that walks directories asks `Call.ReadDenied` about each file.
+- Grep and Glob leave out the files it denies, without saying so, and return the rest. A call that names a denied file or directory is denied. The same holds for every other read-only tool whose `Scoper` reports paths; a tool of yours that walks directories asks `Call.ReadRule` about each file.
 - Edit, whose result shows the lines around a change, and `*** Move to:` in apply_patch refuse files that must not be read. To forbid all changes to a file, deny `Edit`, `Write` and `apply_patch` too.
 - The command `keel` leaves denied files out of the system prompt: instruction files, what they import with `@path`, and skills. With the library, pass `Policy.ReadDenied` to `project.InstructionOptions.Skip`.
 - Subagents have the same rules.
 
-Deny and ask rules ignore case where the file system does, so `Read(.env)` also stops `.ENV` on a Mac. keel asks the file system that holds the file, not the operating system, and assumes the stricter answer when it cannot tell. Allow rules always match the exact spelling. A rule without a pattern, such as `Read`, denies that tool only, and an ask rule asks only for the tool it names.
+An ask rule for `Read` with a path covers the same read-only tools. A search does not ask for every file it comes across:
+
+- A Grep or Glob call that names a file or directory the rule covers asks. Once approved, it searches it; files beneath that another ask rule covers stay out.
+- A search from a directory above leaves out the files the rule covers, returns the rest and ends with a note: how many files were not searched, by which rules, and that naming one asks for approval. No one is asked, so this also works without an `Approver`. The note does not name the files.
+- A file under both a deny and an ask rule is denied, and not mentioned.
+
+Deny and ask rules ignore case where the file system does, so `Read(.env)` also stops `.ENV` on a Mac. keel asks the file system that holds the file, not the operating system, and assumes the stricter answer when it cannot tell. Allow rules always match the exact spelling. A rule without a pattern, such as `Read`, denies or asks for that tool only.
 
 **Path rules do not cover Bash.** keel does not look for file names in commands, as a shell has endless ways to spell one: with `Read(.env)` denied, `cat .env` still runs, without approval, and the model sees the file. Keep files from commands with the sandbox's [`DenyRead`](#keep-files-from-commands), which is a list of its own: keel does not derive it from the rules.
 
@@ -438,7 +444,7 @@ Requests are assembled for the model in use: results are placed right after thei
 | Coding tools | `tools.Files`, `tools.Shell`, `tools.WebFetch`, `tools.Read`, `tools.Write`, `tools.Edit`, `tools.ApplyPatch`, `tools.Glob`, `tools.Grep`, `tools.Bash`, `tools.StopBackgroundShells`, `tools.TodoWrite`, `tools.Todos` |
 | Undo | `tools.Checkpoints`, `tools.NewCheckpoints`, `tools.FileChange`, `tools.Changes`, `Checkpoints.Restore`, `Checkpoints.Rewind`, `tools.LastPrompt`, `tools.ErrConflict` |
 | Cost | `Agent.Prices`, `Agent.MaxCost`, `Message.Cost`, `Outcome.Cost`, `Session.Cost` |
-| Permissions | `Policy`, `Mode`, `Rule`, `ParseRule`, `Effect`, `Approver`, `ApproverFunc`, `ApprovalRequest`, `Approval`, `Decision`, `ErrPending`, `Policy.ReadDenied`, `Call.ReadDenied`, `Glob` |
+| Permissions | `Policy`, `Mode`, `Rule`, `ParseRule`, `Effect`, `Approver`, `ApproverFunc`, `ApprovalRequest`, `Approval`, `Decision`, `ErrPending`, `Policy.ReadDenied`, `Call.ReadRule`, `Glob` |
 | Hooks | `Hooks`, `ToolVerdict` |
 | Log | `Store`, `Lister`, `FileStore`, `MemoryStore`, `Entry`, `EntryKind`, `Message`, `ToolResult`, `Compaction`, `Title`, `ValidSessionID`; `sqlstore.New`, `sqlstore.Config`, `sqlstore.Store` |
 | Events | `Event`, `EventType`, `CallInfo` |
