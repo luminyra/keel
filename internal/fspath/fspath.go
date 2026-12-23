@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -61,6 +62,26 @@ func Resolve(p string, keepTop bool) (real string, links []string) {
 		rest = target + sep + rest
 	}
 	return cur, links
+}
+
+// Within reports whether p is one of roots or beneath one. It compares the
+// files themselves, not how their names are spelled.
+func Within(p string, roots []string) bool {
+	var infos []os.FileInfo
+	for _, r := range roots {
+		if info, err := os.Stat(r); err == nil {
+			infos = append(infos, info)
+		}
+	}
+	for d := p; len(infos) > 0; d = filepath.Dir(d) {
+		if info, err := os.Stat(d); err == nil && slices.ContainsFunc(infos, func(i os.FileInfo) bool { return os.SameFile(i, info) }) {
+			return true
+		}
+		if d == filepath.Dir(d) {
+			break
+		}
+	}
+	return false
 }
 
 // Fold maps the spellings of s that differ only in case to one string.

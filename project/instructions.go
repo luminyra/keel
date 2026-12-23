@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/luminyra/keel/internal/fspath"
 )
 
 // Doc is one instruction file.
@@ -40,6 +42,21 @@ type InstructionOptions struct {
 	// [keel.Policy.ReadDenied], so that a project cannot put a file into
 	// the prompt that the permission rules deny reading.
 	Skip func(path string) bool
+	// AllowImports are files and directories outside the project that its
+	// files may import with @path, each absolute or beneath ~/. By default
+	// they may import only what is in the project, by where the path really
+	// leads, so that a repository cannot put other files into the prompt.
+	// This also holds for an instruction file that is itself a link out of
+	// the project. The user's global files are free to import anything,
+	// unless they are in the project.
+	//
+	// The project is its root, see Markers, and all that is beneath.
+	// AllowImports must come from the user, not from the project.
+	AllowImports []string
+	// Refused, when not nil, is called once for each file that is left out
+	// for want of an entry in AllowImports. importedBy is the file that
+	// names it, or empty when it is an instruction file itself.
+	Refused func(path, importedBy string)
 	// Budget caps the total bytes of all files. Zero is 32 KiB.
 	Budget int
 }
@@ -72,6 +89,15 @@ func Instructions(dir string, o InstructionOptions) ([]Doc, error) {
 		budget = DefaultBudget
 	}
 
+	var allowed []string
+	for _, p := range o.AllowImports {
+		abs, err := expandHome(p)
+		if err != nil {
+			return nil, err
+		}
+		allowed = append(allowed, abs)
+	}
+
 	var files []string
 	if o.Global == nil {
 		if home, err := os.UserHomeDir(); err == nil {
@@ -85,6 +111,7 @@ func Instructions(dir string, o InstructionOptions) ([]Doc, error) {
 	} else {
 		files = append(files, o.Global...)
 	}
+	global := len(files)
 	root := Root(dir, orDefault(o.Markers, DefaultMarkers))
 	for _, d := range chain(root, dir) {
 		for _, n := range names {
@@ -98,9 +125,10 @@ func Instructions(dir string, o InstructionOptions) ([]Doc, error) {
 		}
 	}
 
-	c := &collector{seen: map[string]bool{}, left: budget, budget: budget, skip: o.Skip}
-	for _, f := range files {
-		if err := c.add(f, 0); err != nil {
+	c := &collector{seen: map[string]bool{}, left: budget, budget: budget, skip: o.Skip,
+		root: []string{root}, allowed: allowed, refused: o.Refused, told: map[string]bool{}}
+	for i, f := range files {
+		if err := c.add(f, "", i < global, 0); err != nil {
 			return c.docs, err
 		}
 		if c.full {
@@ -161,11 +189,17 @@ type collector struct {
 	budget int
 	full   bool
 	skip   func(path string) bool
+	// root holds the project root. allowed are the paths outside it that
+	// project files may import.
+	root, allowed []string
+	refused       func(path, importedBy string)
+	told          map[string]bool
 }
 
 // add reads file p, unless it was read before, then the files it imports.
-// Missing files are skipped.
-func (c *collector) add(p string, depth int) error {
+// Missing files are skipped. free reports that the user's own files led to
+// p, so that it may be anywhere; by is the file that imports it.
+func (c *collector) add(p, by string, free bool, depth int) error {
 	if c.full {
 		return nil
 	}
@@ -173,13 +207,23 @@ func (c *collector) add(p string, depth int) error {
 	if err != nil {
 		return nil
 	}
-	key := abs
-	if real, err := filepath.EvalSymlinks(abs); err == nil {
-		key = real
-	}
-	if c.seen[key] || c.skip != nil && isFile(abs) && c.skip(abs) {
+	key := fspath.Real(abs, false)
+	if c.seen[key] {
 		return nil
 	}
+	if c.skip != nil && isFile(abs) && c.skip(abs) {
+		c.seen[key] = true
+		return nil
+	}
+	if !free && !fspath.Within(key, c.root) && !fspath.Within(key, c.allowed) {
+		if isFile(abs) && c.refused != nil && !c.told[key] {
+			c.told[key] = true
+			c.refused(abs, by)
+		}
+		return nil
+	}
+	// Whatever is in the project is not the user's own, by either path.
+	free = free && !fspath.Within(abs, c.root) && !fspath.Within(key, c.root)
 	data, err := os.ReadFile(abs)
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
 		return nil
@@ -211,7 +255,7 @@ func (c *collector) add(p string, depth int) error {
 		return nil
 	}
 	for _, imp := range imports(text) {
-		if err := c.add(resolveImport(imp, filepath.Dir(abs)), depth+1); err != nil {
+		if err := c.add(resolveImport(imp, filepath.Dir(abs)), abs, free, depth+1); err != nil {
 			return err
 		}
 	}
@@ -248,6 +292,21 @@ func imports(text string) []string {
 		}
 	}
 	return out
+}
+
+// expandHome returns an entry of AllowImports as an absolute path.
+func expandHome(p string) (string, error) {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("allowed import %q: %w", p, err)
+		}
+		return filepath.Join(home, p[1:]), nil
+	}
+	if !filepath.IsAbs(p) {
+		return "", fmt.Errorf("allowed import %q must be absolute or start with ~/", p)
+	}
+	return filepath.Clean(p), nil
 }
 
 func resolveImport(ref, base string) string {

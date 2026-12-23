@@ -516,6 +516,58 @@ func TestProjectConfigTrust(t *testing.T) {
 	}
 }
 
+// Instructions import files from outside the project only when the user's
+// config or a flag allows it; the project cannot, even when trusted.
+func TestAllowImports(t *testing.T) {
+	out := t.TempDir()
+	if err := os.WriteFile(filepath.Join(out, "x.md"), []byte("OUTSIDE TEXT"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entry := fmt.Sprintf("allow_imports = [%q]\n", out)
+	for _, tc := range []struct {
+		name, user, project string
+		args                []string
+		loaded              bool
+		notes               []string
+	}{
+		{"default", "", "", nil, false, []string{"x.md", "AGENTS.md", "--allow-import", "allow_imports in "}},
+		{"user config", entry, "", nil, true, nil},
+		{"flag", "", "", []string{"--allow-import", filepath.Join(out, "x.md")}, true, nil},
+		{"project", "", entry, nil, false, []string{"ignoring", "x.md", "--allow-import"}},
+		{"trusted project", "", entry, []string{"--trust"}, false, []string{"ignoring allow_imports in", "x.md", "--allow-import"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, turn{text: "ok"})
+			e.write("AGENTS.md", "See @"+out+"/x.md and @"+out+"/../"+filepath.Base(out)+"/x.md.")
+			if tc.project != "" {
+				e.write(".keel/config.toml", tc.project)
+			}
+			if err := os.WriteFile(filepath.Join(e.home, "config.toml"), []byte(tc.user), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, _, errs := e.run("", append(tc.args, "-p", "hi")...)
+			if code != 0 || strings.Contains(fmt.Sprint(e.fake.requests()[0]["system"]), "OUTSIDE TEXT") != tc.loaded {
+				t.Errorf("code %d, want loaded %v: %s", code, tc.loaded, errs)
+			}
+			for _, s := range tc.notes {
+				if !strings.Contains(errs, s) {
+					t.Errorf("no %q in %s", s, errs)
+				}
+			}
+			if n := strings.Count(errs, "outside the project"); n != map[bool]int{true: 0, false: 1}[tc.loaded] {
+				t.Errorf("%d warnings: %s", n, errs)
+			}
+		})
+	}
+	e := newEnv(t)
+	if err := os.WriteFile(filepath.Join(e.home, "config.toml"), []byte("allow_imports = [\"../x\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errs := e.run("", "-p", "hi"); code == 0 || !strings.Contains(errs, "must be absolute") {
+		t.Errorf("a relative entry: %d %s", code, errs)
+	}
+}
+
 func TestErrorsAndUsage(t *testing.T) {
 	e := newEnv(t, turn{err: 401})
 	if code, _, errs := e.run("", "-p", "x"); code != exitFailed || !strings.Contains(errs, "status 401") {

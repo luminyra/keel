@@ -302,7 +302,9 @@ func clipBytes(s string, n int) string {
 // Load reads the instruction files and skills for dir with the default
 // options and returns the system prompt and the skills, for use with
 // [SkillTool]. Problems reading single files are returned in err along
-// with everything that could be read.
+// with everything that could be read. Files outside the project that its
+// instruction files import are left out; to allow some or learn of them,
+// call [Instructions] with AllowImports or Refused.
 func Load(dir string) (prompt string, skills []Skill, err error) {
 	docs, derr := Instructions(dir, InstructionOptions{})
 	skills, serr := Skills(DefaultSkillDirs(dir)...)

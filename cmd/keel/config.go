@@ -62,6 +62,10 @@ type Config struct {
 	// A project config can run commands through hooks and MCP servers, so
 	// it is ignored until trusted. Only the user config may set it.
 	Trusted []string `toml:"trusted"`
+	// AllowImports lists files and directories outside the project that
+	// its instruction files may import with @path, each absolute or
+	// beneath ~/. Only the user config may set it.
+	AllowImports []string `toml:"allow_imports"`
 }
 
 // PriceConfig is a model's price in dollars per million tokens.
@@ -184,7 +188,8 @@ func home(env func(string) string) string {
 // loadConfig reads the user config and, when the project is trusted, the
 // project config. notes collects warnings for the user.
 func loadConfig(keelHome, root string, trust bool) (cfg Config, notes []string, err error) {
-	if err := readTOML(filepath.Join(keelHome, "config.toml"), &cfg); err != nil {
+	userFile := filepath.Join(keelHome, "config.toml")
+	if err := readTOML(userFile, &cfg); err != nil {
 		return cfg, nil, err
 	}
 	projectFile := filepath.Join(root, ".keel", "config.toml")
@@ -193,14 +198,17 @@ func loadConfig(keelHome, root string, trust bool) (cfg Config, notes []string, 
 	}
 	if !trust && !slices.ContainsFunc(cfg.Trusted, func(p string) bool { return samePath(p, root) }) {
 		return cfg, []string{fmt.Sprintf("ignoring %s: the project is not trusted (pass --trust or add it to trusted in %s)",
-			projectFile, filepath.Join(keelHome, "config.toml"))}, nil
+			projectFile, userFile)}, nil
 	}
 	var p Config
 	if err := readTOML(projectFile, &p); err != nil {
 		return cfg, nil, err
 	}
 	merge(&cfg, p)
-	return cfg, nil, nil
+	if len(p.AllowImports) > 0 && !samePath(projectFile, userFile) {
+		notes = append(notes, fmt.Sprintf("ignoring allow_imports in %s: only %s may set it", projectFile, userFile))
+	}
+	return cfg, notes, nil
 }
 
 func samePath(a, b string) bool {

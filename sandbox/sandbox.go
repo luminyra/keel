@@ -27,6 +27,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/luminyra/keel/internal/fspath"
 )
 
 // Mode is how much a sandboxed command may write.
@@ -367,7 +369,7 @@ func bwrapArgv(bwrap string, p Policy, dir string, argv []string, br *bridge) []
 	// A directory that is a mount point cannot be renamed. The path would
 	// then lead to another file in the next command.
 	for _, dir := range parents(p.DenyRead) {
-		if _, err := os.Stat(dir); err == nil && within(dir, append(slices.Clone(temp), workspace...)) {
+		if _, err := os.Stat(dir); err == nil && fspath.Within(dir, append(slices.Clone(temp), workspace...)) {
 			out = append(out, "--bind", dir, dir)
 		}
 	}

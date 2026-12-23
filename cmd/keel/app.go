@@ -40,6 +40,7 @@ type options struct {
 	maxCost       string
 	allow, deny   listFlag
 	allowInternal listFlag
+	allowImports  listFlag
 	sandbox       string
 	trust         bool
 	noMCP         bool
@@ -108,7 +109,11 @@ func (a *app) setup() error {
 	if err != nil {
 		return err
 	}
-	docs, skills := a.projectFiles(policy.ReadDenied(a.dir))
+	imports, err := a.allowImports()
+	if err != nil {
+		return err
+	}
+	docs, skills := a.projectFiles(policy.ReadDenied(a.dir), imports)
 	if len(skills) > 0 {
 		ts = append(ts, project.SkillTool(skills))
 	}
@@ -268,9 +273,34 @@ func (a *app) bashOptions() (tools.BashOptions, error) {
 	return bash, nil
 }
 
+// allowImports returns what instruction files may import from outside the
+// project, by the user's configuration and the flags.
+func (a *app) allowImports() ([]string, error) {
+	var out []string
+	for _, p := range a.cfg.AllowImports {
+		if p != "~" && !strings.HasPrefix(p, "~/") && !filepath.IsAbs(p) {
+			return nil, fmt.Errorf("allow_imports: %q must be absolute or start with ~/", p)
+		}
+		out = append(out, p)
+	}
+	for _, p := range a.opts.allowImports {
+		if p != "~" && !strings.HasPrefix(p, "~/") {
+			abs, err := filepath.Abs(p)
+			if err != nil {
+				return nil, err
+			}
+			p = abs
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
 // projectFiles reads the instruction files and skills. Files that cannot
-// be read, or that denied reports, are left out with a warning.
-func (a *app) projectFiles(denied func(path string) bool) ([]project.Doc, []project.Skill) {
+// be read, that denied reports, or that the project's instructions import
+// from outside it without being in allowImports, are left out with a
+// warning.
+func (a *app) projectFiles(denied func(path string) bool, allowImports []string) ([]project.Doc, []project.Skill) {
 	skip := func(p string) bool {
 		if denied == nil || !denied(p) {
 			return false
@@ -278,9 +308,21 @@ func (a *app) projectFiles(denied func(path string) bool) ([]project.Doc, []proj
 		a.warn("the permission rules deny reading %s; it is left out of the prompt", p)
 		return true
 	}
-	docs, err := project.Instructions(a.dir, project.InstructionOptions{Skip: skip})
+	var refused []string
+	docs, err := project.Instructions(a.dir, project.InstructionOptions{Skip: skip, AllowImports: allowImports,
+		Refused: func(p, by string) {
+			s := fmt.Sprintf("%q", p)
+			if by != "" {
+				s += fmt.Sprintf(" (imported by %q)", by)
+			}
+			refused = append(refused, s)
+		}})
 	if err != nil {
 		a.warn("instructions: %v", err)
+	}
+	if len(refused) > 0 {
+		a.warn("left out of the prompt, as the project's instructions lead outside the project: %s; to load such files, pass --allow-import with the file or a directory, or add it to allow_imports in %s",
+			strings.Join(refused, ", "), filepath.Join(a.keelHome, "config.toml"))
 	}
 	skills, err := project.Skills(project.DefaultSkillDirs(a.dir)...)
 	if err != nil {

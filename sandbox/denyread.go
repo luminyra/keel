@@ -41,14 +41,14 @@ func denyRead(p Policy, dir string) ([]string, error) {
 		}
 		real, links := fspath.Resolve(filepath.Clean(path), false)
 		for _, l := range links {
-			if within(filepath.Dir(l), writable) {
+			if fspath.Within(filepath.Dir(l), writable) {
 				return nil, fail("%s is a symbolic link that commands could replace; name the path it leads to, %s", l, real)
 			}
 		}
 		if _, err := os.Lstat(real); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 			return nil, fail("%w", err)
 		}
-		if within(resolve(dir), []string{real}) {
+		if fspath.Within(resolve(dir), []string{real}) {
 			return nil, fail("it covers the working directory %s", dir)
 		}
 		out = append(out, real)
@@ -58,25 +58,6 @@ func denyRead(p Policy, dir string) ([]string, error) {
 	return slices.DeleteFunc(slices.Clone(out), func(p string) bool {
 		return slices.ContainsFunc(out, func(q string) bool { return p != q && strings.HasPrefix(p, q+string(filepath.Separator)) })
 	}), nil
-}
-
-// within reports whether dir is one of roots or beneath one. It compares
-// the directories themselves, not how their names are spelled.
-func within(dir string, roots []string) bool {
-	var infos []os.FileInfo
-	for _, r := range roots {
-		if info, err := os.Stat(r); err == nil {
-			infos = append(infos, info)
-		}
-	}
-	for d := dir; ; d = filepath.Dir(d) {
-		if info, err := os.Stat(d); err == nil && slices.ContainsFunc(infos, func(i os.FileInfo) bool { return os.SameFile(i, info) }) {
-			return true
-		}
-		if d == filepath.Dir(d) {
-			return false
-		}
-	}
 }
 
 // parents returns the directories above paths but the root, each before

@@ -147,7 +147,7 @@ func TestInstructionsImports(t *testing.T) {
 	write(t, filepath.Join(root, "tilde.md"), "tilde")
 	write(t, filepath.Join(root, "inline.md"), "inline")
 
-	docs, err := Instructions(root, InstructionOptions{Global: []string{}})
+	docs, err := Instructions(root, InstructionOptions{Global: []string{}, AllowImports: []string{"~/personal.md"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,6 +163,144 @@ func TestInstructionsImports(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("imports:\n got %q\nwant %q", got, want)
 	}
+}
+
+// What the files of a project import from outside it is not read unless
+// allowed, by where the path really leads.
+func TestInstructionsImportsOutside(t *testing.T) {
+	home, root, leaf := setup(t)
+	out := filepath.Join(home, "out")
+	link := func(target, p string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, p); err != nil {
+			t.Skip(err)
+		}
+	}
+	write(t, filepath.Join(out, "a.md"), "a @b.md @"+filepath.Join(root, "in.md")+" @../far.md")
+	write(t, filepath.Join(out, "b.md"), "b")
+	write(t, filepath.Join(home, "far.md"), "far")
+	write(t, filepath.Join(root, "in.md"), "in @~/out/b.md")
+	link(filepath.Join(out, "b.md"), filepath.Join(root, "docs", "link.md"))
+	link(out, filepath.Join(root, "docs", "dir"))
+	link("../in.md", filepath.Join(root, "docs", "inner.md"))
+	via := filepath.Join(home, "via")
+	link(root, via)
+	global := filepath.Join(home, ".keel", "AGENTS.md")
+
+	for _, tc := range []struct {
+		name    string
+		agents  string // the project's AGENTS.md
+		global  string
+		allow   []string
+		want    []string // beneath home or proj, without AGENTS.md itself
+		refused []string // where they really are, beneath home
+	}{
+		{name: "home", agents: "@~/out/b.md", refused: []string{"out/b.md"}},
+		{name: "absolute", agents: "@" + out + "/b.md", refused: []string{"out/b.md"}},
+		{name: "dotdot", agents: "@../home/out/b.md", refused: []string{"out/b.md"}},
+		{name: "link", agents: "@docs/link.md", refused: []string{"out/b.md"}},
+		{name: "linked directory", agents: "@docs/dir/b.md", refused: []string{"out/b.md"}},
+		{name: "nested", agents: "@in.md", want: []string{"proj/in.md"}, refused: []string{"out/b.md"}},
+		{name: "once", agents: "@in.md @~/out/b.md @docs/link.md", want: []string{"proj/in.md"}, refused: []string{"out/b.md"}},
+		{name: "missing", agents: "@~/none.md @~/out"},
+		{name: "link inside", agents: "@docs/inner.md @" + via + "/in.md", want: []string{"proj/docs/inner.md"}, refused: []string{"out/b.md"}},
+		{name: "allowed file", agents: "@~/out/a.md", allow: []string{"~/out/a.md"}, want: []string{"out/a.md", "proj/in.md"}, refused: []string{"out/b.md", "far.md"}},
+		{name: "allowed directory", agents: "@~/out/a.md", allow: []string{out}, want: []string{"out/a.md", "out/b.md", "proj/in.md"}, refused: []string{"far.md"}},
+		{name: "allowed by a link", agents: "@~/out/b.md", allow: []string{filepath.Join(root, "docs", "dir")}, want: []string{"out/b.md"}},
+		{name: "not a prefix", agents: "@~/out/b.md", allow: []string{"~/ou", "~/out/b"}, refused: []string{"out/b.md"}},
+		// The user's own file may import anything, but not make the
+		// project's files do so.
+		{name: "global", agents: "x", global: "@~/out/a.md", want: []string{"out/a.md", "out/b.md", "proj/in.md", "far.md"}},
+		{name: "global to project", agents: "x", global: "@" + root + "/in.md", want: []string{"proj/in.md"}, refused: []string{"out/b.md"}},
+	} {
+		for _, dir := range []string{root, leaf, via} {
+			if tc.name == "dotdot" && dir == via {
+				continue // ".." is taken from the path as given
+			}
+			write(t, filepath.Join(root, "AGENTS.md"), tc.agents)
+			o := InstructionOptions{Global: []string{}, AllowImports: tc.allow}
+			if tc.global != "" {
+				write(t, global, tc.global)
+				o.Global = nil
+			}
+			var refused []string
+			o.Refused = func(p, by string) {
+				if by == "" {
+					t.Errorf("%s: %s: no importing file", tc.name, p)
+				}
+				refused = append(refused, strings.TrimPrefix(realOf(t, p), home+"/"))
+			}
+			docs, err := Instructions(dir, o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, p := range paths(docs) {
+				if filepath.Base(p) != "AGENTS.md" {
+					p = strings.TrimPrefix(p, home+"/")
+					p = strings.TrimPrefix(p, filepath.Dir(root)+"/")
+					got = append(got, strings.Replace(p, "via/", "proj/", 1))
+				}
+			}
+			if !slices.Equal(got, tc.want) || !slices.Equal(refused, tc.refused) {
+				t.Errorf("%s in %s:\n got %q, refused %q\nwant %q, refused %q", tc.name, dir, got, refused, tc.want, tc.refused)
+			}
+		}
+	}
+
+	// A file that is itself a link out of the project counts like an import.
+	if err := os.Remove(filepath.Join(root, "AGENTS.md")); err != nil {
+		t.Fatal(err)
+	}
+	link(filepath.Join(out, "b.md"), filepath.Join(root, "AGENTS.md"))
+	var refused []string
+	o := InstructionOptions{Global: []string{}, Refused: func(p, by string) { refused = append(refused, p, by) }}
+	docs, err := Instructions(root, o)
+	if err != nil || len(docs) != 0 || !slices.Equal(refused, []string{filepath.Join(root, "AGENTS.md"), ""}) {
+		t.Errorf("AGENTS.md as a link: %q, refused %q, %v", paths(docs), refused, err)
+	}
+	o.AllowImports = []string{out}
+	if docs, _ := Instructions(root, o); len(docs) != 1 {
+		t.Errorf("allowed: %q", paths(docs))
+	}
+
+	// A global file in the project is the project's.
+	if err := os.Remove(filepath.Join(root, "AGENTS.md")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(root, "mine.md"), "@~/out/b.md")
+	link(filepath.Join(root, "mine.md"), filepath.Join(home, "mine.md"))
+	for _, p := range []string{filepath.Join(root, "mine.md"), filepath.Join(home, "mine.md"), filepath.Join(via, "mine.md")} {
+		if docs, _ := Instructions(root, InstructionOptions{Global: []string{p}}); len(docs) != 1 {
+			t.Errorf("global file %s in the project: %q", p, paths(docs))
+		}
+	}
+
+	// Skip comes first: allowing would not help.
+	write(t, filepath.Join(root, "AGENTS.md"), "@~/out/b.md")
+	o = InstructionOptions{Global: []string{}, Skip: func(p string) bool { return filepath.Base(p) == "b.md" },
+		Refused: func(p, _ string) { t.Errorf("refused %s", p) }}
+	if _, err := Instructions(root, o); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Instructions(root, InstructionOptions{AllowImports: []string{"out"}}); err == nil {
+		t.Error("a relative path in AllowImports")
+	}
+	if prompt, _, _ := Load(root); strings.Contains(prompt, "\nb") {
+		t.Error("Load imports from outside")
+	}
+}
+
+func realOf(t *testing.T, p string) string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return real
 }
 
 func TestInstructionsBudget(t *testing.T) {

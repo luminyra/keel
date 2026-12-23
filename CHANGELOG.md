@@ -13,6 +13,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Policy.ReadDenied` reports whether a deny rule keeps a file from being read, for programs that build prompts, and `Call.ReadRule` which deny or ask rule does, for tools that walk directories. `project.InstructionOptions.Skip` leaves files out of the instructions.
 - `sandbox.Policy.DenyRead`, and `deny_read` under `[sandbox]`, keep files and directories from sandboxed commands, which could read everything until now: no reading, writing, renaming, deleting or hard-linking, and no renaming of the directories above. The list is empty by default. It takes paths, not patterns, and entries that cannot be enforced are errors. Deny rules such as `Read(.env)` do not cover Bash and are not added to it.
 - `tools.WebOptions.AllowInternal`, `allow_internal` under `[web]` and the flag `--allow-internal` name internal hosts, IP addresses and networks that WebFetch may fetch from.
+- `project.InstructionOptions.AllowImports`, `allow_imports` in the user's config and the flag `--allow-import` name files and directories outside the project that its instruction files may import. `InstructionOptions.Refused` is told what was left out.
 
 ### Changed
 
@@ -20,6 +21,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Behavior change:** deny rules for `Read` with a path, such as `Read(.env)` or `Read(secrets/**)`, cover every read-only tool that reports paths. Grep and Glob leave out denied files and return the rest; a call that names a denied file or directory is denied. Deny rules for `Grep` and `Glob` filter their results the same way. See Security.
 - **Behavior change:** ask rules for `Read` with a path cover every read-only tool that reports paths, too. A Grep or Glob call that names such a file or directory asks for approval; before, only Read did. A search from a directory above leaves the files out without asking and says how many, and by which rules; before, it returned them. Ask rules for `Grep` and `Glob` work the same way.
 - **Behavior change:** a deny or ask rule that matches a directory covers everything in it, as in gitignore, for all tools that take paths. `Read(secrets)` or `Edit(vendor)` matched only a path of that very name, so files in the directory were not covered. Rules that end in `/*` now reach deeper, too: `Read(secrets/*)` covers `secrets/deep/key.txt`, and `Read(~/*)` your whole home. Allow rules are as before and cover only what their pattern matches.
+- **Behavior change:** `@path` imports in the instruction files of a project load only files of the project, by where the path really leads. Before, `AGENTS.md` could import `@~/notes.md` or any other file. `keel` warns about what it left out and how to allow it; `project.Load` leaves it out silently. An `AGENTS.md` that is a link out of the project needs the same permission. Imports of your global instruction file are not restricted, unless it is in the project.
 - **Behavior change:** deny and ask rules ignore case where the file system does. A rule such as `Read(Makefile)` now also covers `makefile` on a Mac.
 - `sqlstore` requires the cask release after v0.7.0, for `cask.SplitName`.
 - `sqlstore.Store.List` returns the 1,000 most recently updated sessions instead of all of them, and reads them with their titles in one query instead of one query per session.
@@ -38,6 +40,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+- A repository could put any file you can read into the system prompt, and so send it to the model provider, with an `@path` import in `AGENTS.md`. See Changed.
 - WebFetch fetched whatever address the model gave it, such as `http://169.254.169.254/` or an admin port on localhost. It now checks the address of each connection, with the guard of trans, so that DNS names and redirects do not lead inside either. Behind a proxy it checks what names resolve to locally; the README says what is left to the proxy.
 - `Read` deny rules could be passed by: Grep on the file or a directory above it; Glob, for names; another case, such as `.ENV`, or another Unicode form of the name, on file systems that take them for the same file; `/private/tmp/…` for a file beneath `/tmp` on macOS, and the like, when the working directory or the rule was reached through a symbolic link; links whose target has `..` after another link; `*** Move to:` in apply_patch; `@path` imports in instruction files and skills, whose text went into the system prompt. Edit, Write and apply_patch rules had the same gaps with case and links.
 - Edits in `.GIT` or `.Keel` ask for approval, as those in `.git` and `.keel` do, where the file system takes them for the same directory.

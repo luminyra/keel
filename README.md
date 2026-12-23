@@ -107,6 +107,7 @@ Configuration lives in `~/.keel/config.toml` and, once you trust a project with 
 model = "claude-sonnet-5-5"      # or "openai/gpt-5", "deepseek/deepseek-chat", a [models] key
 reasoning = "medium"
 max_cost = "2.50"                # dollars per run; needs prices
+allow_imports = ["~/notes"]      # what AGENTS.md may import from outside the project; user config only
 apply_patch = true               # offer apply_patch; by default only to OpenAI models
 prices_file = "model_prices_and_context_window.json"  # LiteLLM's price list, relative to ~/.keel
 
@@ -296,6 +297,18 @@ prompt, skills, err := project.Load(dir)
 ```
 
 `Load` reads `AGENTS.md` (or `AGENTS.override.md`, or `CLAUDE.md`) from the repository root down to `dir`, plus `~/.keel/AGENTS.md` or `~/.claude/CLAUDE.md`, follows `@path` imports, keeps within 32 KiB, and builds a system prompt with the environment and the skills list.
+
+A repository's instruction files import only files of the project, that is the repository root, or `dir` outside a repository, and all beneath, by where a path really leads: `@~/notes.md`, `@../other/x.md` and a link in the project that leads out are left out, also when an imported file imports them. Your own global file may import anything, unless it is in the project itself; project files it imports are held to the project again. An `AGENTS.md` that is itself a link out of the project is left out, too. `keel` says once at the start what it left out. To load such files, name them or a directory above, in your `~/.keel/config.toml` or for one run:
+
+```toml
+allow_imports = ["~/notes", "/srv/shared/AGENTS.md"]
+```
+
+```sh
+keel --allow-import ../shared
+```
+
+The configuration of a project cannot allow them, even when you trust it. In a program, set `AllowImports` and `Refused` of `project.InstructionOptions`; `Load` allows nothing.
 
 ### Fetch web pages
 
