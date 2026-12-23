@@ -433,12 +433,12 @@ func TestEditRulesCoverEdits(t *testing.T) {
 	}
 }
 
-// TestAliases: the working directory /home is a link to /work in a place that
+// TestAliases: the working directory /w is a link to /work in a place that
 // keel cannot look at. The names there restrict a call, and allow none.
 func TestAliases(t *testing.T) {
 	read, edit := ToolSpec{Name: "Read", ReadOnly: true}, ToolSpec{Name: "Edit", Edits: true}
 	at := func(rest string) Scope {
-		sc := Scope{Paths: []string{"/home/" + rest}, Aliases: []string{"/work/" + rest}}
+		sc := Scope{Paths: []string{"/w/" + rest}, Aliases: []string{"/work/" + rest}}
 		sc.Reads = sc.all()
 		return sc
 	}
@@ -466,16 +466,16 @@ func TestAliases(t *testing.T) {
 		// Nothing is allowed because of an alias.
 		{ModeDontAsk, Allow, "Edit(//work/**)", edit, at("a"), Deny},
 		{ModeDefault, Allow, "Edit(//work/**)", edit, at("a"), Ask},
-		{ModeAcceptEdits, Allow, "Read", edit, Scope{Paths: []string{"/elsewhere/a"}, Aliases: []string{"/home/a"}}, Ask},
-		{ModeDefault, Allow, "Edit", read, Scope{Paths: []string{"/elsewhere/a"}, Aliases: []string{"/home/a"}}, Ask},
-		{ModeAcceptEdits, Allow, "Read", edit, Scope{Paths: []string{"/home/hooks/a"}, Aliases: []string{"/work/.git/hooks/a"}}, Ask},
+		{ModeAcceptEdits, Allow, "Read", edit, Scope{Paths: []string{"/elsewhere/a"}, Aliases: []string{"/w/a"}}, Ask},
+		{ModeDefault, Allow, "Edit", read, Scope{Paths: []string{"/elsewhere/a"}, Aliases: []string{"/w/a"}}, Ask},
+		{ModeAcceptEdits, Allow, "Read", edit, Scope{Paths: []string{"/w/hooks/a"}, Aliases: []string{"/work/.git/hooks/a"}}, Ask},
 	} {
 		r, err := ParseRule(tt.effect, tt.rule)
 		if err != nil {
 			t.Fatal(err)
 		}
 		p := Policy{Mode: tt.mode, Rules: []Rule{r}}
-		if got := p.check(tt.spec, &Call{Dir: "/home"}, tt.sc, nil); got.effect != tt.want {
+		if got := p.check(tt.spec, &Call{Dir: "/w"}, tt.sc, nil); got.effect != tt.want {
 			t.Errorf("%s with %s %s: %s of %v = %s (%s), want %s", tt.mode, tt.effect, tt.rule, tt.spec.Name, tt.sc.Paths, got.effect, got.reason, tt.want)
 		}
 	}
@@ -485,11 +485,11 @@ func TestAliases(t *testing.T) {
 // none is decided more freely.
 func TestAliasesOnlyRestrict(t *testing.T) {
 	strict := map[Effect]int{Allow: 0, Ask: 1, Deny: 2}
-	paths := []string{"/home/a", "/work/a", "/home/.git/a", "/work/src/b", "/etc/c"}
+	paths := []string{"/w/a", "/work/a", "/w/.git/a", "/work/src/b", "/etc/c"}
 	n := 0
 	for _, mode := range []Mode{ModeDefault, ModeAcceptEdits, ModePlan, ModeDontAsk, ModeBypass} {
 		for _, spec := range []ToolSpec{{Name: "Read", ReadOnly: true}, {Name: "Edit", Edits: true}, {Name: "other"}} {
-			for _, rule := range []string{"Read(//work/**)", "Read(a)", "Read", "Edit(//work/**)", "Edit(src/**)", "Edit(//home/**)", "other", "other(//work/**)"} {
+			for _, rule := range []string{"Read(//work/**)", "Read(a)", "Read", "Edit(//work/**)", "Edit(src/**)", "Edit(//w/**)", "other", "other(//work/**)"} {
 				for _, effect := range []Effect{Allow, Ask, Deny} {
 					r, err := ParseRule(effect, rule)
 					if err != nil {
@@ -497,10 +497,10 @@ func TestAliasesOnlyRestrict(t *testing.T) {
 					}
 					p := Policy{Mode: mode, Rules: []Rule{r}}
 					for _, sc := range []Scope{{}, {Paths: paths[:1]}, {Paths: paths[1:2]}, {Paths: paths[4:]}, {Paths: paths[:1], Safe: true}, {Commands: []string{"ls"}}, {Domains: []string{"example.com"}}} {
-						was := p.check(spec, &Call{Dir: "/home"}, sc, nil)
+						was := p.check(spec, &Call{Dir: "/w"}, sc, nil)
 						for _, alias := range paths {
 							sc.Aliases = []string{alias}
-							if is := p.check(spec, &Call{Dir: "/home"}, sc, nil); strict[is.effect] < strict[was.effect] {
+							if is := p.check(spec, &Call{Dir: "/w"}, sc, nil); strict[is.effect] < strict[was.effect] {
 								t.Errorf("%s with %s %s: %s of %+v went from %s to %s", mode, effect, rule, spec.Name, sc, was.effect, is.effect)
 							}
 							n++

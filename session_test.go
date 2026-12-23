@@ -255,7 +255,7 @@ type far struct {
 }
 
 func (f far) Scope(*keel.Call) (keel.Scope, error) {
-	return keel.Scope{Paths: []string{"/home/a"}, Aliases: []string{*f.lead}}, nil
+	return keel.Scope{Paths: []string{"/w/a"}, Aliases: []string{*f.lead}}, nil
 }
 
 // TestApprovalOfAliases: an approval holds only for the file that it was asked
@@ -269,13 +269,13 @@ func TestApprovalOfAliases(t *testing.T) {
 			t.Fatal(err)
 		}
 		m := keeltest.New(keeltest.Reply{Calls: []loom.ToolCall{keeltest.Call("write", `{"text":"x"}`)}}, keeltest.Reply{Text: "ok"})
-		s := open(t, &keel.Agent{Model: m, Dir: "/home", Tools: []keel.Tool{far{counter(&n, false), &lead}}, Policy: keel.Policy{Rules: []keel.Rule{deny}, Approver: keel.ApproverFunc(
+		s := open(t, &keel.Agent{Model: m, Dir: "/w", Tools: []keel.Tool{far{counter(&n, false), &lead}}, Policy: keel.Policy{Rules: []keel.Rule{deny}, Approver: keel.ApproverFunc(
 			func(context.Context, keel.ApprovalRequest) (keel.Decision, error) {
 				return keel.Decision{}, keel.ErrPending
 			})}}, "aliases")
 		out := submit(t, s, "go")
 		pending := s.Pending()
-		if len(pending) != 1 || fmt.Sprint(pending[0].Paths) != "[/home/a /work/a]" {
+		if len(pending) != 1 || fmt.Sprint(pending[0].Paths) != "[/w/a /work/a]" {
 			t.Fatalf("outcome %+v, pending %+v", out, pending)
 		}
 		if moves {

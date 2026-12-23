@@ -109,11 +109,14 @@ func scopeOf(o Options, call *keel.Call, p string) (keel.Scope, error) {
 	if err != nil {
 		return keel.Scope{}, err
 	}
-	paths := withReal(call, abs)
-	sc := keel.Scope{Paths: paths}
-	// The working directory may be a link into .git.
-	if real := familiar(abs, pinned(call, abs).real); !slices.Contains(paths, real) {
-		sc.Aliases = []string{real}
+	sc := keel.Scope{Paths: withReal(call, abs)}
+	// The working directory may be a link into .git, and the file there one
+	// that leads out again.
+	at := pinned(call, abs)
+	for _, p := range []string{familiar(abs, at.real), namedLink(abs, at)} {
+		if !slices.Contains(sc.Paths, p) && !slices.Contains(sc.Aliases, p) {
+			sc.Aliases = append(sc.Aliases, p)
+		}
 	}
 	return sc, nil
 }
@@ -133,9 +136,7 @@ func withReal(call *keel.Call, abs string) []string {
 
 func scoped(call *keel.Call, abs string, at pin) []string {
 	paths := []string{abs}
-	dir := filepath.Dir(abs)
-	link := filepath.Join(familiar(dir, filepath.Dir(at.link)), filepath.Base(abs))
-	for _, x := range [][2]string{{at.real, familiar(abs, at.real)}, {at.link, link}} {
+	for _, x := range [][2]string{{at.real, familiar(abs, at.real)}, {at.link, namedLink(abs, at)}} {
 		p, shown := x[0], x[1]
 		if call != nil && call.Dir != "" {
 			if rel, err := filepath.Rel(fspath.Canonical(call.Dir), p); err == nil && filepath.IsLocal(rel) {
@@ -147,6 +148,11 @@ func scoped(call *keel.Call, abs string, at pin) []string {
 		}
 	}
 	return paths
+}
+
+// namedLink returns where the last link of abs is, by familiar names.
+func namedLink(abs string, at pin) string {
+	return filepath.Join(familiar(filepath.Dir(abs), filepath.Dir(at.link)), filepath.Base(abs))
 }
 
 // familiar returns the path real, to which p leads, by the names people use

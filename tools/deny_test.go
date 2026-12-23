@@ -391,6 +391,19 @@ func TestDenyRealPathInLinkedDir(t *testing.T) {
 			t.Errorf("%s wrote a hook: %s", tool, text)
 		}
 	}
+	// The hook is a link out of .git: deleting it takes it from there, also
+	// with a rule that allows the tool.
+	hook := filepath.Join(real, ".git/hooks/pre-commit")
+	if err := os.Symlink("../../a", hook); err != nil {
+		t.Fatal(err)
+	}
+	policy = keel.Policy{Mode: keel.ModeDontAsk, Rules: parseRules(t, keel.Allow, "apply_patch(//**)")}
+	if text := resultText(policyCall(t, hooks, policy, "apply_patch", args{"input": "*** Begin Patch\n*** Delete File: pre-commit\n*** End Patch"})); !strings.Contains(text, "edits to .git") {
+		t.Errorf("a linked hook was deleted: %s", text)
+	}
+	if _, err := os.Lstat(hook); err != nil {
+		t.Error(err)
+	}
 }
 
 // Changing, moving or deleting a file that an ask rule for Read covers asks,

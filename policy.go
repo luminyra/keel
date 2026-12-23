@@ -301,7 +301,9 @@ type ApprovalRequest struct {
 	Session string
 	Call    *Call
 	Spec    ToolSpec
-	Scope   Scope
+	// Scope is what the call touches. An approver that shows its Paths should
+	// show its Aliases too: the reason to ask may be one of them.
+	Scope Scope
 	// Reason says why approval is needed, such as the rule that matched.
 	Reason string
 	// Suggest is a rule that would allow calls like this one, offered as
