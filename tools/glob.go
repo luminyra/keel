@@ -6,14 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/tools/search"
 )
-
-const maxGlobResults = 100
 
 const globDescription = `Finds files by name pattern.
 
@@ -22,24 +19,8 @@ const globDescription = `Finds files by name pattern.
 - Files ignored by .gitignore, the .git directory and files the permission rules deny are skipped. So are files that need approval first, unless the pattern or path names them or their directory; the result says so.
 - Returns absolute paths, most recently modified first, at most 100.`
 
-type globArgs struct {
-	Pattern string `json:"pattern"`
-	Path    string `json:"path,omitzero"`
-}
-
-func (a globArgs) Validate() error {
-	if a.Pattern == "" {
-		return errors.New("pattern is required")
-	}
-	return nil
-}
-
 // GlobDetails is the Details of a Glob result.
-type GlobDetails struct {
-	Files     []string `json:"files"`
-	Total     int      `json:"total"`
-	Truncated bool     `json:"truncated,omitzero"`
-}
+type GlobDetails = search.GlobDetails
 
 type globTool struct{ o Options }
 
@@ -59,35 +40,22 @@ func (t *globTool) Spec() keel.ToolSpec {
 	}
 }
 
-// root returns the directory to search and the pattern relative to it.
-func (t *globTool) root(call *keel.Call, a globArgs) (string, string, error) {
-	dir := a.Path
+// parse returns the call and the directory it searches.
+func (t *globTool) parse(call *keel.Call) (*search.Glob, string, error) {
+	g, err := search.NewGlob(call)
+	if err != nil {
+		return nil, "", err
+	}
+	dir := g.Path
 	if dir == "" {
 		dir = t.o.baseDir(call)
 	}
-	pattern := filepath.ToSlash(a.Pattern)
-	if filepath.IsAbs(a.Pattern) {
-		// Split an absolute pattern at its last literal directory.
-		segs := strings.Split(pattern, "/")
-		i := 0
-		for i < len(segs)-1 && !strings.ContainsAny(segs[i], "*?[{") {
-			i++
-		}
-		dir, pattern = strings.Join(segs[:i], "/"), strings.Join(segs[i:], "/")
-		if dir == "" {
-			dir = "/"
-		}
-	}
-	abs, err := t.o.resolve(call, dir)
-	return abs, pattern, err
+	dir, err = t.o.resolve(call, dir)
+	return g, dir, err
 }
 
 func (t *globTool) Scope(call *keel.Call) (keel.Scope, error) {
-	var a globArgs
-	if err := call.Decode(&a); err != nil {
-		return keel.Scope{}, err
-	}
-	dir, pattern, err := t.root(call, a)
+	g, dir, err := t.parse(call)
 	if err != nil {
 		return keel.Scope{}, err
 	}
@@ -95,7 +63,7 @@ func (t *globTool) Scope(call *keel.Call) (keel.Scope, error) {
 	// A pattern without wildcards names a file, for ask rules. For others,
 	// the directory counts.
 	if rules := newReadFilter(call, dir, nil).rules; rules != nil {
-		for _, p := range literals(dir, splitGlob(pattern)) {
+		for _, p := range literals(dir, g) {
 			if r, _ := rules.Find(scoped(call, p, locate(p))...); r.Effect == keel.Ask {
 				paths = append(paths, p)
 			}
@@ -104,125 +72,38 @@ func (t *globTool) Scope(call *keel.Call) (keel.Scope, error) {
 	return keel.Scope{Paths: paths}, nil
 }
 
-func splitGlob(pattern string) []string {
-	return expandBraces(strings.TrimPrefix(pattern, "./"))
-}
-
-// literals returns the paths beneath root of the patterns that match one
-// file only.
-func literals(root string, patterns []string) []string {
+// literals returns the paths beneath root that the call names.
+func literals(root string, g *search.Glob) []string {
 	var out []string
-	for _, p := range patterns {
-		if !strings.ContainsAny(p, `*?[\`) {
-			out = append(out, filepath.Join(root, filepath.FromSlash(p)))
-		}
+	for _, p := range g.Literals() {
+		out = append(out, filepath.Join(root, filepath.FromSlash(p)))
 	}
 	return out
 }
 
 func (t *globTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error) {
-	var a globArgs
-	if err := call.Decode(&a); err != nil {
-		return keel.Result{}, err
-	}
-	root, pattern, err := t.root(call, a)
+	g, root, err := t.parse(call)
 	if err != nil {
 		return keel.Result{}, err
 	}
 	if info, err := os.Stat(root); err != nil || !info.IsDir() {
 		return keel.Result{}, fmt.Errorf("%s is not a directory", root)
 	}
-	patterns := splitGlob(pattern)
-	type hit struct {
-		path string
-		mod  time.Time
-	}
-	var hits []hit
-	filter := newReadFilter(call, root, literals(root, patterns))
+	filter := newReadFilter(call, root, literals(root, g))
 	full, err := walkTree(ctx, call, root, func(f *treeFile) {
-		if filter.skip(f, matchAny(patterns, f.rel)) {
+		if filter.skip(f, g.Wants(f.rel)) {
 			return
 		}
 		info, err := f.entry.Info()
 		switch {
 		case err == nil:
-			hits = append(hits, hit{f.path, info.ModTime()})
+			g.Add(f.path, info.ModTime())
 		case !errors.Is(err, os.ErrNotExist):
-			hits = append(hits, hit{path: f.path}) // such as a path too long to look up
+			g.Add(f.path, time.Time{}) // such as a path too long to look up
 		}
 	})
 	if err != nil {
 		return keel.Result{}, err
 	}
-	slices.SortStableFunc(hits, func(x, y hit) int {
-		if c := y.mod.Compare(x.mod); c != 0 {
-			return c
-		}
-		return strings.Compare(x.path, y.path)
-	})
-	d := GlobDetails{Total: len(hits)}
-	if len(hits) > maxGlobResults {
-		hits, d.Truncated = hits[:maxGlobResults], true
-	}
-	for _, h := range hits {
-		d.Files = append(d.Files, h.path)
-	}
-	if len(hits) == 0 {
-		return keel.Result{Content: keel.Text("No files found." + filter.note() + fullNote(full)).Content, Details: d}, nil
-	}
-	text := strings.Join(d.Files, "\n") + "\n"
-	if d.Truncated {
-		text += fmt.Sprintf("\n[Showing %d of %d files. Use a more specific pattern or path.]\n", maxGlobResults, d.Total)
-	}
-	return keel.Result{Content: keel.Text(text + filter.note() + fullNote(full)).Content, Details: d}, nil
-}
-
-func matchAny(patterns []string, rel string) bool {
-	for _, p := range patterns {
-		if keel.Glob(p, rel) {
-			return true
-		}
-	}
-	return false
-}
-
-// expandBraces expands {a,b} alternatives, including nested ones, into
-// separate patterns.
-func expandBraces(p string) []string {
-	open := strings.IndexByte(p, '{')
-	if open < 0 {
-		return []string{p}
-	}
-	depth := 0
-	var commas []int
-	end := -1
-	for i := open; i < len(p) && end < 0; i++ {
-		switch p[i] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				end = i
-			}
-		case ',':
-			if depth == 1 {
-				commas = append(commas, i)
-			}
-		}
-	}
-	if end < 0 {
-		return []string{p}
-	}
-	var out []string
-	prev := open + 1
-	for _, c := range append(commas, end) {
-		for _, rest := range expandBraces(p[end+1:]) {
-			for _, alt := range expandBraces(p[prev:c]) {
-				out = append(out, p[:open]+alt+rest)
-			}
-		}
-		prev = c + 1
-	}
-	return out
+	return g.Result(filter.note() + fullNote(full)), nil
 }

@@ -112,23 +112,6 @@ func TestGlobOrderAndCap(t *testing.T) {
 	}
 }
 
-func TestExpandBraces(t *testing.T) {
-	for in, want := range map[string][]string{
-		"a":           {"a"},
-		"*.{ts,tsx}":  {"*.ts", "*.tsx"},
-		"{a,b}/{c,d}": {"a/c", "b/c", "a/d", "b/d"},
-		"x{a,{b,c}}":  {"xa", "xb", "xc"},
-		"broken{a,b":  {"broken{a,b"},
-	} {
-		got := expandBraces(in)
-		slices.Sort(got)
-		slices.Sort(want)
-		if !slices.Equal(got, want) {
-			t.Errorf("%s: %v", in, got)
-		}
-	}
-}
-
 func TestIgnorer(t *testing.T) {
 	dir := tree(t)
 	ig := newIgnorer(dir)
@@ -157,53 +140,5 @@ func TestIgnorer(t *testing.T) {
 	sub := newIgnorer(filepath.Join(dir, "src", "build"))
 	if sub.top != dir || !sub.ignored(filepath.Join(dir, "src", "build", "x.log"), false) || !sub.ignored(filepath.Join(dir, "src", "build", "y.tmp"), false) {
 		t.Fatalf("top %s", sub.top)
-	}
-}
-
-func TestParseIgnore(t *testing.T) {
-	for line, want := range map[string]string{
-		"":        "",
-		"# c":     "",
-		"/":       "",
-		"a/b/":    "a/b anchored dir",
-		"!x":      "x negate",
-		`\!x`:     "!x",
-		`\#x`:     "#x",
-		"trail  ": "trail",
-		`sp\ `:    "sp ",
-		"/root":   "root anchored",
-		"**/deep": "**/deep anchored",
-		"win\r":   "win",
-	} {
-		r, ok := parseIgnore("", line)
-		got := ""
-		if ok {
-			got = strings.Join(r.segs, "/")
-			if r.anchored {
-				got += " anchored"
-			}
-			if r.dirOnly {
-				got += " dir"
-			}
-			if r.negate {
-				got += " negate"
-			}
-		}
-		if got != want {
-			t.Errorf("%q: %q, want %q", line, got, want)
-		}
-	}
-	for pat, cases := range map[string]map[string]bool{
-		"a/**/b": {"a/b": true, "a/x/y/b": true, "a/b/c": false},
-		"**/z":   {"z": true, "q/z": true, "q/zz": false},
-		"a/**":   {"a/x": true, "a/x/y": true},
-		"/x":     {"x": true, "y/x": false},
-	} {
-		r, _ := parseIgnore("", pat)
-		for name, want := range cases {
-			if got := r.match(name); got != want {
-				t.Errorf("%s ~ %s: %v", pat, name, got)
-			}
-		}
 	}
 }

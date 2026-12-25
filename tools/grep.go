@@ -1,24 +1,14 @@
 package tools
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
-	"regexp"
-	"strings"
 
 	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/tools/search"
 )
-
-// maxGrepFileBytes skips files larger than this.
-const maxGrepFileBytes = 10 << 20
-
-// maxGrepLineBytes caps a matching line in content mode.
-const maxGrepLineBytes = 500
 
 const grepDescription = `Searches file contents with a regular expression (RE2 syntax, as in Go).
 
@@ -30,87 +20,8 @@ const grepDescription = `Searches file contents with a regular expression (RE2 s
 - head_limit and offset page through the output entries.
 - Escape regex metacharacters to search for literal text, such as "interface\{\}".`
 
-type grepArgs struct {
-	Pattern    string `json:"pattern"`
-	Path       string `json:"path,omitzero"`
-	Glob       string `json:"glob,omitzero"`
-	Type       string `json:"type,omitzero"`
-	OutputMode string `json:"output_mode,omitzero"`
-	IgnoreCase bool   `json:"-i,omitzero"`
-	LineNums   *bool  `json:"-n,omitzero"`
-	After      int    `json:"-A,omitzero"`
-	Before     int    `json:"-B,omitzero"`
-	Context    int    `json:"-C,omitzero"`
-	Multiline  bool   `json:"multiline,omitzero"`
-	HeadLimit  int    `json:"head_limit,omitzero"`
-	Offset     int    `json:"offset,omitzero"`
-}
-
-func (a grepArgs) Validate() error {
-	switch {
-	case a.Pattern == "":
-		return errors.New("pattern is required")
-	case a.After < 0 || a.Before < 0 || a.Context < 0 || a.HeadLimit < 0 || a.Offset < 0:
-		return errors.New("-A, -B, -C, head_limit and offset must not be negative")
-	}
-	switch a.OutputMode {
-	case "", "files_with_matches", "content", "count":
-	default:
-		return fmt.Errorf("unknown output_mode %q", a.OutputMode)
-	}
-	if a.Type != "" {
-		if _, ok := fileTypes[a.Type]; !ok {
-			return fmt.Errorf("unknown type %q", a.Type)
-		}
-	}
-	return nil
-}
-
-// fileTypes maps the type argument to file name patterns.
-var fileTypes = map[string][]string{
-	"go":       {"*.go"},
-	"js":       {"*.js", "*.mjs", "*.cjs", "*.jsx"},
-	"ts":       {"*.ts", "*.mts", "*.cts", "*.tsx"},
-	"py":       {"*.py", "*.pyi"},
-	"rust":     {"*.rs"},
-	"rs":       {"*.rs"},
-	"java":     {"*.java"},
-	"kotlin":   {"*.kt", "*.kts"},
-	"swift":    {"*.swift"},
-	"c":        {"*.c", "*.h"},
-	"cpp":      {"*.cc", "*.cpp", "*.cxx", "*.hpp", "*.hh", "*.hxx", "*.h"},
-	"cs":       {"*.cs"},
-	"rb":       {"*.rb"},
-	"php":      {"*.php"},
-	"dart":     {"*.dart"},
-	"sh":       {"*.sh", "*.bash", "*.zsh"},
-	"sql":      {"*.sql"},
-	"proto":    {"*.proto"},
-	"md":       {"*.md", "*.markdown", "*.mdx"},
-	"json":     {"*.json", "*.jsonc"},
-	"yaml":     {"*.yaml", "*.yml"},
-	"toml":     {"*.toml"},
-	"xml":      {"*.xml"},
-	"html":     {"*.html", "*.htm"},
-	"css":      {"*.css", "*.scss", "*.sass", "*.less"},
-	"vue":      {"*.vue"},
-	"svelte":   {"*.svelte"},
-	"lua":      {"*.lua"},
-	"scala":    {"*.scala"},
-	"elixir":   {"*.ex", "*.exs"},
-	"zig":      {"*.zig"},
-	"docker":   {"Dockerfile", "*.dockerfile"},
-	"make":     {"Makefile", "makefile", "GNUmakefile", "*.mk"},
-	"txt":      {"*.txt"},
-	"markdown": {"*.md", "*.markdown", "*.mdx"},
-}
-
 // GrepDetails is the Details of a Grep result.
-type GrepDetails struct {
-	Mode    string `json:"mode"`
-	Files   int    `json:"files"`
-	Matches int    `json:"matches"`
-}
+type GrepDetails = search.GrepDetails
 
 type grepTool struct{ o Options }
 
@@ -142,19 +53,19 @@ func (t *grepTool) Spec() keel.ToolSpec {
 	}
 }
 
-func (t *grepTool) target(call *keel.Call, a grepArgs) (string, error) {
-	if a.Path == "" {
-		return t.o.resolve(call, t.o.baseDir(call))
+func (t *grepTool) target(call *keel.Call, p string) (string, error) {
+	if p == "" {
+		p = t.o.baseDir(call)
 	}
-	return t.o.resolve(call, a.Path)
+	return t.o.resolve(call, p)
 }
 
 func (t *grepTool) Scope(call *keel.Call) (keel.Scope, error) {
-	var a grepArgs
-	if err := call.Decode(&a); err != nil {
+	g, err := search.NewGrep(call)
+	if err != nil {
 		return keel.Scope{}, err
 	}
-	p, err := t.target(call, a)
+	p, err := t.target(call, g.Path)
 	if err != nil {
 		return keel.Scope{}, err
 	}
@@ -162,26 +73,11 @@ func (t *grepTool) Scope(call *keel.Call) (keel.Scope, error) {
 }
 
 func (t *grepTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error) {
-	var a grepArgs
-	if err := call.Decode(&a); err != nil {
+	g, err := search.NewGrep(call)
+	if err != nil {
 		return keel.Result{}, err
 	}
-	expr := a.Pattern
-	flags := ""
-	if a.IgnoreCase {
-		flags += "i"
-	}
-	if a.Multiline {
-		flags += "s"
-	}
-	if flags != "" {
-		expr = "(?" + flags + ")" + expr
-	}
-	re, err := regexp.Compile(expr)
-	if err != nil {
-		return keel.Result{}, fmt.Errorf("invalid regular expression: %w", err)
-	}
-	root, err := t.target(call, a)
+	root, err := t.target(call, g.Path)
 	if err != nil {
 		return keel.Result{}, err
 	}
@@ -189,49 +85,18 @@ func (t *grepTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	if err != nil {
 		return keel.Result{}, fmt.Errorf("cannot search %s: %w", root, err)
 	}
-	mode := a.OutputMode
-	if mode == "" {
-		mode = "files_with_matches"
-	}
-	before, after := a.Before, a.After
-	if a.Context > 0 {
-		before, after = max(before, a.Context), max(after, a.Context)
-	}
-	numbers := a.LineNums == nil || *a.LineNums
-	var globs []string
-	if a.Glob != "" {
-		globs = expandBraces(a.Glob)
-	}
-	var entries []string
-	d := GrepDetails{Mode: mode}
 	filter := newReadFilter(call, root, nil)
-	search := func(abs string, f *os.File) {
+	add := func(abs string, f *os.File) {
 		defer f.Close()
-		data, ok := readText(f)
-		if !ok {
-			return
-		}
-		lines, n := matchLines(re, data, a.Multiline)
-		if n == 0 {
-			return
-		}
-		d.Files++
-		d.Matches += n
-		switch mode {
-		case "files_with_matches":
-			entries = append(entries, abs)
-		case "count":
-			entries = append(entries, fmt.Sprintf("%s:%d", abs, n))
-		default:
-			entries = append(entries, contentLines(abs, data, lines, before, after, numbers)...)
+		if data, ok := readText(f); ok {
+			g.Add(abs, data)
 		}
 	}
-	types := fileTypes[a.Type]
 	full := false
 	if info.IsDir() {
 		unopened := false
 		full, err = walkTree(ctx, call, root, func(t *treeFile) {
-			if !t.entry.Type().IsRegular() || filter.skip(t, fileWanted(t.rel, globs, types)) {
+			if !t.entry.Type().IsRegular() || filter.skip(t, g.Wants(t.rel)) {
 				return
 			}
 			f, err := t.open()
@@ -239,125 +104,29 @@ func (t *grepTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 				unopened = unopened || tooManyOpen(err)
 				return
 			}
-			search(t.path, f)
+			add(t.path, f)
 		})
 		if err != nil {
 			return keel.Result{}, err
 		}
 		full = full || unopened
-	} else if fileWanted(filepath.Base(root), globs, types) {
+	} else if g.Wants(filepath.Base(root)) {
 		f, _, err := open(call, root)
 		if err != nil {
 			return keel.Result{}, err
 		}
-		search(root, f)
+		add(root, f)
 	}
-	if len(entries) == 0 {
-		return keel.Result{Content: keel.Text("No matches found." + filter.note() + fullNote(full)).Content, Details: d}, nil
-	}
-	var head string
-	switch mode {
-	case "files_with_matches":
-		head = fmt.Sprintf("Found %d files\n", d.Files)
-	case "count":
-		head = fmt.Sprintf("Found %d matches in %d files\n", d.Matches, d.Files)
-	}
-	return keel.Result{Content: keel.Text(head + paginate(entries, a.Offset, a.HeadLimit) + filter.note() + fullNote(full)).Content, Details: d}, nil
+	return g.Result(filter.note() + fullNote(full)), nil
 }
 
-// fileWanted applies the glob and type filters to a relative path.
-func fileWanted(rel string, globs, types []string) bool {
-	base := path.Base(rel)
-	match := func(patterns []string) bool {
-		for _, p := range patterns {
-			if strings.Contains(p, "/") {
-				if keel.Glob(p, rel) {
-					return true
-				}
-			} else if ok, _ := path.Match(p, base); ok {
-				return true
-			}
-		}
-		return false
-	}
-	if len(globs) > 0 && !match(globs) {
-		return false
-	}
-	return len(types) == 0 || match(types)
-}
-
-// readText returns a file's content unless it is too large, binary or not a
-// regular file.
+// readText returns a file's content unless it is too large or not a regular
+// file.
 func readText(f *os.File) ([]byte, bool) {
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxGrepFileBytes {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > search.MaxFileBytes {
 		return nil, false
 	}
 	data, err := readAll(f, info)
-	if err != nil || bytes.IndexByte(data[:min(len(data), 8000)], 0) >= 0 {
-		return nil, false
-	}
-	return data, true
-}
-
-// matchLines returns the 0-based indexes of the lines that hold a match, in
-// order, and the number of matches.
-func matchLines(re *regexp.Regexp, data []byte, multiline bool) (map[int]bool, int) {
-	lines := map[int]bool{}
-	if multiline {
-		locs := re.FindAllIndex(data, -1)
-		for _, l := range locs {
-			first := bytes.Count(data[:l[0]], []byte{'\n'})
-			last := first + bytes.Count(data[l[0]:max(l[1]-1, l[0])], []byte{'\n'})
-			for i := first; i <= last; i++ {
-				lines[i] = true
-			}
-		}
-		return lines, len(locs)
-	}
-	n := 0
-	for i, line := range bytes.Split(data, []byte{'\n'}) {
-		if re.Match(bytes.TrimSuffix(line, []byte{'\r'})) {
-			lines[i] = true
-			n++
-		}
-	}
-	return lines, n
-}
-
-// contentLines renders matching lines with context, grep style: "path:N:"
-// for matches, "path-N-" for context, "--" between groups.
-func contentLines(abs string, data []byte, hits map[int]bool, before, after int, numbers bool) []string {
-	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
-	show := make([]bool, len(lines))
-	for i := range lines {
-		if !hits[i] {
-			continue
-		}
-		for k := max(i-before, 0); k <= min(i+after, len(lines)-1); k++ {
-			show[k] = true
-		}
-	}
-	var out []string
-	last := -2
-	for i, l := range lines {
-		if !show[i] {
-			continue
-		}
-		if last >= 0 && i > last+1 && (before > 0 || after > 0) {
-			out = append(out, "--")
-		}
-		last = i
-		sep := "-"
-		if hits[i] {
-			sep = ":"
-		}
-		text := cutLine(strings.TrimSuffix(l, "\r"), maxGrepLineBytes)
-		if numbers {
-			out = append(out, fmt.Sprintf("%s%s%d%s%s", abs, sep, i+1, sep, text))
-		} else {
-			out = append(out, abs+sep+text)
-		}
-	}
-	return out
+	return data, err == nil
 }

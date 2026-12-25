@@ -8,6 +8,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `tools/search` is the part of Glob and Grep that does not depend on where the files are: arguments, matching, `.gitignore` files and the text of the result. Tools of the same names whose files are elsewhere, such as in a remote sandbox, build on it. `tools.GlobDetails` and `tools.GrepDetails` are aliases of its types.
 - `Scope.Aliases` are other paths of a call's files, for tools whose files are where keel cannot follow links itself, such as in a remote sandbox. Deny and ask rules cover them, and so does the protection of `.git` and `.keel`; they never allow a call or put it outside the working directory. `Approval.Paths` includes them.
 
 ### Fixed

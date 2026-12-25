@@ -13,6 +13,7 @@ import (
 	"github.com/luminyra/keel"
 	"github.com/luminyra/keel/internal/fspath"
 	"github.com/luminyra/keel/sandbox"
+	"github.com/luminyra/keel/tools/search"
 )
 
 // Options configures the file tools.
@@ -319,12 +320,7 @@ func (f *readFilter) note() string {
 	if !f.asked {
 		return ""
 	}
-	var rules []string
-	for _, r := range f.asks {
-		rules = append(rules, r.String())
-	}
-	return fmt.Sprintf("\n[Not all files here were searched: reading those that the rules %s cover needs approval. To ask for it, search again with such a file, or a directory a rule covers, as the path.]\n",
-		strings.Join(rules, ", "))
+	return search.Unasked(f.asks)
 }
 
 // Files returns the file tools: Read, Write, Edit, Glob and Grep.

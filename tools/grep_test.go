@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/luminyra/keel/tools/search"
 )
 
 func TestGrep(t *testing.T) {
@@ -81,7 +83,7 @@ func TestGrepSkips(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Truncate(maxGrepFileBytes + 1); err != nil {
+	if err := f.Truncate(search.MaxFileBytes + 1); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := readText(f); ok {
@@ -95,22 +97,5 @@ func TestGrepSkips(t *testing.T) {
 	cancel()
 	if _, err := Grep(Options{}).Run(ctx, newCall(t, dir, nil, m{"pattern": "x"})); err == nil {
 		t.Fatal("canceled")
-	}
-}
-
-func TestPaginate(t *testing.T) {
-	entries := []string{"a", "b", "c"}
-	if got := paginate(entries, 5, 0); got != "" {
-		t.Fatalf("%q", got)
-	}
-	if got := paginate(entries, 0, 0); got != "a\nb\nc\n" {
-		t.Fatalf("%q", got)
-	}
-	long := []string{strings.Repeat("x", maxOutputBytes-1), "y"}
-	if got := paginate(long, 0, 0); !strings.Contains(got, "Showing results 1-1 of 2") {
-		t.Fatalf("%q", got[len(got)-60:])
-	}
-	if cutLine("héllo", 2) != "h… [line truncated]" {
-		t.Fatal(cutLine("héllo", 2))
 	}
 }

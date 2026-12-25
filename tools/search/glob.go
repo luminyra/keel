@@ -1,0 +1,158 @@
+package search
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/luminyra/keel"
+)
+
+const maxGlobResults = 100
+
+type globArgs struct {
+	Pattern string `json:"pattern"`
+	Path    string `json:"path,omitzero"`
+}
+
+func (a globArgs) Validate() error {
+	if a.Pattern == "" {
+		return errors.New("pattern is required")
+	}
+	return nil
+}
+
+// GlobDetails is the Details of a Glob result.
+type GlobDetails struct {
+	Files     []string `json:"files"`
+	Total     int      `json:"total"`
+	Truncated bool     `json:"truncated,omitzero"`
+}
+
+// Glob is one call of the Glob tool. Give it, in any order, the files that
+// [Glob.Wants] and the permission rules let through.
+type Glob struct {
+	// Path is the directory to search, as the call has it: empty for the
+	// working directory.
+	Path string
+
+	patterns []string
+	hits     []hit
+}
+
+type hit struct {
+	path string
+	mod  time.Time
+}
+
+// NewGlob reads the arguments of a call. An absolute pattern is split at its
+// last directory without wildcards, which becomes the Path.
+func NewGlob(call *keel.Call) (*Glob, error) {
+	var a globArgs
+	if err := call.Decode(&a); err != nil {
+		return nil, err
+	}
+	dir, pattern := a.Path, filepath.ToSlash(a.Pattern)
+	if filepath.IsAbs(a.Pattern) {
+		segs := strings.Split(pattern, "/")
+		i := 0
+		for i < len(segs)-1 && !strings.ContainsAny(segs[i], "*?[{") {
+			i++
+		}
+		dir, pattern = strings.Join(segs[:i], "/"), strings.Join(segs[i:], "/")
+		if dir == "" {
+			dir = "/"
+		}
+	}
+	return &Glob{Path: dir, patterns: expandBraces(strings.TrimPrefix(pattern, "./"))}, nil
+}
+
+// Wants reports whether the call looks for a file, given by its slash path
+// beneath the searched directory.
+func (g *Glob) Wants(rel string) bool {
+	return slices.ContainsFunc(g.patterns, func(p string) bool { return keel.Glob(p, rel) })
+}
+
+// Literals returns the patterns that match one file only: its slash path
+// beneath the searched directory. An ask rule for such a file counts, as the
+// call names it.
+func (g *Glob) Literals() []string {
+	var out []string
+	for _, p := range g.patterns {
+		if !strings.ContainsAny(p, `*?[\`) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// Add adds a file to the result. The zero time is for one whose time of
+// modification is not known.
+func (g *Glob) Add(path string, modified time.Time) { g.hits = append(g.hits, hit{path, modified}) }
+
+// Result returns what the model sees, the latest files first, with a note at
+// its end, such as on files that were left out.
+func (g *Glob) Result(note string) keel.Result {
+	slices.SortStableFunc(g.hits, func(x, y hit) int {
+		if c := y.mod.Compare(x.mod); c != 0 {
+			return c
+		}
+		return strings.Compare(x.path, y.path)
+	})
+	d := GlobDetails{Total: len(g.hits), Truncated: len(g.hits) > maxGlobResults}
+	for _, h := range g.hits[:min(len(g.hits), maxGlobResults)] {
+		d.Files = append(d.Files, h.path)
+	}
+	if d.Total == 0 {
+		return keel.Result{Content: keel.Text("No files found." + note).Content, Details: d}
+	}
+	text := strings.Join(d.Files, "\n") + "\n"
+	if d.Truncated {
+		text += fmt.Sprintf("\n[Showing %d of %d files. Use a more specific pattern or path.]\n", maxGlobResults, d.Total)
+	}
+	return keel.Result{Content: keel.Text(text + note).Content, Details: d}
+}
+
+// expandBraces expands {a,b} alternatives, including nested ones, into
+// separate patterns.
+func expandBraces(p string) []string {
+	open := strings.IndexByte(p, '{')
+	if open < 0 {
+		return []string{p}
+	}
+	depth := 0
+	var commas []int
+	end := -1
+	for i := open; i < len(p) && end < 0; i++ {
+		switch p[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				end = i
+			}
+		case ',':
+			if depth == 1 {
+				commas = append(commas, i)
+			}
+		}
+	}
+	if end < 0 {
+		return []string{p}
+	}
+	var out []string
+	prev := open + 1
+	for _, c := range append(commas, end) {
+		for _, rest := range expandBraces(p[end+1:]) {
+			for _, alt := range expandBraces(p[prev:c]) {
+				out = append(out, p[:open]+alt+rest)
+			}
+		}
+		prev = c + 1
+	}
+	return out
+}

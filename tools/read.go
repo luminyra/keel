@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/internal/lines"
 	"github.com/luminyra/loom"
 )
 
@@ -172,7 +173,7 @@ func (t *readTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 		if total == 1 {
 			line = strings.TrimPrefix(line, "\uFEFF")
 		}
-		entry := fmt.Sprintf("%6d\t%s\n", total, cutLine(line, maxLineBytes))
+		entry := fmt.Sprintf("%6d\t%s\n", total, lines.Cut(line, maxLineBytes))
 		if out.Len()+len(entry) > maxOutputBytes && shown > 0 {
 			shown = limit // stop showing, keep counting
 			continue
