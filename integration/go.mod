@@ -7,7 +7,7 @@ replace github.com/luminyra/keel => ../
 require (
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/jackc/pgx/v5 v5.13.0
-	github.com/luminyra/amber v0.3.1-0.20261225181307-681fb31d148d
+	github.com/luminyra/amber v0.3.1-0.20261225182943-c0b6cf1142be
 	github.com/luminyra/cask v0.8.0
 	github.com/luminyra/cask/mysql v0.2.2
 	github.com/luminyra/keel v0.0.0-00010101000000-000000000000

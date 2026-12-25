@@ -101,6 +101,10 @@ func (a *app) openMemory() error {
 		return fmt.Errorf("memory: %w", err)
 	}
 	a.closers = append(a.closers, o.Store.Close)
+	// Handoffs expire. Failing to free their space is no reason to stop.
+	if _, err := o.Store.Purge(a.ctx); err != nil {
+		a.memoryFailed(fmt.Errorf("memory: purge: %w", err))
+	}
 	if a.memory, err = memory.New(o); err != nil {
 		return err
 	}

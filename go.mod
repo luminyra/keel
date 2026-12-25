@@ -3,7 +3,7 @@ module github.com/luminyra/keel
 go 1.27
 
 require (
-	github.com/luminyra/amber v0.3.1-0.20261225181307-681fb31d148d
+	github.com/luminyra/amber v0.3.1-0.20261225182943-c0b6cf1142be
 	github.com/luminyra/cask v0.8.0
 	github.com/luminyra/codec v0.6.0
 	github.com/luminyra/loom v0.7.1
