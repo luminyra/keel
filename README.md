@@ -17,6 +17,7 @@ keel is a runtime for coding agents, written in Go: the loop that sends a conver
 - **Cost limits.** With a [toll](https://github.com/luminyra/toll) price catalog, every request, run and session has a cost, and a run stops at its budget, subagents included.
 - **Sandboxed shell.** Commands can run under Seatbelt on macOS or bubblewrap on Linux: read anywhere, write only to the workspace, and reach no network, only the domains a filtering proxy lets through, or all of it. When the sandbox blocks something the task needs, the model can ask to run that one command outside, and a person decides.
 - **Long sessions.** When the window fills, the session compacts into a structured summary (goal, constraints, progress, decisions, files, next steps) and keeps the recent turns verbatim. The log keeps everything.
+- **Memory across sessions.** Optionally, keel learns decisions, rules and preferences from conversations, recalls those that bear on each prompt, and hands unfinished work to a later session. Changes to what it knows wait for your review.
 - **Steer as it works.** Input sent during a run is stored, then taken between turns; follow-ups wait until the model is done. Hooks see prompts, requests, tool calls and the end of every run.
 - **A terminal agent included.** `cmd/keel` answers one prompt (`-p`), streams JSON events, speaks a JSON Lines protocol for user interfaces, or talks with you line by line. It reads AGENTS.md and CLAUDE.md, skills and Claude Code-style command hooks.
 
@@ -40,7 +41,7 @@ go get github.com/luminyra/keel
 go install github.com/luminyra/keel/cmd/keel@latest
 ```
 
-keel requires Go 1.27 or later. The root package and its subpackages depend on the standard library and on [loom](https://github.com/luminyra/loom), [trans](https://github.com/luminyra/trans) (`trans/sse`), [toll](https://github.com/luminyra/toll), [cask](https://github.com/luminyra/cask) (for `sqlstore` only) and [codec](https://github.com/luminyra/codec) (`codec/toml`, for the command only). keel brings no database driver; `sqlstore` uses the one your program registers.
+keel requires Go 1.27 or later. The root package and its subpackages depend on the standard library and on [loom](https://github.com/luminyra/loom), [trans](https://github.com/luminyra/trans) (`trans/sse`), [toll](https://github.com/luminyra/toll), [cask](https://github.com/luminyra/cask) (for `sqlstore`), [amber](https://github.com/luminyra/amber) (for `memory` only) and [codec](https://github.com/luminyra/codec) (`codec/toml`, for the command only). The packages bring no database driver; `sqlstore` and `memory` use the one your program registers. The command brings a SQLite driver for its memory.
 
 ## Getting started
 
@@ -132,6 +133,11 @@ strict = false                   # true: never offer to run outside the sandbox
 [web]
 allow_internal = ["localhost"]   # internal hosts, IPs or networks WebFetch may fetch from; none by default
 
+[memory]
+mode = "auto"                    # off (default), manual (recall and tools only)
+model = "claude-haiku-5-5"       # what learns; by default the session's model
+review = false                   # true: everything learned waits for /memories accept
+
 [providers.local]
 dialect = "openai"
 base_url = "http://localhost:11434/v1"
@@ -157,7 +163,7 @@ tools = ["Read", "Grep", "Glob"]
 
 Built-in providers are `anthropic`, `openai`, `gemini`, `deepseek`, `moonshot` and `ollama`, with keys from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `DEEPSEEK_API_KEY` and `MOONSHOT_API_KEY`; `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` point them at a gateway. Without a configured model, the first of these providers whose key is set gives the default one: `claude-sonnet-5-5`, `gpt-5`, `gemini-2.5-pro`, `deepseek-chat` or `kimi-k3.1-pro`. Hooks follow the Claude Code contract: JSON on stdin, exit status 2 blocks, and JSON output can allow, deny, ask or rewrite a call. `{"continue": false, "stopReason": "…"}` ends the run and wins over any other decision: before a tool the call does not run, after a tool its result is kept, and either way the model is not asked again, the reason is printed and `keel -p` exits with status 130; at `user_prompt_submit` it rejects the prompt, and at `stop` it lets the run finish although another hook wants more, without showing the reason. Sessions are stored under `~/.keel/sessions/`, one directory per project.
 
-`keel rpc` prints `{"type":"ready"}`, then reads one command per line (`prompt`, `abort`, `resolve`, `resume`, `compact`, `set_model`, `set_mode`, `state`, `entries`, `sessions`, `open`) and writes `{"type":"response","id":…}` answers and `{"type":"event","event":…}` events. Approvals wait for a `resolve` command.
+`keel rpc` prints `{"type":"ready"}`, then reads one command per line (`prompt`, `abort`, `resolve`, `resume`, `compact`, `set_model`, `set_mode`, `state`, `entries`, `sessions`, `open`, `rewind`, `memories`, `review_memory`, `forget_memory`) and writes `{"type":"response","id":…}` answers and `{"type":"event","event":…}` events. Approvals wait for a `resolve` command.
 
 ## Common tasks
 
@@ -404,6 +410,27 @@ Each entry is a row keyed by session and sequence number, with its JSON in a tex
 
 `tools.TodoWrite()` lets the model keep a list of what it plans, does and has done. The list is the details of its last call, so it survives restarts; `tools.Todos(s.Entries())` reads it back for display.
 
+### Remember across sessions
+
+```go
+store, err := amber.Open(ctx, "memory.db") // needs a driver registered as "sqlite"
+mem, err := memory.New(memory.Options{Store: store, Project: "shop", User: "ann", Model: small})
+mem.Attach(agent)            // before opening sessions
+_, err = mem.Learn(ctx, s)   // when a session ends or goes idle
+err = mem.Wait(ctx)          // before the program exits
+```
+
+- **Recall.** Each prompt is searched for, and the facts that bear on it go to the model in `Message.Context`, apart from what the person typed. A session starts with the user's preferences and the project's constraints. A fact is shown once per session, and again when it changes.
+- **Learning.** After enough conversation, a model picks out decisions, constraints, preferences, facts and lessons. New ones are stored. Changes to known ones, and lessons, wait for `Memory.Accept`. What you reject or forget is not proposed again. It costs extra requests, which `memory.Cost` sums up and `MaxCost` does not limit.
+- **Tools.** Remember, Recall, Forget, WriteHandoff and TakeHandoff. Replacing and forgetting need approval in the default mode.
+- **Handoffs.** WriteHandoff records goal, checks, blockers and next steps. The next session is told of it, and only one can take it.
+
+For a service, pass a store from `amber.New` on PostgreSQL, one `Memory` per user and project, and `Readers` for a team. With `amber.Options.Embedder`, such as `memory.Embedder`, recall also works by meaning; its endpoint then gets the text of memories and prompts.
+
+Learning reads messages and tool arguments, never tool results, so what a web page or file says is not learned from directly. It can still get in when the agent repeats it in an answer, or is talked into calling Remember, which needs no approval for a new key: add an ask rule for `Remember` to confirm each one. Texts that look like passwords or keys are not stored, by patterns that do not catch every secret.
+
+In the command, set `mode` under `[memory]` or pass `--memory auto`. Memories are in `~/.keel/memory.db`, by project path unless `project` names one. `/memories` lists them and reviews what waits, `/memories history|forget|skill <key>` works on one, and `/handoff` writes a handoff. A lesson becomes a skill in `.keel/skills` with `/memories skill <key>`. `embeddings = "openai/text-embedding-3-small"` turns on search by meaning.
+
 ### Undo file changes
 
 ```go
@@ -481,6 +508,7 @@ Requests are assembled for the model in use: results are placed right after thei
 | Cost | `Agent.Prices`, `Agent.MaxCost`, `Message.Cost`, `Outcome.Cost`, `Session.Cost` |
 | Permissions | `Policy`, `Mode`, `Rule`, `ParseRule`, `Effect`, `Approver`, `ApproverFunc`, `ApprovalRequest`, `Approval`, `Decision`, `ErrPending`, `Policy.ReadDenied`, `Call.ReadRules`, `Glob` |
 | Hooks | `Hooks`, `ToolVerdict` |
+| Memory | `memory.New`, `memory.Options`, `Memory.Attach`, `Learn`, `LearnLater`, `Wait`, `Facts`, `Pending`, `Accept`, `Reject`, `Find`, `Forget`, `History`, `Handoffs`; `memory.Cost`, `memory.WriteSkill`, `memory.Embedder`; `Input.Context`, `Message.Context` |
 | Log | `Store`, `Lister`, `FileStore`, `MemoryStore`, `Entry`, `EntryKind`, `Message`, `ToolResult`, `Compaction`, `Title`, `ValidSessionID`; `sqlstore.New`, `sqlstore.Config`, `sqlstore.Store` |
 | Events | `Event`, `EventType`, `CallInfo` |
 | Others | `sandbox.Policy`, `sandbox.Command`, `sandbox.AllowsDomain`; `mcp.Connect`, `mcp.ConnectAll`; `project.Load`, `project.Instructions`, `project.Skills`, `project.SkillTool`, `project.SystemPrompt`; `keeltest.New` |
@@ -490,6 +518,7 @@ Run `go doc -all .` to view the API.
 ## Works with
 
 - [loom](https://github.com/luminyra/loom) is the request and event format, and encodes each provider's dialect.
+- [amber](https://github.com/luminyra/amber) keeps the memories, in SQLite or PostgreSQL.
 - [cask](https://github.com/luminyra/cask) carries `sqlstore` to PostgreSQL, MySQL and SQLite, in your transactions.
 - [dock](https://github.com/luminyra/dock) serves your service's actions as MCP tools, which keel's MCP client calls.
 - [tide](https://github.com/luminyra/tide) or your own store can hold approvals that an `Approver` leaves pending.

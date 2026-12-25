@@ -7,6 +7,7 @@ replace github.com/luminyra/keel => ../
 require (
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/jackc/pgx/v5 v5.13.0
+	github.com/luminyra/amber v0.3.1-0.20261225181307-681fb31d148d
 	github.com/luminyra/cask v0.8.0
 	github.com/luminyra/cask/mysql v0.2.2
 	github.com/luminyra/keel v0.0.0-00010101000000-000000000000
@@ -25,6 +26,7 @@ require (
 	github.com/luminyra/conc v0.5.1 // indirect
 	github.com/luminyra/errs v0.2.0 // indirect
 	github.com/luminyra/fp v0.3.0 // indirect
+	github.com/luminyra/lore v0.3.0 // indirect
 	github.com/luminyra/memo v0.9.2 // indirect
 	github.com/luminyra/resil v0.7.2 // indirect
 	github.com/luminyra/toll v0.4.6 // indirect

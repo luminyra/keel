@@ -82,6 +82,7 @@ func (a *app) printMode(prompt string) int {
 		}
 	}
 	mu.Unlock()
+	a.leave(sess)
 	return a.exitCode(sess, out)
 }
 

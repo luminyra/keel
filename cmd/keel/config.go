@@ -37,6 +37,7 @@ type Config struct {
 	Hooks       HooksConfig               `toml:"hooks"`
 	Agents      map[string]AgentConfig    `toml:"agents"`
 	Compaction  CompactionConfig          `toml:"compaction"`
+	Memory      MemoryConfig              `toml:"memory"`
 	// MaxTurns limits each run. Zero is unlimited.
 	MaxTurns int `toml:"max_turns"`
 	// MaxCost is the most one run may spend, in dollars, such as "2.50".
@@ -283,6 +284,10 @@ func merge(c *Config, p Config) {
 	if p.Compaction != (CompactionConfig{}) {
 		c.Compaction = p.Compaction
 	}
+	c.Memory = MemoryConfig{Mode: cmp.Or(p.Memory.Mode, c.Memory.Mode), Model: cmp.Or(p.Memory.Model, c.Memory.Model),
+		Review: c.Memory.Review || p.Memory.Review, Project: cmp.Or(p.Memory.Project, c.Memory.Project),
+		Embeddings: cmp.Or(p.Memory.Embeddings, c.Memory.Embeddings), Budget: cmp.Or(p.Memory.Budget, c.Memory.Budget),
+		File: cmp.Or(p.Memory.File, c.Memory.File)}
 }
 
 func mergeMap[V any](a, b map[string]V) map[string]V {

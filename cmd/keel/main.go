@@ -104,6 +104,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	fs.BoolVar(&o.noMCP, "no-mcp", false, "do not start MCP servers")
 	fs.StringVar(&o.appendSystem, "append-system-prompt", "", "text to add to the system prompt")
 	fs.StringVar(&o.approve, "approve", "deny", "print mode: what to do with calls that need approval: deny, or pending (stop and resume later)")
+	fs.StringVar(&o.memory, "memory", "", "memory across sessions: off, manual (recall and tools) or auto (also learn from conversations)")
 	fs.Usage = func() {
 		fmt.Fprint(stderr, usageText)
 		fs.PrintDefaults()

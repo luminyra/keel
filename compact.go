@@ -78,6 +78,7 @@ func entrySize(e Entry) int {
 	switch {
 	case e.Message != nil:
 		parts(e.Message.Parts)
+		n += len(e.Message.Context)
 	case e.Result != nil:
 		parts(e.Result.Content)
 	}
@@ -163,7 +164,7 @@ func (s *Session) compact(ctx context.Context, run, focus string) error {
 		return errors.New("keel: compaction: empty summary")
 	}
 	c := &Compaction{Summary: strings.TrimSpace(text.String()), Tokens: estimate(entries),
-		Usage: resp.Usage, Cost: s.agent.price(info.Name, resp.Usage)}
+		Usage: resp.Usage, Cost: s.agent.Price(info.Name, resp.Usage)}
 	s.addRunCost(c.Cost)
 	if keep < len(rest) {
 		c.Keep = rest[keep].ID

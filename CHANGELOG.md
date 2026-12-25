@@ -8,6 +8,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- The package `memory` gives agents a memory across sessions, kept by [amber](https://github.com/luminyra/amber) in SQLite or PostgreSQL: it recalls facts for each prompt, learns from conversations, holds changes for review, and passes handoffs between sessions.
+- The command has this memory with `[memory]` in the configuration or `--memory`, off by default, with `/memories` and `/handoff`, and `memories`, `review_memory` and `forget_memory` in the RPC protocol.
+- `Input.Context` and `Message.Context` hold text for the model that the person did not write. `Message.Text`, titles and compaction summaries leave it out.
+- `Agent.Price` returns the cost of a request, and `model.OpenAIBaseURL` is the address of OpenAI's API.
 - `tools/search` is the part of Glob and Grep that does not depend on where the files are: arguments, matching, `.gitignore` files and the text of the result. Tools of the same names whose files are elsewhere, such as in a remote sandbox, build on it. `tools.GlobDetails` and `tools.GrepDetails` are aliases of its types.
 - `Scope.Aliases` are other paths of a call's files, for tools whose files are where keel cannot follow links itself, such as in a remote sandbox. Deny and ask rules cover them, and so does the protection of `.git` and `.keel`; they never allow a call or put it outside the working directory. `Approval.Paths` includes them.
 

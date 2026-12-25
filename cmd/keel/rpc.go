@@ -32,13 +32,18 @@ import (
 //	{"id":"10","type":"sessions"}
 //	{"id":"11","type":"open","session":"…"}   // empty session: a new one
 //	{"id":"12","type":"rewind","force":false} // undo the last prompt's file changes; continue in a fork
+//	{"id":"13","type":"memories"}             // facts, pending ones and open handoffs
+//	{"id":"14","type":"review_memory","scope":"project","source":"…","version":0,"allow":true} // as pending lists them
+//	{"id":"15","type":"forget_memory","scope":"project","key":"…"}
 //
 // Every command gets one response line:
 //
 //	{"type":"response","id":"1","ok":true,"data":{…}}
 //	{"type":"response","id":"1","ok":false,"error":"…"}
 //
-// and session events stream as {"type":"event","event":{…}}. Approvals do
+// and session events stream as {"type":"event","event":{…}}. What was
+// learned from a session comes as {"type":"memory","session":"…","learned":{…}},
+// and its problems as {"type":"memory","error":"…"}. Approvals do
 // not block: a call that needs one produces an approval.requested event
 // and the run ends with status waiting; send resolve for each.
 type rpcCommand struct {
@@ -57,6 +62,10 @@ type rpcCommand struct {
 	Mode       string     `json:"mode,omitzero"`
 	Session    string     `json:"session,omitzero"`
 	Force      bool       `json:"force,omitzero"`
+	Scope      string     `json:"scope,omitzero"`
+	Key        string     `json:"key,omitzero"`
+	Source     string     `json:"source,omitzero"`
+	Version    int64      `json:"version,omitzero"`
 }
 
 // rpcRewind is the data of a rewind response.
@@ -107,6 +116,7 @@ func (a *app) rpc() int {
 		defer mu.Unlock()
 		writeLine(a.stdout, v)
 	}
+	a.onMemory = func(l rpcLearned) { write(l) }
 	sess, err := a.openSession()
 	if err != nil {
 		write(rpcResponse{Type: "response", Error: err.Error()})
@@ -131,6 +141,7 @@ func (a *app) rpc() int {
 		data, next, err := a.rpcCommand(sess, c)
 		if next != nil {
 			unsub()
+			a.switched(sess, next, c.Type == "rewind")
 			sess = next
 			unsub = sess.Subscribe(func(e keel.Event) { write(rpcEvent{Type: "event", Event: e}) })
 			if data == nil {
@@ -144,6 +155,7 @@ func (a *app) rpc() int {
 		write(resp)
 	}
 	sess.Abort()
+	a.leave(sess)
 	return exitOK
 }
 
@@ -225,6 +237,9 @@ func (a *app) rpcCommand(sess *keel.Session, c rpcCommand) (any, *keel.Session, 
 			return nil, nil, err
 		}
 		return rpcRewind{Session: next.ID(), Prompt: prompt, RestoreReport: rep}, next, nil
+	case "memories", "review_memory", "forget_memory":
+		data, err := a.rpcMemory(c)
+		return data, nil, err
 	case "":
 		return nil, nil, errors.New("command without type")
 	}

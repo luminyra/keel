@@ -97,6 +97,9 @@ func (s *Session) buildRequest(info ModelInfo) *loom.Request {
 		m := e.Message
 		if m.Role == User {
 			add(loom.RoleUser, s.adaptParts(info, m.Parts)...)
+			if m.Context != "" {
+				add(loom.RoleUser, loom.Text(m.Context))
+			}
 			continue
 		}
 		same := m.Model == info.Name && m.Dialect == info.Dialect

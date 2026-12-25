@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/memory"
 	"github.com/luminyra/keel/tools"
 	"github.com/luminyra/loom"
 )
@@ -44,6 +45,7 @@ func (a *app) repl(first string) int {
 		a.warn("%v", err)
 		return exitFailed
 	}
+	defer func() { a.leave(sess) }()
 	var mu sync.Mutex
 	r := &renderer{out: a.stdout, info: a.stdout}
 	sess.Subscribe(func(e keel.Event) {
@@ -162,6 +164,9 @@ func (a *app) repl(first string) int {
 		}
 	}
 	for {
+		for _, n := range a.takeNotes() {
+			fmt.Fprintln(a.stdout, n)
+		}
 		fmt.Fprint(a.stdout, "\n› ")
 		var l string
 		var ok bool
@@ -181,12 +186,16 @@ func (a *app) repl(first string) int {
 		if l == "" {
 			continue
 		}
+		if note, ok := strings.CutPrefix(l, "/handoff"); ok && a.memory != nil && (note == "" || note[0] == ' ') {
+			l = handoffPrompt(strings.TrimSpace(note))
+		}
 		if strings.HasPrefix(l, "/") {
 			next, quit := a.command(sess, l)
 			if quit {
 				return exitOK
 			}
 			if next != nil {
+				a.switched(sess, next, strings.HasPrefix(l, "/undo"))
 				sess = next
 				sess.Subscribe(func(e keel.Event) {
 					mu.Lock()
@@ -268,6 +277,8 @@ const replHelp = `Commands:
   /todos                the task list
   /undo [force]         undo the last prompt: restore the files it changed
                         and continue in a copy of the conversation before it
+  /memories             what is remembered, and what waits for review
+  /handoff [note]       write down where the work stands for a later session
   /new                  start a new session
   /sessions             list this project's sessions
   /resume <id>          switch to another session
@@ -289,6 +300,10 @@ func (a *app) command(sess *keel.Session, line string) (next *keel.Session, quit
 		fmt.Fprintln(a.stdout, sess.ID())
 	case "todos":
 		printTodos(a.stdout, tools.Todos(sess.Entries()))
+	case "memories":
+		a.memories(arg)
+	case "handoff":
+		a.memories("") // It is off, and this says so.
 	case "undo":
 		_, prompt := tools.LastPrompt(sess.Entries())
 		ns, rep, err := a.checkpoints.Rewind(a.ctx, sess, newSessionID(), arg == "force")
@@ -317,6 +332,9 @@ func (a *app) command(sess *keel.Session, line string) (next *keel.Session, quit
 		fmt.Fprintf(a.stdout, "· %d input, %d cached, %d output tokens", u.Input+u.CacheWrite5m+u.CacheWrite1h, u.CacheRead, u.Output)
 		if a.agent.Prices != nil {
 			fmt.Fprintf(a.stdout, " · $%s", sess.Cost())
+			if c := memory.Cost(sess.Entries()); c > 0 {
+				fmt.Fprintf(a.stdout, " and $%s for memory", c)
+			}
 		}
 		fmt.Fprintln(a.stdout)
 	case "model":

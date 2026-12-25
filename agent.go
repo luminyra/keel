@@ -100,9 +100,9 @@ var (
 	ErrNotPending = errors.New("keel: no such pending approval")
 )
 
-// price returns the cost of a request of model with usage u, or zero when
+// Price returns the cost of a request of model with usage u, or zero when
 // the model has no price.
-func (a *Agent) price(model string, u loom.Usage) toll.Amount {
+func (a *Agent) Price(model string, u loom.Usage) toll.Amount {
 	if a.Prices == nil || u.IsZero() {
 		return 0
 	}

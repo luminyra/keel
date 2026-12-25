@@ -21,6 +21,8 @@ github.com/jackc/puddle/v2 v2.2.3 h1:f8HoREISb3l5eO9coPgK7U3hKLhWGokOFVcThl5jrao
 github.com/jackc/puddle/v2 v2.2.3/go.mod h1:vriiEXHvEE654aYKXXjOvZM39qJ0q+azkZFrfEOc3H4=
 github.com/klauspost/compress v1.21.0 h1:sGk6j2IOVftytfzKQhHFlCqk29knNsn5S4tp4k0vNGw=
 github.com/klauspost/compress v1.21.0/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
+github.com/luminyra/amber v0.3.1-0.20261225181307-681fb31d148d h1:xuPefPjB8RburwStsWsTHg1DT0Kaj/3o6tKdAgDQF6k=
+github.com/luminyra/amber v0.3.1-0.20261225181307-681fb31d148d/go.mod h1:Mr/HVsvpLU7dNjub/Akl16Sss0dGTCnYyDmm/DCE3W8=
 github.com/luminyra/cask v0.8.0 h1:BqbLqiQH7KkiEUU4v6wICeIT2t5VhN1skpjrf/LeJRA=
 github.com/luminyra/cask v0.8.0/go.mod h1:tULz3bLZchFRIDUB1lHwtQWyY/XQjLGz5CXelGcCsOY=
 github.com/luminyra/cask/mysql v0.2.2 h1:kvEoubXB+1HfEzs8oec+O3tmb/K0J6e9mvNx2ROJsGY=
@@ -35,6 +37,8 @@ github.com/luminyra/fp v0.3.0 h1:1pTdDi2gYOiZmXLiSzztl6QW+Ug6bxKJWpCMPjlMT+E=
 github.com/luminyra/fp v0.3.0/go.mod h1:PGgq34zIDXOg9MEN59SwlUvdlk0i7164DnqtDK+xYXA=
 github.com/luminyra/loom v0.7.1 h1:cuIjQcKVgQ7PcfSG17eHTvES0drWakduC3S0RXuGwBc=
 github.com/luminyra/loom v0.7.1/go.mod h1:gGxGwEhNQIWYbrKPyAr2Ps06H691jAATry3TV4ynG/M=
+github.com/luminyra/lore v0.3.0 h1:Qf93vXWoZL0Z1sKb15b4mZRCMk2snhF3Xj6wFgKUFwk=
+github.com/luminyra/lore v0.3.0/go.mod h1:aXXhiIOGg84X8Xupm2K6vKJ7OL6SC9I75YkhTER29hU=
 github.com/luminyra/memo v0.9.2 h1:bABRz8BkL0Z6nQ6V34RsQaK4uP5UyPPcRsuZPQL7dao=
 github.com/luminyra/memo v0.9.2/go.mod h1:xDQMhwjrs+pbVKgq27gjkoPfupapA287NbGqauHInCE=
 github.com/luminyra/resil v0.7.2 h1:gj3fhJTidFQstwK6HaUBTVtl1qCnScDnsasLCI8/4QU=

@@ -16,10 +16,13 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/luminyra/amber"
 	"github.com/luminyra/keel"
 	"github.com/luminyra/keel/mcp"
+	"github.com/luminyra/keel/memory"
 	"github.com/luminyra/keel/project"
 	"github.com/luminyra/keel/sandbox"
 	"github.com/luminyra/keel/tools"
@@ -46,6 +49,7 @@ type options struct {
 	noMCP         bool
 	appendSystem  string
 	approve       string
+	memory        string
 }
 
 type listFlag []string
@@ -73,6 +77,14 @@ type app struct {
 	// newModel builds a model from a reference; tests replace it.
 	newModel func(ref string) (keel.Model, error)
 	client   *http.Client
+	// memory is nil when it is off.
+	memory *memory.Memory
+	// onMemory, when set, is told of what is otherwise noted.
+	onMemory func(rpcLearned)
+	// reviewed is what /memories last listed as pending.
+	reviewed []amber.Candidate
+	noteMu   sync.Mutex
+	notes    []string
 }
 
 func (a *app) close() {
@@ -117,6 +129,12 @@ func (a *app) setup() error {
 	if len(skills) > 0 {
 		ts = append(ts, project.SkillTool(skills))
 	}
+	if err := a.openMemory(); err != nil {
+		return err
+	}
+	if a.memory != nil {
+		ts = append(ts, a.memory.Tools()...)
+	}
 	mcpTools, mcpPrompt := a.connectMCP()
 	ts = append(ts, mcpTools...)
 	subagents, err := a.subagents()
@@ -137,6 +155,12 @@ func (a *app) setup() error {
 	if err != nil {
 		return err
 	}
+	agentHooks := hooks.hooks()
+	if a.memory != nil {
+		mh := a.memory.Hooks()
+		agentHooks.Prompt = append(agentHooks.Prompt, mh.Prompt...)
+		agentHooks.Stop = append(agentHooks.Stop, mh.Stop...)
+	}
 	prices, maxCost, err := a.costs()
 	if err != nil {
 		return err
@@ -151,7 +175,7 @@ func (a *app) setup() error {
 		System:    system,
 		Tools:     ts,
 		Policy:    policy,
-		Hooks:     hooks.hooks(),
+		Hooks:     agentHooks,
 		Store:     a.store,
 		Dir:       a.dir,
 		MaxTurns:  maxTurns,
@@ -222,7 +246,7 @@ func (a *app) policy() (keel.Policy, error) {
 // tools of an MCP server that is not there now, so it is not an error.
 func (a *app) checkRuleTools(rules []keel.Rule, names []string) {
 	// Tools that depend on the model or the project.
-	names = append(slices.Clone(names), "apply_patch", "Skill")
+	names = append(slices.Clone(names), "apply_patch", "Skill", "Remember", "Recall", "Forget", "WriteHandoff", "TakeHandoff")
 	for _, r := range rules {
 		prefix, wild := strings.CutSuffix(r.Tool, "*")
 		if strings.HasPrefix(r.Tool, "mcp__") || slices.ContainsFunc(names, func(n string) bool {

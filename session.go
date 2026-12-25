@@ -52,6 +52,9 @@ type Input struct {
 	// FollowUp, for an input that arrives during a run, waits until the
 	// model has finished instead of being taken in at the next turn.
 	FollowUp bool
+	// Context is text for the model to read after the message that the
+	// person did not write; see [Message.Context]. Prompt hooks add to it.
+	Context string
 	// Meta marks an input written by software rather than a person; see
 	// [Message.Meta].
 	Meta string
@@ -86,7 +89,7 @@ func queueOf(entries []Entry) []queued {
 }
 
 func (in Input) message() *Message {
-	m := &Message{Role: User, RequestID: in.RequestID, Meta: in.Meta}
+	m := &Message{Role: User, RequestID: in.RequestID, Meta: in.Meta, Context: in.Context}
 	if in.Text != "" {
 		m.Parts = append(m.Parts, loom.Text(in.Text))
 	}
@@ -784,7 +787,7 @@ func (s *Session) request(rs *runState) (*Message, error) {
 		return nil, err
 	}
 	m := &Message{Role: Assistant, Parts: resp.Parts, Model: info.Name, Dialect: info.Dialect,
-		Usage: resp.Usage, Cost: s.agent.price(info.Name, resp.Usage), Stop: resp.Stop.String()}
+		Usage: resp.Usage, Cost: s.agent.Price(info.Name, resp.Usage), Stop: resp.Stop.String()}
 	rs.run.cost.Add(int64(m.Cost))
 	if resp.Stop == 0 {
 		m.Stop = ""

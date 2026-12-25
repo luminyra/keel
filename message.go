@@ -44,6 +44,10 @@ type Message struct {
 	// Meta marks a user message the runtime wrote, such as a compaction
 	// summary or a stop-hook continuation, rather than a person.
 	Meta string `json:"meta,omitzero"`
+	// Context is text the model reads after a user message that the person
+	// did not write, such as recalled memories. [Message.Text] and
+	// compaction summaries leave it out.
+	Context string `json:"context,omitzero"`
 	// Queued is the ID of the [KindQueued] entry a user message was taken
 	// from, when it arrived during a run.
 	Queued string `json:"queued,omitzero"`

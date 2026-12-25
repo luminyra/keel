@@ -81,10 +81,13 @@ var Dialects = map[string]loom.Dialect{
 	gemini.Dialect.Name():    gemini.Dialect,
 }
 
+// OpenAIBaseURL is where OpenAI serves its API.
+const OpenAIBaseURL = "https://api.openai.com"
+
 var officialBase = map[string]string{
 	anthropic.Dialect.Name(): "https://api.anthropic.com",
-	openai.Dialect.Name():    "https://api.openai.com",
-	responses.Dialect.Name(): "https://api.openai.com",
+	openai.Dialect.Name():    OpenAIBaseURL,
+	responses.Dialect.Name(): OpenAIBaseURL,
 	gemini.Dialect.Name():    "https://generativelanguage.googleapis.com",
 }
 
