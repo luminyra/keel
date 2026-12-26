@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-27
+
+Released as `v0.6.0`.
+
 ### Added
 
 - The package `memory` gives agents a memory across sessions, kept by [amber](https://github.com/luminyra/amber) in SQLite or PostgreSQL: it recalls facts for each prompt, learns from conversations, holds changes for review, and passes handoffs between sessions.
