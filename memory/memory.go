@@ -55,8 +55,12 @@ type Options struct {
 	Budget int
 	// Every is how many characters of new conversation make a finished run
 	// worth learning from. What is less waits for later runs or for
-	// [Memory.Learn]. Zero is 2000.
+	// [Memory.Learn]. Zero is 2000. A Queue waits for the session to rest
+	// instead.
 	Every int
+	// Queue learns after runs, instead of this process at once. It needs a
+	// Model. Use one for a service with many users.
+	Queue *Queue
 	// OnLearn is told what was learned after a run, and OnError what went
 	// wrong where no caller hears of it: a prompt goes on without its
 	// memories. Both are called from other goroutines.
@@ -95,6 +99,9 @@ func New(o Options) (*Memory, error) {
 	o.Every = cmp.Or(o.Every, 2000)
 	if o.Readers == nil {
 		o.Readers = []string{o.Principal}
+	}
+	if o.Queue != nil && o.Model == nil && !o.Manual {
+		return nil, errors.New("memory: Options.Queue needs a Model")
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -190,21 +197,13 @@ func (m *Memory) Facts(ctx context.Context) ([]amber.Entry, error) {
 }
 
 // Pending returns the facts that wait for [Memory.Accept] or
-// [Memory.Reject], oldest first in each scope.
+// [Memory.Reject], oldest first.
 func (m *Memory) Pending(ctx context.Context) ([]amber.Candidate, error) {
-	var out []amber.Candidate
-	for _, sc := range m.scopes() {
-		l, err := m.o.Store.Candidates(ctx, sc)
-		if err != nil {
-			return nil, err
-		}
-		for _, c := range l {
-			if slices.Contains(c.Visible, m.o.Principal) {
-				out = append(out, c)
-			}
-		}
+	l, err := m.o.Store.Candidates(ctx, m.scopes()...)
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	return slices.DeleteFunc(l, func(c amber.Candidate) bool { return !slices.Contains(c.Visible, m.o.Principal) }), nil
 }
 
 // Accept makes a pending fact the current one. Older ones with the same key
@@ -315,23 +314,17 @@ func (m *Memory) onPrompt(ctx context.Context, s *keel.Session, in *keel.Input) 
 
 func (m *Memory) recollect(ctx context.Context, s *keel.Session, prompt string) (string, error) {
 	seen := shown(s.Entries())
+	snap, err := m.o.Store.Snapshot(ctx, m.o.Principal, m.scopes()...)
+	if err != nil {
+		return "", err
+	}
 	var entries []amber.Entry
 	if seen == "" {
 		// The start of a session, or what is left of one after a compaction.
-		for _, x := range []struct {
-			sc   amber.Scope
-			kind string
-		}{{m.personal, Preference}, {m.project, Constraint}} {
-			l, err := m.o.Store.List(ctx, x.sc, m.o.Principal, x.kind)
-			if err != nil {
-				return "", err
-			}
-			entries = append(entries, fit(l, m.o.Budget/3)...)
-		}
+		entries = append(fit(snap.List(m.personal, Preference), m.o.Budget/3), fit(snap.List(m.project, Constraint), m.o.Budget/3)...)
 	}
 	if strings.TrimSpace(prompt) != "" {
-		hits, err := m.o.Store.Search(ctx, amber.Query{Scopes: m.scopes(), Principal: m.o.Principal, Text: clip(prompt, maxQuery),
-			Except: []string{handoff}, Limit: recallLimit})
+		hits, err := snap.Search(ctx, amber.Query{Text: clip(prompt, maxQuery), Except: []string{handoff}, Limit: recallLimit})
 		if err != nil {
 			return "", err
 		}
@@ -359,10 +352,7 @@ func (m *Memory) recollect(ctx context.Context, s *keel.Session, prompt string) 
 		}
 	}
 	if seen == "" {
-		open, err := m.Handoffs(ctx)
-		if err != nil {
-			return "", err
-		}
+		open := openHandoffs(snap.List(m.project, handoff))
 		for _, h := range open[:min(len(open), 3)] {
 			if h.Session != s.ID() {
 				fmt.Fprintf(&b, "- Open handoff %s, %s: %s If the user wants to go on with this work, call TakeHandoff first.\n",

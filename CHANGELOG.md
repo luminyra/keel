@@ -9,6 +9,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - The package `memory` gives agents a memory across sessions, kept by [amber](https://github.com/luminyra/amber) in SQLite or PostgreSQL: it recalls facts for each prompt, learns from conversations, holds changes for review, and passes handoffs between sessions.
+- `memory.Queue` learns in the background for services with many users: jobs are kept in PostgreSQL or SQLite, wait until a session rests, run on any process, a few at once, and are limited per user and day.
 - The command has this memory with `[memory]` in the configuration or `--memory`, off by default, with `/memories` and `/handoff`, and `memories`, `review_memory` and `forget_memory` in the RPC protocol.
 - `Input.Context` and `Message.Context` hold text for the model that the person did not write. `Message.Text`, titles and compaction summaries leave it out.
 - `Agent.Price` returns the cost of a request, and `model.OpenAIBaseURL` is the address of OpenAI's API.

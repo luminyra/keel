@@ -21,8 +21,8 @@ github.com/jackc/puddle/v2 v2.2.3 h1:f8HoREISb3l5eO9coPgK7U3hKLhWGokOFVcThl5jrao
 github.com/jackc/puddle/v2 v2.2.3/go.mod h1:vriiEXHvEE654aYKXXjOvZM39qJ0q+azkZFrfEOc3H4=
 github.com/klauspost/compress v1.21.0 h1:sGk6j2IOVftytfzKQhHFlCqk29knNsn5S4tp4k0vNGw=
 github.com/klauspost/compress v1.21.0/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
-github.com/luminyra/amber v0.3.1-0.20261225182943-c0b6cf1142be h1:/9RJEhmOzZiDmXUteluKy1zKRqf5q2gKZEb5SNEeqsU=
-github.com/luminyra/amber v0.3.1-0.20261225182943-c0b6cf1142be/go.mod h1:Mr/HVsvpLU7dNjub/Akl16Sss0dGTCnYyDmm/DCE3W8=
+github.com/luminyra/amber v0.3.1-0.20261226044300-337e96ab4f85 h1:U+vvEy5hULYgdr6oRmca1HVvouvvOJBznr2U3BiPZ7o=
+github.com/luminyra/amber v0.3.1-0.20261226044300-337e96ab4f85/go.mod h1:Mr/HVsvpLU7dNjub/Akl16Sss0dGTCnYyDmm/DCE3W8=
 github.com/luminyra/cask v0.8.0 h1:BqbLqiQH7KkiEUU4v6wICeIT2t5VhN1skpjrf/LeJRA=
 github.com/luminyra/cask v0.8.0/go.mod h1:tULz3bLZchFRIDUB1lHwtQWyY/XQjLGz5CXelGcCsOY=
 github.com/luminyra/cask/mysql v0.2.2 h1:kvEoubXB+1HfEzs8oec+O3tmb/K0J6e9mvNx2ROJsGY=

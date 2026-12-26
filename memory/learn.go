@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -22,23 +23,26 @@ import (
 const recordType = "memory"
 
 // Learned is what one or more passes over a conversation brought. A record
-// of each pass is in the session's log.
+// of each pass is in the session's log. With a [Queue], the record only says
+// what was handed to it.
 type Learned struct {
-	// Through is the ID of the last entry that was read.
+	// Through is the ID of the last entry that was read, or handed over.
 	Through string `json:"through"`
 	// Stored are the facts that were added, and Pending those that wait for
 	// a person, as scope/key.
 	Stored  []string `json:"stored,omitzero"`
 	Pending []string `json:"pending,omitzero"`
-	// Model, Usage and Cost are those of the requests. The cost is not part
+	// Requests is how many a model got, and Model, Usage and Cost are theirs. The cost is not part
 	// of the run's, so Agent.MaxCost does not limit it.
-	Model string      `json:"model,omitzero"`
-	Usage loom.Usage  `json:"usage,omitzero"`
-	Cost  toll.Amount `json:"cost,omitzero"`
+	Requests int         `json:"requests,omitzero"`
+	Model    string      `json:"model,omitzero"`
+	Usage    loom.Usage  `json:"usage,omitzero"`
+	Cost     toll.Amount `json:"cost,omitzero"`
 }
 
 func (l *Learned) add(o Learned) {
-	l.Through, l.Model = o.Through, o.Model
+	l.Through, l.Model = o.Through, cmp.Or(o.Model, l.Model)
+	l.Requests += o.Requests
 	l.Stored, l.Pending = append(l.Stored, o.Stored...), append(l.Pending, o.Pending...)
 	l.count(o.Usage)
 	l.Cost += o.Cost
@@ -54,7 +58,8 @@ func (l *Learned) count(u loom.Usage) {
 }
 
 // Cost returns what learning from a session has cost, from its log.
-// [keel.Session.Cost] does not include it.
+// [keel.Session.Cost] does not include it. What a [Queue] spent is not in the
+// log; QueueOptions.OnDone hears of it.
 func Cost(entries []keel.Entry) toll.Amount {
 	var sum toll.Amount
 	for _, l := range records(entries) {
@@ -84,6 +89,10 @@ func (m *Memory) onStop(_ context.Context, s *keel.Session, _ *keel.Message) str
 	if m.ctx.Err() != nil {
 		return ""
 	}
+	if m.o.Queue != nil {
+		m.handOver(s, m.o.Queue.o.Delay)
+		return ""
+	}
 	c, _ := next(unread(s.Entries()))
 	if utf8.RuneCountInString(c.text) >= m.o.Every {
 		m.LearnLater(s)
@@ -93,9 +102,14 @@ func (m *Memory) onStop(_ context.Context, s *keel.Session, _ *keel.Message) str
 
 // LearnLater is [Memory.Learn] in the background, for a session that the
 // user leaves. [Memory.Wait] waits for it; Options.OnLearn and OnError hear
-// of the result. It does nothing when Options.Manual is set.
+// of the result. With Options.Queue it hands the session over at once. It does
+// nothing when Options.Manual is set.
 func (m *Memory) LearnLater(s *keel.Session) {
 	if m.o.Manual {
+		return
+	}
+	if m.o.Queue != nil {
+		m.handOver(s, 0)
 		return
 	}
 	m.wg.Go(func() {
@@ -109,6 +123,44 @@ func (m *Memory) LearnLater(s *keel.Session) {
 			m.report(fmt.Errorf("memory: learn from session %s: %w", s.ID(), err))
 		}
 	})
+}
+
+// handOver has the queue learn from what was said in a session since it last
+// did. The log then says so, also in copies of the session.
+func (m *Memory) handOver(s *keel.Session, delay time.Duration) {
+	defer m.lock(s.ID())()
+	entries := s.Entries()
+	begins := ""
+	if r := records(entries); len(r) > 0 {
+		begins = r[len(r)-1].Through
+	}
+	ends, user := "", false
+	for rest := unread(entries); ; {
+		c, more := next(rest)
+		if !more {
+			break
+		}
+		// The last one ends with an answer, where the queue can stop.
+		ends, user = c.last, user || c.user
+		rest = after(rest, c.last)
+	}
+	ctx, cancel := context.WithTimeout(m.ctx, 10*time.Second)
+	defer cancel()
+	j := Job{App: m.o.App, User: m.o.User, Project: m.o.Project, Session: s.ID()}
+	var err error
+	switch {
+	case user:
+		err = m.o.Queue.put(ctx, j, begins, ends, delay)
+	case delay == 0:
+		err = m.o.Queue.hurry(ctx, j)
+	}
+	if err == nil && user {
+		// Failing here has the part read twice, which does no harm.
+		err = s.Append(ctx, recordType, Learned{Through: ends})
+	}
+	if err != nil {
+		m.report(fmt.Errorf("memory: queue session %s: %w", s.ID(), err))
+	}
 }
 
 // Learn reads what was said in a session since it last did and keeps what
@@ -126,7 +178,7 @@ func (m *Memory) Learn(ctx context.Context, s *keel.Session) (Learned, error) {
 		l := Learned{Through: c.last}
 		if c.user {
 			var err error
-			if l, err = m.learn(ctx, s, c); err != nil {
+			if l, err = m.learn(ctx, reading{session: s.ID(), model: m.model(s), price: s.Agent().Price}, c); err != nil {
 				return all, err
 			}
 		}
@@ -164,9 +216,12 @@ func unread(entries []keel.Entry) []keel.Entry {
 	if len(r) == 0 {
 		return entries
 	}
-	through := r[len(r)-1].Through
-	i := slices.IndexFunc(entries, func(e keel.Entry) bool { return e.ID == through })
-	return entries[i+1:]
+	return after(entries, r[len(r)-1].Through)
+}
+
+// after returns the entries after the one with an ID, or all without it.
+func after(entries []keel.Entry, id string) []keel.Entry {
+	return entries[slices.IndexFunc(entries, func(e keel.Entry) bool { return e.ID == id })+1:]
 }
 
 const (
@@ -269,17 +324,31 @@ type note struct {
 // maxNotes is how many facts one chunk may bring.
 const maxNotes = 12
 
+// model returns the model that learns from a session.
+func (m *Memory) model(s *keel.Session) keel.Model {
+	if m.o.Model != nil {
+		return m.o.Model
+	}
+	return s.Model()
+}
+
+// reading is how a session is learned from.
+type reading struct {
+	session string
+	model   keel.Model
+	price   func(string, loom.Usage) toll.Amount
+	// hold, if not nil, is told of the requests before their answer is
+	// stored, and may object.
+	hold func(ctx context.Context, requests int) error
+}
+
 // learn asks the model about one chunk and stores the answer.
-func (m *Memory) learn(ctx context.Context, s *keel.Session, c chunk) (Learned, error) {
+func (m *Memory) learn(ctx context.Context, r reading, c chunk) (Learned, error) {
 	known, err := m.known(ctx, c.text)
 	if err != nil {
 		return Learned{}, err
 	}
-	model := m.o.Model
-	if model == nil {
-		model = s.Model()
-	}
-	info := model.Info()
+	info := r.model.Info()
 	l := Learned{Through: c.last, Model: info.Name}
 	req := &loom.Request{
 		Model:  info.Name,
@@ -291,22 +360,28 @@ func (m *Memory) learn(ctx context.Context, s *keel.Session, c chunk) (Learned, 
 	}
 	var notes []note
 	for try := range 2 {
-		resp, err := model.Stream(ctx, req, func(loom.Event) error { return nil })
+		resp, err := r.model.Stream(ctx, req, func(loom.Event) error { return nil })
 		if err != nil {
 			return Learned{}, err
 		}
+		l.Requests++
 		l.count(resp.Usage)
-		l.Cost += s.Agent().Price(info.Name, resp.Usage)
+		l.Cost += r.price(info.Name, resp.Usage)
 		if notes, err = parseNotes(resp.Parts); err == nil {
 			break
 		}
 		if try > 0 {
 			// Go on: the same words would likely fail again, at a price.
-			m.report(fmt.Errorf("memory: %s did not answer with JSON; a part of session %s is left out: %w", info.Name, s.ID(), err))
+			m.report(fmt.Errorf("memory: %s did not answer with JSON; a part of session %s is left out: %w", info.Name, r.session, err))
+		}
+	}
+	if r.hold != nil {
+		if err := r.hold(ctx, l.Requests); err != nil {
+			return Learned{}, err
 		}
 	}
 	for _, n := range notes[:min(len(notes), maxNotes)] {
-		if err := m.keep(ctx, n, "session/"+s.ID()+"/"+c.last, &l); err != nil {
+		if err := m.keep(ctx, n, "session/"+r.session+"/"+c.last, &l); err != nil {
 			return Learned{}, err
 		}
 	}
@@ -317,12 +392,16 @@ func (m *Memory) learn(ctx context.Context, s *keel.Session, c chunk) (Learned, 
 const maxKnown = 60
 
 func (m *Memory) known(ctx context.Context, text string) (string, error) {
-	facts, err := m.Facts(ctx)
+	snap, err := m.o.Store.Snapshot(ctx, m.o.Principal, m.scopes()...)
 	if err != nil {
 		return "", err
 	}
+	var facts []amber.Entry
+	for _, sc := range m.scopes() {
+		facts = append(facts, snap.List(sc, kinds...)...)
+	}
 	if len(facts) > maxKnown {
-		hits, err := m.o.Store.Search(ctx, amber.Query{Scopes: m.scopes(), Principal: m.o.Principal, Text: text, Except: []string{handoff}, Limit: maxKnown})
+		hits, err := snap.Search(ctx, amber.Query{Text: text, Except: []string{handoff}, Limit: maxKnown})
 		if err != nil {
 			return "", err
 		}
@@ -386,6 +465,8 @@ func (m *Memory) keep(ctx context.Context, n note, source string, l *Learned) er
 		l.Stored = append(l.Stored, name)
 	case errors.Is(err, amber.ErrPending):
 		l.Pending = append(l.Pending, name)
+	case errors.Is(err, amber.ErrFull):
+		m.report(fmt.Errorf("memory: %s of %s is left out: %w", name, sc.ID, err))
 	case errors.Is(err, amber.ErrForgotten), errors.Is(err, amber.ErrRejected), errors.Is(err, amber.ErrConflict), errors.Is(err, amber.ErrInvalid):
 	default:
 		return err

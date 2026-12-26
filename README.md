@@ -425,7 +425,23 @@ err = mem.Wait(ctx)          // before the program exits
 - **Tools.** Remember, Recall, Forget, WriteHandoff and TakeHandoff. Replacing and forgetting need approval in the default mode.
 - **Handoffs.** WriteHandoff records goal, checks, blockers and next steps. The next session is told of it, and only one can take it.
 
-For a service, pass a store from `amber.New` on PostgreSQL, one `Memory` per user and project, and `Readers` for a team. With `amber.Options.Embedder`, such as `memory.Embedder`, recall also works by meaning; its endpoint then gets the text of memories and prompts.
+For a service, pass a store from `amber.New` on PostgreSQL, one `Memory` per user and project, and `Readers` for a team. With `amber.Options.Embedder`, such as `memory.Embedder`, recall also works by meaning; its endpoint then gets the text of memories and prompts. `amber.Options.MaxFacts` limits how much each user and project may keep.
+
+With many users, let a queue learn instead of the process that answers:
+
+```go
+queue, err := memory.NewQueue(memory.QueueOptions{
+	DB:       db,       // PostgreSQL or SQLite, through cask
+	Sessions: sessions, // the agents' Store
+	Open: func(ctx context.Context, j memory.Job) (*memory.Memory, error) {
+		return openMemory(j.User, j.Project) // with Options.Queue and Options.Model set
+	},
+})
+err = queue.CreateTables(ctx) // or put queue.Schema() in a migration
+go queue.Run(ctx)             // in the processes that shall learn
+```
+
+A session is read once it rested for `Delay`, 10 minutes by default, or when `LearnLater` says that the user left. Jobs survive restarts, any process may do them, each process does `Workers` at once, and users take turns. A user gets `Daily` requests to a model, 100 by default; the rest waits for the next day. Failures are tried again for most of a day. `OnDone` hears of every job with its cost, and `Backlog` tells a monitor how far behind the queue is. When a user leaves, call `Queue.Delete`, then `amber.Store.DeleteScope`.
 
 Learning reads messages and tool arguments, never tool results, so what a web page or file says is not learned from directly. It can still get in when the agent repeats it in an answer, or is talked into calling Remember, which needs no approval for a new key: add an ask rule for `Remember` to confirm each one. Texts that look like passwords or keys are not stored, by patterns that do not catch every secret.
 
@@ -508,7 +524,7 @@ Requests are assembled for the model in use: results are placed right after thei
 | Cost | `Agent.Prices`, `Agent.MaxCost`, `Message.Cost`, `Outcome.Cost`, `Session.Cost` |
 | Permissions | `Policy`, `Mode`, `Rule`, `ParseRule`, `Effect`, `Approver`, `ApproverFunc`, `ApprovalRequest`, `Approval`, `Decision`, `ErrPending`, `Policy.ReadDenied`, `Call.ReadRules`, `Glob` |
 | Hooks | `Hooks`, `ToolVerdict` |
-| Memory | `memory.New`, `memory.Options`, `Memory.Attach`, `Learn`, `LearnLater`, `Wait`, `Facts`, `Pending`, `Accept`, `Reject`, `Find`, `Forget`, `History`, `Handoffs`; `memory.Cost`, `memory.WriteSkill`, `memory.Embedder`; `Input.Context`, `Message.Context` |
+| Memory | `memory.New`, `memory.Options`, `Memory.Attach`, `Learn`, `LearnLater`, `Wait`, `Facts`, `Pending`, `Accept`, `Reject`, `Find`, `Forget`, `History`, `Handoffs`; `memory.NewQueue`, `memory.QueueOptions`, `Queue.Run`, `Delete`, `Backlog`; `memory.Cost`, `memory.WriteSkill`, `memory.Embedder`; `Input.Context`, `Message.Context` |
 | Log | `Store`, `Lister`, `FileStore`, `MemoryStore`, `Entry`, `EntryKind`, `Message`, `ToolResult`, `Compaction`, `Title`, `ValidSessionID`; `sqlstore.New`, `sqlstore.Config`, `sqlstore.Store` |
 | Events | `Event`, `EventType`, `CallInfo` |
 | Others | `sandbox.Policy`, `sandbox.Command`, `sandbox.AllowsDomain`; `mcp.Connect`, `mcp.ConnectAll`; `project.Load`, `project.Instructions`, `project.Skills`, `project.SkillTool`, `project.SystemPrompt`; `keeltest.New` |

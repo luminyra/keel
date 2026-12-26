@@ -80,13 +80,17 @@ func (m *Memory) Handoffs(ctx context.Context) ([]Handoff, error) {
 	if err != nil {
 		return nil, err
 	}
+	return openHandoffs(l), nil
+}
+
+func openHandoffs(l []amber.Entry) []Handoff {
 	var out []Handoff
 	for _, e := range l {
 		if h, ok := handoffOf(e); ok && h.TakenBy == "" {
 			out = append(out, h)
 		}
 	}
-	return out, nil
+	return out
 }
 
 // putHandoff stores h as the version after the given one.

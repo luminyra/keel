@@ -26,4 +26,6 @@
 //	...
 //	_, err = mem.Learn(ctx, session) // when a session ends or goes idle
 //	err = mem.Wait(ctx)              // before the program exits
+//
+// A service with many users learns through a [Queue] instead.
 package memory

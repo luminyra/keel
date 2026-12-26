@@ -117,6 +117,9 @@ func (m *Memory) remember(ctx context.Context, call *keel.Call, in rememberArgs)
 		if errors.Is(err, amber.ErrPending) {
 			return "", fmt.Errorf("%s/%s was just taken; call Recall, then try again", name, f.Key)
 		}
+		if errors.Is(err, amber.ErrFull) {
+			return "", errors.New("the memory is full; replace something, or ask the user what to forget")
+		}
 		if err != nil {
 			return "", err
 		}
