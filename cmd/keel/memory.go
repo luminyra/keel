@@ -137,7 +137,7 @@ func embedder(cfg Config, ref string, env func(string) string, client *http.Clie
 		return nil, fmt.Errorf("%q is not of the form provider/model", ref)
 	}
 	pc, configured := cfg.Providers[name]
-	builtin, known := builtinProvider(name)
+	builtin, known := model.LookupBuiltin(name)
 	if !configured && !known {
 		return nil, fmt.Errorf("unknown provider %q", name)
 	}
@@ -151,8 +151,8 @@ func embedder(cfg Config, ref string, env func(string) string, client *http.Clie
 		}
 	}
 	base := cmp.Or(pc.BaseURL, builtin.BaseURL)
-	if base == "" && builtin.baseURLEnv != "" {
-		base = env(builtin.baseURLEnv)
+	if base == "" && builtin.BaseURLEnv != "" {
+		base = env(builtin.BaseURLEnv)
 	}
 	base = strings.TrimRight(orDefault(base, model.OpenAIBaseURL), "/")
 	if !apiVersion.MatchString(base) {

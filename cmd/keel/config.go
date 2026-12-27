@@ -297,69 +297,12 @@ func mergeMap[V any](a, b map[string]V) map[string]V {
 	if a == nil {
 		a = map[string]V{}
 	}
-	for k, v := range b {
-		a[k] = v
-	}
+	maps.Copy(a, b)
 	return a
 }
 
-// provider is a provider available without configuration.
-type provider struct {
-	name string
-	ProviderConfig
-	// baseURLEnv names the variable that points the provider at a gateway.
-	baseURLEnv string
-	// prefixes are how the names of its models start.
-	prefixes []string
-	// defaultModel is used when no model is configured and the key is set.
-	defaultModel string
-}
-
-// builtinProviders is ordered: the first provider whose key is set gives
-// the default model.
-var builtinProviders = []provider{
-	{"anthropic", ProviderConfig{Dialect: "anthropic", APIKeyEnv: "ANTHROPIC_API_KEY"}, "ANTHROPIC_BASE_URL",
-		[]string{"claude"}, "claude-sonnet-5-5"},
-	{"openai", ProviderConfig{Dialect: "responses", APIKeyEnv: "OPENAI_API_KEY"}, "OPENAI_BASE_URL",
-		[]string{"gpt", "o3", "o4", "codex"}, "gpt-5"},
-	{"gemini", ProviderConfig{Dialect: "gemini", APIKeyEnv: "GEMINI_API_KEY"}, "",
-		[]string{"gemini"}, "gemini-2.5-pro"},
-	{"deepseek", ProviderConfig{Dialect: "openai", BaseURL: "https://api.deepseek.com/v1", APIKeyEnv: "DEEPSEEK_API_KEY"}, "",
-		[]string{"deepseek"}, "deepseek-chat"},
-	{"moonshot", ProviderConfig{Dialect: "openai", BaseURL: "https://api.moonshot.cn/v1", APIKeyEnv: "MOONSHOT_API_KEY"}, "",
-		[]string{"kimi", "moonshot"}, "kimi-k3.1-pro"},
-	{"ollama", ProviderConfig{Dialect: "openai", BaseURL: "http://localhost:11434/v1"}, "", nil, ""},
-}
-
-// builtinProvider returns the built-in provider called name.
-func builtinProvider(name string) (p provider, ok bool) {
-	i := slices.IndexFunc(builtinProviders, func(p provider) bool { return p.name == name })
-	if i < 0 {
-		return provider{}, false
-	}
-	return builtinProviders[i], true
-}
-
-// providerFor guesses the provider of a model name.
-func providerFor(model string) string {
-	model = strings.ToLower(model)
-	for _, p := range builtinProviders {
-		if slices.ContainsFunc(p.prefixes, func(prefix string) bool { return strings.HasPrefix(model, prefix) }) {
-			return p.name
-		}
-	}
-	return ""
-}
-
-// defaultModel picks a model when none is configured: that of the first
-// provider whose key is set.
 func defaultModel(env func(string) string) string {
-	for _, p := range builtinProviders {
-		if p.defaultModel != "" && env(p.APIKeyEnv) != "" {
-			return p.defaultModel
-		}
-	}
-	return ""
+	return model.DefaultModel(env)
 }
 
 // resolveModel builds the model named ref, a key of cfg.Models or a model
@@ -373,7 +316,7 @@ func resolveModel(cfg Config, ref string, env func(string) string, client *http.
 		mc = ModelConfig{Name: ref}
 		if prov, name, found := strings.Cut(ref, "/"); found {
 			_, configured := cfg.Providers[prov]
-			if _, builtin := builtinProvider(prov); configured || builtin {
+			if _, builtin := model.LookupBuiltin(prov); configured || builtin {
 				mc = ModelConfig{Provider: prov, Name: name}
 			}
 		}
@@ -382,12 +325,12 @@ func resolveModel(cfg Config, ref string, env func(string) string, client *http.
 		mc.Name = ref
 	}
 	if mc.Provider == "" {
-		mc.Provider = providerFor(mc.Name)
+		mc.Provider = model.GuessBuiltin(mc.Name).Name
 	}
 	// What the configuration leaves out comes from the built-in provider of
 	// the same name.
 	pc, configured := cfg.Providers[mc.Provider]
-	builtin, ok := builtinProvider(mc.Provider)
+	builtin, ok := model.LookupBuiltin(mc.Provider)
 	if !configured && !ok {
 		return nil, fmt.Errorf("model %q: unknown provider %q; configure it under [providers.%s]", ref, mc.Provider, mc.Provider)
 	}
@@ -404,8 +347,8 @@ func resolveModel(cfg Config, ref string, env func(string) string, client *http.
 		}
 	}
 	base := cmp.Or(pc.BaseURL, builtin.BaseURL)
-	if base == "" && builtin.baseURLEnv != "" {
-		base = env(builtin.baseURLEnv)
+	if base == "" && builtin.BaseURLEnv != "" {
+		base = env(builtin.BaseURLEnv)
 	}
 	p := &model.Provider{Dialect: dialect, BaseURL: base, APIKey: key, Client: client}
 	if len(pc.Headers) > 0 {

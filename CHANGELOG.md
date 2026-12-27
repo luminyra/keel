@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-27
+
+Released as `v0.7.0`.
+
+### Added
+
+- Expose built-in model provider settings, prefix matching and default model selection in the model package. The CLI and embedding client use the same definitions.
+
 ## [0.6.0] - 2026-12-27
 
 Released as `v0.6.0`.
