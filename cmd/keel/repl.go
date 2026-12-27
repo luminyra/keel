@@ -61,8 +61,8 @@ func (a *app) repl(first string) int {
 		var buf []string
 		for sc.Scan() {
 			l := sc.Text()
-			if strings.HasSuffix(l, "\\") {
-				buf = append(buf, strings.TrimSuffix(l, "\\"))
+			if before, ok := strings.CutSuffix(l, "\\"); ok {
+				buf = append(buf, before)
 				continue
 			}
 			buf = append(buf, l)

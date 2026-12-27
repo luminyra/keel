@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -83,7 +84,7 @@ func (h *commandHooks) matches(hc HookConfig, tool string) bool {
 	case hc.Matcher == "" || hc.Matcher == "*":
 		return true
 	case simpleMatcher.MatchString(hc.Matcher):
-		for _, n := range strings.Split(hc.Matcher, "|") {
+		for n := range strings.SplitSeq(hc.Matcher, "|") {
 			if n == tool {
 				return true
 			}
@@ -246,9 +247,8 @@ func (h *commandHooks) userPromptSubmit(ctx context.Context, s *keel.Session, in
 
 func (h *commandHooks) stop(ctx context.Context, s *keel.Session, last *keel.Message) string {
 	active := false
-	entries := s.Entries()
-	for i := len(entries) - 1; i >= 0; i-- {
-		if m := entries[i].Message; entries[i].Kind == keel.KindMessage && m.Role == keel.User {
+	for _, entry := range slices.Backward(s.Entries()) {
+		if m := entry.Message; entry.Kind == keel.KindMessage && m.Role == keel.User {
 			active = m.Meta == "stop_hook"
 			break
 		}
