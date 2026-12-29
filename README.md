@@ -151,6 +151,7 @@ window = 131072
 command = "github-mcp-server"
 args = ["stdio"]
 env = { GITHUB_TOKEN = "${GITHUB_TOKEN}" }
+trust_read_only = true           # run tools it marks as read-only without asking; user config only, default false
 
 [[hooks.pre_tool_use]]
 matcher = "Bash"
@@ -306,7 +307,20 @@ tools, clients, closeAll, errs := mcp.ConnectAll(ctx, []mcp.Server{
 defer closeAll()
 ```
 
-Tools are named `mcp__<server>__<tool>`; tools marked `readOnlyHint` are read-only to the policy. stdio and Streamable HTTP are supported, with protocol revisions 2025-03-26 to 2025-11-25.
+Tools are named `mcp__<server>__<tool>`. stdio and Streamable HTTP are supported, with protocol revisions 2025-03-26 to 2025-11-25.
+
+**Every MCP tool asks before it runs, also one its server marks with `readOnlyHint`:** that is only what the server says about itself. For a server you trust to say so, set `TrustReadOnly` of `mcp.Server`, or `trust_read_only = true` under `[mcp.<name>]` in your `~/.keel/config.toml`:
+
+| Tool | By default | Server trusted |
+| --- | --- | --- |
+| Marked `readOnlyHint: true` | Asks | Runs without asking, also in `plan` mode and in parallel with other read-only calls |
+| Marked as writing, `readOnlyHint` together with `destructiveHint: true`, or not marked | Asks | Asks |
+
+- Rules come first, trusted or not: a deny rule denies and an ask rule asks. An allow rule such as `mcp__github__list_issues` lets one tool run without trusting the server; answering `a` adds it for the session.
+- The modes work as for every tool: `plan` denies what is not read-only, `dontAsk` denies what no allow rule covers, and `bypassPermissions` runs everything that no deny or ask rule matches.
+- Where there is no one to ask, the call is denied and the model is told: with `keel -p`, unless `--approve pending` leaves it waiting, and in a program whose `Policy` has no `Approver`. Add allow rules for the tools such a run needs, or trust the server. `keel rpc` sends an approval request.
+- A project's `.keel/config.toml` cannot trust a server, even when you trust the project: keel ignores the setting and says so. If the project defines a server with the name of one of yours, it replaces yours and is not trusted. Mind that a project you trust can still bring allow rules and hooks.
+- A call that was interrupted by a crash runs again only if the tool is trusted as read-only or marked `idempotentHint`; otherwise the model is told that its outcome is unknown.
 
 ### Load project instructions
 

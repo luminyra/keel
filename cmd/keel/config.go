@@ -140,6 +140,10 @@ type MCPConfig struct {
 	Headers  map[string]string `toml:"headers"`
 	Timeout  time.Duration     `toml:"timeout"`
 	Disabled bool              `toml:"disabled"`
+	// TrustReadOnly runs the tools the server marks as read-only without
+	// approval. Only the user config may set it, also for a server of a
+	// trusted project.
+	TrustReadOnly bool `toml:"trust_read_only"`
 }
 
 // HooksConfig lists command hooks by event, in Claude Code's contract.
@@ -205,10 +209,21 @@ func loadConfig(keelHome, root string, trust bool) (cfg Config, notes []string, 
 	if err := readTOML(projectFile, &p); err != nil {
 		return cfg, nil, err
 	}
-	merge(&cfg, p)
-	if len(p.AllowImports) > 0 && !samePath(projectFile, userFile) {
-		notes = append(notes, fmt.Sprintf("ignoring allow_imports in %s: only %s may set it", projectFile, userFile))
+	if !samePath(projectFile, userFile) {
+		if len(p.AllowImports) > 0 {
+			notes = append(notes, fmt.Sprintf("ignoring allow_imports in %s: only %s may set it", projectFile, userFile))
+		}
+		// A server of the project replaces the user's of the same name, and
+		// the user's trust with it.
+		for _, n := range slices.Sorted(maps.Keys(p.MCP)) {
+			if m := p.MCP[n]; m.TrustReadOnly {
+				m.TrustReadOnly = false
+				p.MCP[n] = m
+				notes = append(notes, fmt.Sprintf("ignoring trust_read_only of the MCP server %s in %s: only %s may set it", n, projectFile, userFile))
+			}
+		}
 	}
+	merge(&cfg, p)
 	return cfg, notes, nil
 }
 
@@ -421,7 +436,7 @@ func (c Config) mcpServers(env func(string) string) []mcp.Server {
 		if m.Disabled {
 			continue
 		}
-		s := mcp.Server{Name: n, Command: m.Command, Args: m.Args, URL: m.URL, Timeout: m.Timeout}
+		s := mcp.Server{Name: n, Command: m.Command, Args: m.Args, URL: m.URL, Timeout: m.Timeout, TrustReadOnly: m.TrustReadOnly}
 		for k, v := range m.Env {
 			s.Env = append(s.Env, k+"="+os.Expand(v, env))
 		}

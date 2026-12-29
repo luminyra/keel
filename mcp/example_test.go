@@ -44,7 +44,9 @@ func Example() {
 	defer srv.Close()
 	ctx := context.Background()
 
-	c, err := mcp.Connect(ctx, mcp.Server{Name: "weather", URL: srv.URL})
+	// Without TrustReadOnly the agent asks before each call, although the
+	// server marks the tool as read-only.
+	c, err := mcp.Connect(ctx, mcp.Server{Name: "weather", URL: srv.URL, TrustReadOnly: true})
 	if err != nil {
 		panic(err)
 	}

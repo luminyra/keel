@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `TrustReadOnly` of `mcp.Server`, and `trust_read_only` under `[mcp.<name>]` in the user's configuration, let the tools a server marks as read-only run without approval. The configuration of a project cannot set it, even when the project is trusted.
+
+### Changed
+
+- **Breaking:** MCP tools with `readOnlyHint` need approval like all other MCP tools, as the hint is only the server's word. They are no longer read-only to the agent: `plan` mode and `dontAsk` mode without an allow rule deny them, and so do `keel -p` and programs without an `Approver`; their calls do not run in parallel, and after a crash they run again only with `idempotentHint`. To go back to not asking, trust the server as above, or add an allow rule such as `mcp__github__list_issues`. Even then a tool marked with both `readOnlyHint` and `destructiveHint` asks.
+
 ## [0.7.1] - 2026-12-28
 
 Released as `v0.7.1`.

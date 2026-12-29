@@ -4,10 +4,12 @@
 // HTTP transport, completes the handshake, and [Client.Tools] turns the
 // server's tools into keel tools named mcp__<server>__<tool>.
 //
-// Tool annotations carry over: a tool with readOnlyHint is read-only to the
-// agent, so its calls run in parallel and need no approval inside the
-// working directory; idempotentHint makes a call safe to repeat after a
-// crash. Permission rules match the names, for example "mcp__github__*".
+// Every tool needs approval by default, also one the server marks with
+// readOnlyHint, as that is only the server's word. With
+// [Server.TrustReadOnly], a tool so marked is read-only to the agent: its
+// calls run in parallel, need no approval and are allowed in plan mode.
+// idempotentHint makes a call safe to repeat after a crash. Permission rules
+// match the names, for example "mcp__github__*", and come first either way.
 //
 // Text, image and resource content becomes loom parts; structured content
 // is kept as the result's details and shown to the model when there is no

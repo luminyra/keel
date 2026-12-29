@@ -68,7 +68,7 @@ func exercise(t *testing.T, c *Client) []keel.Tool {
 		t.Fatalf("got %d tools", len(tools))
 	}
 	echo := tools[0].Spec()
-	if echo.Name != "mcp__fake__echo" || !echo.ReadOnly || !echo.Idempotent || echo.Description != "Echo the arguments." || string(echo.Schema) != `{"type":"object"}` {
+	if echo.Name != "mcp__fake__echo" || echo.ReadOnly || !echo.Idempotent || echo.Description != "Echo the arguments." || string(echo.Schema) != `{"type":"object"}` {
 		t.Errorf("echo spec = %+v", echo)
 	}
 	if d := tools[1].Spec().Description; d != "Image" {

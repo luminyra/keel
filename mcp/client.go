@@ -42,6 +42,14 @@ type Server struct {
 	// Timeout limits each request, tool calls included. Zero is two
 	// minutes; a negative value is no limit beyond the caller's context.
 	Timeout time.Duration
+
+	// TrustReadOnly takes the server's word for which of its tools only
+	// read: those with readOnlyHint, and without destructiveHint, become
+	// [keel.ToolSpec.ReadOnly] and run without approval. By default the
+	// hint is ignored and every tool needs approval, as a server can say
+	// anything about its tools. Set it only on the user's own decision,
+	// never because the project the agent works on asks for it.
+	TrustReadOnly bool
 }
 
 func (s Server) timeout() time.Duration {

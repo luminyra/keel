@@ -107,9 +107,16 @@ func (t *tool) Spec() keel.ToolSpec {
 		Name:        t.name,
 		Description: desc,
 		Schema:      schema,
-		ReadOnly:    t.info.Annotations.ReadOnlyHint,
+		ReadOnly:    t.readOnly(),
 		Idempotent:  t.info.Annotations.IdempotentHint,
 	}
+}
+
+// readOnly reports whether the tool counts as read-only: its server must be
+// trusted to say so, and not contradict itself.
+func (t *tool) readOnly() bool {
+	a := t.info.Annotations
+	return t.c.server.TrustReadOnly && a.ReadOnlyHint && (a.DestructiveHint == nil || !*a.DestructiveHint)
 }
 
 // content is an MCP content block.
