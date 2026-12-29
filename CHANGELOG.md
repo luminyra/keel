@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-29
+
+Released as `v0.8.0`.
+
+### Dependencies
+
+- [`keel`](https://github.com/luminyra/keel/compare/v0.7.1...v0.8.0) updates its Go module dependencies, including `cask v0.8.1`, `codec v0.7.1`, `resil v0.8.1`, `toll v0.5.0`.
+
 ### Added
 
 - `TrustReadOnly` of `mcp.Server`, and `trust_read_only` under `[mcp.<name>]` in the user's configuration, let the tools a server marks as read-only run without approval. The configuration of a project cannot set it, even when the project is trusted.
