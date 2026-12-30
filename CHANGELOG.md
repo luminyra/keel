@@ -12,11 +12,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- In the Linux `workspace-write` sandbox, processes that a command leaves behind end with it; use `run_in_background` for those. Commands fail if `.git` or `.keel` of a workspace is a symbolic link.
 - Bash runs without approval only lines that keel understands in full. Here-documents, arithmetic, `${x:-y}` and its like, `$'...'`, words continued on the next line, options that keel does not know, and shells not named `bash`, `sh` or `dash` need approval. Plain lines such as `git status`, `ls`, `grep` and `cat file | head` run as before.
 - When a line has syntax that keel does not follow, allow rules with a pattern do not cover it, and if there are deny or ask rules with a pattern for Bash, it asks in every mode; `plan` and `dontAsk` deny it.
 
 ### Fixed
 
+- In the Linux sandbox, commands can no longer create `.git` and `.keel` in a workspace that has none, as was already so on macOS: an empty directory stands in their place while commands run. Programs that use `sandbox.Command` call the new `sandbox.Release` afterwards to remove it.
+- Commands in the Linux sandbox have no capabilities when keel runs as root, so they cannot undo its mounts. On macOS, a `.git` or `.keel` that is a link protects what it leads to as well.
 - Command lines are read as bash reads them: continued lines, quotes with escapes, here-documents and redirections without a command. The parser is tested against a real bash.
 - Commands with options or operands that run other commands no longer count as read-only, among them some of `test`, `rg`, `wait` and `lsof`, and version commands that run a file or target of the project.
 - Deny and ask rules for Bash also cover a command that is quoted, follows a variable assignment or is named by its path.

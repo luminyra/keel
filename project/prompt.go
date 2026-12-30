@@ -204,7 +204,7 @@ func plistValue(plist, key string) string {
 func gitInfo(dir string) (repo bool, branch string) {
 	for d := dir; ; {
 		g := filepath.Join(d, ".git")
-		if st, err := os.Stat(g); err == nil {
+		if st, err := os.Stat(g); err == nil && !fspath.Placeholder(g) {
 			gitDir := g
 			if !st.IsDir() {
 				// A worktree or submodule: ".git" is a file naming the

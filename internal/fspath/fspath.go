@@ -190,3 +190,18 @@ func ASCII(s string) bool {
 	}
 	return true
 }
+
+// PlaceholderMode is the mode, with the sticky bit, of the empty directories
+// that the sandbox puts where .git and .keel are missing, for mkdir(2).
+const PlaceholderMode = 0o1755
+
+// Placeholder reports whether path is such a directory, which stands for
+// nothing.
+func Placeholder(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSticky == 0 {
+		return false
+	}
+	entries, err := os.ReadDir(path)
+	return err == nil && len(entries) == 0
+}

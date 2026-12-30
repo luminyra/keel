@@ -44,6 +44,9 @@ const (
 	// and .keel directories directly beneath a writable root stay
 	// read-only: hooks, git configuration and keel's project configuration
 	// would otherwise let a command run programs outside the sandbox later.
+	// Commands cannot create them either. On Linux, where that takes a
+	// directory to mount, a missing one exists and is empty while commands
+	// run, see [Release], and processes a command leaves behind end with it.
 	WorkspaceWrite Mode = "workspace-write"
 	// FullAccess runs the command without a sandbox.
 	FullAccess Mode = "full-access"
@@ -147,7 +150,8 @@ func Available() (name string, ok bool) {
 
 // Command returns a command that runs argv in dir under policy p. Like
 // [exec.CommandContext], the command is killed when ctx is done; callers may
-// replace its Cancel function, for example to kill a process group.
+// replace its Cancel function, for example to kill a process group. Call
+// [Release] when it has ended.
 func Command(ctx context.Context, p Policy, dir string, argv []string) (*exec.Cmd, error) {
 	if len(argv) == 0 {
 		return nil, errors.New("sandbox: empty command")
@@ -163,6 +167,7 @@ func Command(ctx context.Context, p Policy, dir string, argv []string) (*exec.Cm
 	}
 	full := argv
 	var env []string
+	var g *guard
 	if mode == FullAccess && len(p.DenyRead) > 0 {
 		return nil, errors.New("sandbox: DenyRead needs a sandbox, and mode full-access has none")
 	}
@@ -199,6 +204,11 @@ func Command(ctx context.Context, p Policy, dir string, argv []string) (*exec.Cm
 				br = &bridge{socat: socat, sock: px.sock}
 				env = proxyEnv(proxyPort)
 			}
+			if workspace, _ := roots(p, abs); len(workspace) > 0 {
+				if g, err = newGuard(protected(workspace)); err != nil {
+					return nil, err
+				}
+			}
 			full = bwrapArgv(bwrap, p, abs, argv, br)
 		}
 	}
@@ -207,8 +217,18 @@ func Command(ctx context.Context, p Policy, dir string, argv []string) (*exec.Cm
 	if env != nil {
 		cmd.Env = append(os.Environ(), env...)
 	}
+	if g != nil {
+		g.attach(cmd)
+	}
 	return cmd, nil
 }
+
+// Release removes the empty .git and .keel directories that a command of
+// [Command] needed on Linux, unless another command still does. Call it after
+// the command has ended or was not started, once or more often. Without the
+// call, they stay until the garbage collector finds that cmd is not used any
+// more; those of a program that ended before go with the next command.
+func Release(cmd *exec.Cmd) { release(cmd) }
 
 // bridge carries TCP connections to the proxy port inside a Linux sandbox
 // to the proxy's Unix socket outside it.
@@ -254,6 +274,16 @@ func roots(p Policy, dir string) (workspace, temp []string) {
 
 // protectedDirs stay read-only beneath every workspace root.
 var protectedDirs = []string{".git", ".keel"}
+
+func protected(workspace []string) []string {
+	var out []string
+	for _, root := range workspace {
+		for _, name := range protectedDirs {
+			out = append(out, filepath.Join(root, name))
+		}
+	}
+	return out
+}
 
 // seatbeltBase is the start of every Seatbelt profile: deny by default,
 // allow processes, reading and the devices shells need.
@@ -322,6 +352,11 @@ func seatbeltProfile(p Policy, dir string, proxyPort int) (profile string, param
 			key := fmt.Sprintf("WRITABLE_ROOT_%d_%s", i, strings.ToUpper(name[1:]))
 			params = append(params, key+"="+filepath.Join(root, name))
 			fmt.Fprintf(&b, "(deny file-write* (subpath (param %q)))\n", key)
+			// Of a link, neither it nor what it leads to can be changed.
+			if real := resolve(filepath.Join(root, name)); real != filepath.Join(root, name) {
+				params = append(params, key+"_REAL="+real)
+				fmt.Fprintf(&b, "(deny file-write* (subpath (param %q)))\n", key+"_REAL")
+			}
 		}
 	}
 	for i, path := range p.DenyRead {
@@ -373,12 +408,9 @@ func bwrapArgv(bwrap string, p Policy, dir string, argv []string, br *bridge) []
 			out = append(out, "--bind", dir, dir)
 		}
 	}
-	for _, root := range workspace {
-		for _, name := range protectedDirs {
-			d := filepath.Join(root, name)
-			if _, err := os.Stat(d); err == nil {
-				out = append(out, "--ro-bind", d, d)
-			}
+	for _, d := range protected(workspace) {
+		if _, err := os.Stat(d); err == nil {
+			out = append(out, "--ro-bind", d, d)
 		}
 	}
 	for _, path := range p.DenyRead {
@@ -392,20 +424,23 @@ func bwrapArgv(bwrap string, p Policy, dir string, argv []string, br *bridge) []
 		}
 	}
 	bridged := br != nil && !p.Network
-	if len(p.DenyRead) > 0 {
-		// Other processes' /proc/<pid>/root shows the files uncovered, and
-		// so could a privileged command that unmounts the covers.
-		out = append(out, "--cap-drop", "ALL")
-		if !bridged {
-			out = append(out, "--unshare-pid")
-		}
+	// A privileged command could unmount what is mounted here. Those of other
+	// users have no capabilities anyway.
+	out = append(out, "--cap-drop", "ALL")
+	// A PID namespace ends the bridge, and what else would outlive the
+	// protection of the directories, with the command. It also hides other
+	// processes, whose /proc/<pid>/root shows files that DenyRead covers.
+	if len(p.DenyRead) > 0 || len(workspace) > 0 || bridged {
+		out = append(out, "--unshare-pid")
+	}
+	if len(workspace) > 0 {
+		out = append(out, "--info-fd", "3") // for the guard
 	}
 	if !p.Network {
 		out = append(out, "--unshare-net")
 	}
 	if bridged {
-		// A PID namespace ends the bridge with the command.
-		out = append(out, "--unshare-pid", "--bind", br.sock, br.sock, "--chdir", dir, "--",
+		out = append(out, "--bind", br.sock, br.sock, "--chdir", dir, "--",
 			"/bin/sh", "-c", fmt.Sprintf(bridgeScript, proxyPort), "keel-sandbox", br.socat, br.sock)
 		return append(out, argv...)
 	}

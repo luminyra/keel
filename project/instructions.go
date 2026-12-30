@@ -148,7 +148,7 @@ func isFile(p string) bool {
 func Root(dir string, markers []string) string {
 	for d := dir; ; {
 		for _, m := range markers {
-			if _, err := os.Stat(filepath.Join(d, m)); err == nil {
+			if _, err := os.Stat(filepath.Join(d, m)); err == nil && !fspath.Placeholder(filepath.Join(d, m)) {
 				return d
 			}
 		}

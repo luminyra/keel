@@ -104,7 +104,7 @@ func TestCommandLinux(t *testing.T) {
 		"--ro-bind " + real + "/.git " + real + "/.git",
 		"--ro-bind " + real + "/.keel " + real + "/.keel",
 		"--bind " + dir + "/tmpdir " + dir + "/tmpdir",
-		"--unshare-net",
+		"--unshare-net", "--cap-drop ALL", "--unshare-pid",
 		"--chdir " + dir + " -- sh -c true",
 	} {
 		if !strings.Contains(args, want) {

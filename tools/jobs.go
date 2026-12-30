@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/sandbox"
 )
 
 // Limits of background shells.
@@ -138,12 +139,14 @@ func jobStart(_ context.Context, o BashOptions, call *keel.Call, line string, un
 	j := &job{id: fmt.Sprintf("bash_%d", reg.seq), command: line, cmd: cmd, started: time.Now(), done: make(chan struct{})}
 	cmd.Stdout, cmd.Stderr = j, j
 	if err := cmd.Start(); err != nil {
+		sandbox.Release(cmd)
 		return keel.Result{}, fmt.Errorf("start command: %w", err)
 	}
 	reg.jobs[j.id] = j
 	liveJobs.Store(j, struct{}{})
 	go func() {
 		err := cmd.Wait()
+		sandbox.Release(cmd)
 		j.mu.Lock()
 		j.code = bashExitCode(cmd, err)
 		j.mu.Unlock()

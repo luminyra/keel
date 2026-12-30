@@ -275,6 +275,7 @@ func (t *bashTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	if err != nil {
 		return keel.Result{}, err
 	}
+	defer sandbox.Release(cmd)
 	out := &bashOutput{progress: call.Progress}
 	defer out.close()
 	cmd.Stdout, cmd.Stderr = out, out

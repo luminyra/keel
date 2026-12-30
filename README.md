@@ -383,7 +383,9 @@ Addresses in your configuration, those of model providers and MCP servers, are n
 shell := tools.Shell(tools.BashOptions{Dir: dir, Sandbox: &sandbox.Policy{Mode: sandbox.WorkspaceWrite}})
 ```
 
-Commands can then write only to `dir`, the temporary directory and `Writable` paths, never to the `.git` and `.keel` directories beneath them. They have no network unless `Network` is true, or `Domains` lists hosts: then keel starts a filtering HTTP proxy, points `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` at it, and lets the sandbox reach that proxy and nothing else. Requests for other hosts get a 403 that says `blocked by the keel sandbox`. `*.example.com` covers the names beneath example.com. On Linux the proxy is reached through `socat`, which must be installed.
+Commands can then write only to `dir`, the temporary directory and `Writable` paths, never to the `.git` and `.keel` directories beneath them, nor can they create these. So `git init` in a sandboxed command fails; approve it to run outside the sandbox. They have no network unless `Network` is true, or `Domains` lists hosts: then keel starts a filtering HTTP proxy, points `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` at it, and lets the sandbox reach that proxy and nothing else. Requests for other hosts get a 403 that says `blocked by the keel sandbox`. `*.example.com` covers the names beneath example.com. On Linux the proxy is reached through `socat`, which must be installed.
+
+On Linux, protecting a directory that is missing takes an empty one in its place: `.git` and `.keel` appear while commands run and go with the last of them. Git ignores such a directory and looks further up. In a program, call `sandbox.Release` after a command of `sandbox.Command`; the tools do. What a foreground command leaves running ends with it there, so start servers with `run_in_background`. A `.git` or `.keel` that is a symbolic link fails the command, as it could be replaced. Commands have no capabilities, also when keel runs as root.
 
 #### Keep files from commands
 

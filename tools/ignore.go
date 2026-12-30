@@ -28,7 +28,8 @@ type ignorer struct {
 func newIgnorer(root string) *ignorer {
 	top := root
 	for d := root; ; {
-		if _, err := os.Stat(filepath.Join(d, ".git")); err == nil {
+		g := filepath.Join(d, ".git")
+		if _, err := os.Stat(g); err == nil && !fspath.Placeholder(g) {
 			top = d
 			break
 		}

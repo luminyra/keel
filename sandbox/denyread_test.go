@@ -208,7 +208,7 @@ func TestDenyReadArgv(t *testing.T) {
 	if strings.Contains(args, ".no-such-file") {
 		t.Error("a missing file is mounted over")
 	}
-	if none := strings.Join(bwrapArgv("bwrap", Policy{}, ws, []string{"x"}, nil), " "); strings.Contains(none, "--cap-drop") || strings.Contains(none, "--unshare-pid") {
-		t.Errorf("the default changed: %s", none)
+	if none := strings.Join(bwrapArgv("bwrap", Policy{}, ws, []string{"x"}, nil), " "); !strings.Contains(none, "--cap-drop ALL") || strings.Contains(none, "--unshare-pid") {
+		t.Errorf("without DenyRead: %s", none)
 	}
 }
