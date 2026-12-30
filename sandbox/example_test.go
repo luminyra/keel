@@ -22,6 +22,7 @@ func ExampleCommand() {
 		fmt.Println(err)
 		return
 	}
+	defer sandbox.Release(cmd)
 	out, err := cmd.Output()
 	fmt.Printf("%s%v\n", out, err)
 	// Output:

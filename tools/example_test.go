@@ -34,3 +34,14 @@ func Example() {
 	//      2	world
 	//      2	keel
 }
+
+// A tool that runs command lines somewhere else reports them for the rules.
+func ExampleCommandScope() {
+	for _, line := range []string{"cd web && npm run build", "case $x in a) make;; esac"} {
+		sc, err := tools.CommandScope(line)
+		fmt.Printf("%q %v %v\n", sc.Commands, sc.Unclear, err)
+	}
+	// Output:
+	// ["cd web" "npm run build"] false <nil>
+	// ["case $x in a" "make"] true <nil>
+}

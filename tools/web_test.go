@@ -52,10 +52,10 @@ func TestWebHTMLToTextLarge(t *testing.T) {
 		"<title></title>", "<script></script>", "<textarea>x</textarea>", "<li>", "<li>x", "<ul><li>x", "<ol>", "<a href=/x>y</a>", "<a href=/x>y ", "<a>",
 		"<blockquote>x</blockquote>", "<blockquote>x", "<h1>", "<td>", "<br> ", "<pre> x", "</", "<", "<!---->", "<svg>", "<p>x ", "&amp;",
 	} {
-		doc := strings.Repeat(part, 1<<20/len(part))
+		doc := strings.Repeat(part, 512<<10/len(part))
 		start := time.Now()
 		text := webText(t, doc, nil)
-		if d := time.Since(start); d > 10*time.Second {
+		if d := time.Since(start); d > 5*time.Second {
 			t.Errorf("%q took %v", part, d)
 		}
 		if len(text) > 24*len(doc) {

@@ -199,6 +199,18 @@ func TestSeatbelt(t *testing.T) {
 	if out, err := run(ww, "mkdir .keel"); err == nil {
 		t.Errorf(".keel was writable: %q", out)
 	}
+	// Neither a link nor what it leads to can be changed.
+	if err := os.Mkdir(filepath.Join(ws, "real"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(ws, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	for _, script := range []string{"rm .git", "echo x > .git/config", "echo x > real/config", "mv real other"} {
+		if out, err := run(ww, script); err == nil {
+			t.Errorf("%s succeeded: %q", script, out)
+		}
+	}
 	if out, err := run(Policy{}, "echo bad > inside2"); err == nil {
 		t.Errorf("read-only allowed a write: %q", out)
 	}
