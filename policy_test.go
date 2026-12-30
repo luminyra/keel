@@ -2,11 +2,13 @@ package keel
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseRule(t *testing.T) {
@@ -666,5 +668,51 @@ func TestPolicyReadCoversReaders(t *testing.T) {
 	p.Rules = []Rule{{Effect: Deny, Tool: "Read"}, {Effect: Allow, Tool: "Read", Pattern: "x"}}
 	if p.ReadDenied("/work") != nil {
 		t.Error("a function without a rule for files")
+	}
+}
+
+// globRecursive is the plain definition of what [globSegs] matches.
+func globRecursive(pat, name []string, prefix bool) bool {
+	switch {
+	case len(pat) == 0:
+		return len(name) == 0 || prefix
+	case pat[0] == "**":
+		if len(pat) == 1 || globRecursive(pat[1:], name, prefix) {
+			return true
+		}
+		return len(name) > 0 && globRecursive(pat, name[1:], prefix)
+	}
+	return len(name) > 0 && matchSeg(pat[0], name[0], 0) && globRecursive(pat[1:], name[1:], prefix)
+}
+
+func TestGlobSegs(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	pick := func(from []string, n int) []string {
+		out := make([]string, r.IntN(n+1))
+		for i := range out {
+			out[i] = from[r.IntN(len(from))]
+		}
+		return out
+	}
+	matched := 0
+	for range 200000 {
+		pat, name, prefix := pick([]string{"**", "**", "a", "b", "*", "a*"}, 7), pick([]string{"a", "b", "ab"}, 8), r.IntN(2) == 0
+		want := globRecursive(pat, name, prefix)
+		if got := globSegs(pat, name, 0, prefix, matchSeg); got != want {
+			t.Fatalf("%q on %q, prefix %v: %v, want %v", pat, name, prefix, got, want)
+		}
+		if want {
+			matched++
+		}
+	}
+	if matched < 1000 {
+		t.Errorf("only %d matched", matched)
+	}
+	start := time.Now()
+	if Glob(strings.Repeat("**/a/", 40)+"b", strings.Repeat("a/", 200)+"c") {
+		t.Error("matched")
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("took %v", d)
 	}
 }

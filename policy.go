@@ -251,25 +251,32 @@ func globPath(pat, name []string, match func(pat, name string, i int) bool) bool
 // match when the pattern is used up before the name, so that a directory
 // covers its contents.
 func globSegs(pat, name []string, i int, prefix bool, match func(pat, name string, i int) bool) bool {
-	for len(pat) > 0 {
-		if pat[0] == "**" {
-			pat = pat[1:]
-			if len(pat) == 0 {
+	// Only the last "**" ever has to take in more: what matched before it
+	// did so as early as possible.
+	p, star, from := 0, -1, 0
+	for {
+		switch {
+		case p == len(pat):
+			if prefix || i == len(name) {
 				return true
 			}
-			for ; i <= len(name); i++ {
-				if globSegs(pat, name, i, prefix, match) {
-					return true
-				}
+		case pat[p] == "**":
+			if p == len(pat)-1 {
+				return true
 			}
+			star, from = p, i
+			p++
+			continue
+		case i < len(name) && match(pat[p], name[i], i):
+			p, i = p+1, i+1
+			continue
+		}
+		if star < 0 || from >= len(name) {
 			return false
 		}
-		if i == len(name) || !match(pat[0], name[i], i) {
-			return false
-		}
-		pat, i = pat[1:], i+1
+		from++
+		p, i = star+1, from
 	}
-	return i == len(name) || prefix
 }
 
 // Policy decides which tool calls run, which are denied and which need a

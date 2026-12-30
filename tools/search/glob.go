@@ -68,7 +68,11 @@ func NewGlob(call *keel.Call) (*Glob, error) {
 			dir = "/"
 		}
 	}
-	return &Glob{Path: dir, patterns: expandBraces(strings.TrimPrefix(pattern, "./"))}, nil
+	patterns, err := expandBraces(strings.TrimPrefix(pattern, "./"))
+	if err != nil {
+		return nil, err
+	}
+	return &Glob{Path: dir, patterns: patterns}, nil
 }
 
 // Wants reports whether the call looks for a file, given by its slash path
@@ -129,12 +133,24 @@ func (g *Glob) Result(note string) keel.Result {
 	return keel.Result{Content: keel.Text(text + note).Content, Details: d}
 }
 
+// Limits of a glob: what an argument of a few bytes with braces stands for
+// grows exponentially.
+const (
+	maxGlobBytes    = 4096
+	maxGlobPatterns = 1000
+)
+
+var errGlobSize = fmt.Errorf("the glob is too large: at most %d bytes and %d combinations of alternatives in braces are supported; use a simpler one, or several calls", maxGlobBytes, maxGlobPatterns)
+
 // expandBraces expands {a,b} alternatives, including nested ones, into
 // separate patterns.
-func expandBraces(p string) []string {
+func expandBraces(p string) ([]string, error) {
+	if len(p) > maxGlobBytes {
+		return nil, errGlobSize
+	}
 	open := strings.IndexByte(p, '{')
 	if open < 0 {
-		return []string{p}
+		return []string{p}, nil
 	}
 	depth := 0
 	var commas []int
@@ -155,17 +171,28 @@ func expandBraces(p string) []string {
 		}
 	}
 	if end < 0 {
-		return []string{p}
+		return []string{p}, nil
+	}
+	rests, err := expandBraces(p[end+1:])
+	if err != nil {
+		return nil, err
 	}
 	var out []string
 	prev := open + 1
 	for _, c := range append(commas, end) {
-		for _, rest := range expandBraces(p[end+1:]) {
-			for _, alt := range expandBraces(p[prev:c]) {
+		alts, err := expandBraces(p[prev:c])
+		if err != nil {
+			return nil, err
+		}
+		if len(out)+len(rests)*len(alts) > maxGlobPatterns {
+			return nil, errGlobSize
+		}
+		for _, rest := range rests {
+			for _, alt := range alts {
 				out = append(out, p[:open]+alt+rest)
 			}
 		}
 		prev = c + 1
 	}
-	return out
+	return out, nil
 }

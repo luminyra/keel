@@ -145,7 +145,9 @@ func NewGrep(call *keel.Call) (*Grep, error) {
 	g := &Grep{Path: a.Path, Regexp: re, args: a, details: GrepDetails{Mode: a.OutputMode},
 		entries: lines.Pager{Offset: a.Offset, Limit: a.HeadLimit}}
 	if a.Glob != "" {
-		g.globs = expandBraces(a.Glob)
+		if g.globs, err = expandBraces(a.Glob); err != nil {
+			return nil, err
+		}
 	}
 	return g, nil
 }

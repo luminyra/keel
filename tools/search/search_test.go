@@ -78,11 +78,34 @@ func TestExpandBraces(t *testing.T) {
 		"x{a,{b,c}}":  {"xa", "xb", "xc"},
 		"broken{a,b":  {"broken{a,b"},
 	} {
-		got := expandBraces(in)
+		got, err := expandBraces(in)
+		if err != nil {
+			t.Fatal(err)
+		}
 		slices.Sort(got)
 		slices.Sort(want)
 		if !slices.Equal(got, want) {
 			t.Errorf("%s: %v", in, got)
+		}
+	}
+}
+
+// Braces stand for a limited number of patterns, which are counted before they
+// are made.
+func TestExpandBracesLimit(t *testing.T) {
+	list := func(n int) string { return "{" + strings.Repeat("a,", n-1) + "a}" }
+	for in, ok := range map[string]bool{
+		list(1000): true, list(1001): false, list(25) + list(40): true, list(26) + list(40): false,
+		strings.Repeat("{a,b}", 40): false, strings.Repeat("{a,", 40) + "b" + strings.Repeat("}", 40): true,
+		strings.Repeat("{", 2000) + strings.Repeat("{a,b}", 10) + strings.Repeat("}", 2000): false,
+		strings.Repeat("a", 4096): true, strings.Repeat("a", 4097): false, strings.Repeat("{a}", 1000): true,
+	} {
+		g, err := NewGlob(call(t, map[string]any{"pattern": in}))
+		if (err == nil) != ok || ok && len(g.patterns) > maxGlobPatterns {
+			t.Errorf("Glob %.60q: %v", in, err)
+		}
+		if _, err := NewGrep(call(t, map[string]any{"pattern": "x", "glob": in})); (err == nil) != ok {
+			t.Errorf("Grep %.60q: %v", in, err)
 		}
 	}
 }
