@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-31
+
+Released as `v0.8.1`.
+
 ### Fixed
 
 - A panic during a run, such as in a model, hook, approver, store or subscriber, no longer ends the program. The run fails with an error, its stack goes to `Agent.Logger`, and the session stays usable: open tool calls get a result, queued input is kept and calls with side effects are not repeated.
