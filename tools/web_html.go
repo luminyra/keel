@@ -1,6 +1,8 @@
 package tools
 
 import (
+	"bytes"
+	"context"
 	"html"
 	"net/url"
 	"regexp"
@@ -70,16 +72,21 @@ type webList struct {
 
 // webRenderer turns HTML into Markdown-like text.
 type webRenderer struct {
-	b      strings.Builder
+	b      []byte
 	base   *url.URL
 	skip   []string // open skipped elements
 	pre    int
 	lists  []webList
-	links  []webLink
-	space  bool  // a space is due before the next text
-	cells  int   // cells written in the current table row
-	quotes []int // offsets in b where open blockquotes start
+	link   *webLink // the open link
+	space  bool     // a space is due before the next text
+	cells  int      // cells written in the current table row
+	quotes []int    // offsets in b where open blockquotes start
+	deeper int      // open blockquotes beyond webMaxDepth
 }
+
+// webMaxDepth is how many levels of lists and quotes show, as each adds to
+// all lines in it.
+const webMaxDepth = 16
 
 type webLink struct {
 	href  string
@@ -89,10 +96,13 @@ type webLink struct {
 // webHTMLToText converts an HTML document to readable text: headings as
 // #, links as [text](url) resolved against base, lists as - and 1.,
 // preformatted text in fences. Scripts, styles, navigation and forms are
-// left out.
-func webHTMLToText(doc string, base *url.URL) string {
+// left out. The time it takes grows with the size of the document alone.
+func webHTMLToText(ctx context.Context, doc string, base *url.URL) (string, error) {
 	r := &webRenderer{base: base}
-	for i := 0; i < len(doc); {
+	for i, n := 0, 0; i < len(doc); n++ {
+		if n%1024 == 0 && ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		lt := strings.IndexByte(doc[i:], '<')
 		if lt < 0 {
 			r.text(doc[i:])
@@ -132,7 +142,7 @@ func webHTMLToText(doc string, base *url.URL) string {
 		i = end + 1
 		if !t.end && webRaw[t.name] {
 			// Raw text runs to the matching end tag.
-			close := strings.Index(strings.ToLower(doc[i:]), "</"+t.name)
+			close := webEndTag(doc[i:], t.name)
 			raw := doc[i:]
 			if close >= 0 {
 				raw = doc[i : i+close]
@@ -148,8 +158,24 @@ func webHTMLToText(doc string, base *url.URL) string {
 		}
 		r.tag(t)
 	}
-	return webTidy(r.b.String())
+	return webTidy(string(r.b)), nil
 }
+
+// webEndTag returns the index of the first end tag of name in s, or -1.
+func webEndTag(s, name string) int {
+	for i := 0; ; i += 2 {
+		n := strings.Index(s[i:], "</")
+		if n < 0 {
+			return -1
+		}
+		i += n
+		if rest := s[i+2:]; len(rest) >= len(name) && strings.EqualFold(rest[:len(name)], name) {
+			return i
+		}
+	}
+}
+
+func (r *webRenderer) write(s string) { r.b = append(r.b, s...) }
 
 func webLetter(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
 
@@ -178,11 +204,11 @@ func (r *webRenderer) text(s string) {
 	}
 	s = html.UnescapeString(s)
 	if r.pre > 0 {
-		if strings.HasSuffix(r.b.String(), "```\n") {
+		if bytes.HasSuffix(r.b, []byte("```\n")) {
 			// A newline right after <pre> is not content.
 			s = strings.TrimPrefix(s, "\n")
 		}
-		r.b.WriteString(s)
+		r.write(s)
 		return
 	}
 	fields := strings.Fields(s)
@@ -199,7 +225,7 @@ func (r *webRenderer) text(s string) {
 		if i > 0 || r.space {
 			r.sep()
 		}
-		r.b.WriteString(f)
+		r.write(f)
 		r.space = false
 	}
 	last := s[len(s)-1]
@@ -208,26 +234,19 @@ func (r *webRenderer) text(s string) {
 
 // sep writes a space unless the output is at the start of a line.
 func (r *webRenderer) sep() {
-	str := r.b.String()
-	if n := len(str); n > 0 && str[n-1] != '\n' && str[n-1] != ' ' {
-		r.b.WriteByte(' ')
+	if n := len(r.b); n > 0 && r.b[n-1] != '\n' && r.b[n-1] != ' ' {
+		r.write(" ")
 	}
 }
 
 // line ends the current line, if any; blank also leaves an empty line.
 func (r *webRenderer) line(blank bool) {
-	str := r.b.String()
-	trimmed := strings.TrimRight(str, " ")
-	if len(trimmed) != len(str) {
-		r.b.Reset()
-		r.b.WriteString(trimmed)
-		str = trimmed
+	r.b = bytes.TrimRight(r.b, " ")
+	if len(r.b) > 0 && r.b[len(r.b)-1] != '\n' {
+		r.write("\n")
 	}
-	if str != "" && !strings.HasSuffix(str, "\n") {
-		r.b.WriteByte('\n')
-	}
-	if blank && str != "" && !strings.HasSuffix(r.b.String(), "\n\n") {
-		r.b.WriteByte('\n')
+	if blank && len(r.b) > 0 && !bytes.HasSuffix(r.b, []byte("\n\n")) {
+		r.write("\n")
 	}
 	r.space = false
 }
@@ -253,13 +272,13 @@ func (r *webRenderer) tag(t webTag) {
 		r.line(true)
 		if !t.end {
 			level, _ := strconv.Atoi(t.name[1:])
-			r.b.WriteString(strings.Repeat("#", level) + " ")
+			r.write(strings.Repeat("#", level) + " ")
 		}
 	case "br":
 		r.line(false)
 	case "hr":
 		r.line(true)
-		r.b.WriteString("---")
+		r.write("---")
 		r.line(true)
 	case "pre":
 		r.line(!t.end)
@@ -267,11 +286,11 @@ func (r *webRenderer) tag(t webTag) {
 			if r.pre > 0 {
 				r.pre--
 			}
-			r.b.WriteString("```")
+			r.write("```")
 			r.line(true)
 		} else {
 			r.pre++
-			r.b.WriteString("```\n")
+			r.write("```\n")
 		}
 	case "code", "kbd", "samp":
 		if r.pre == 0 {
@@ -279,7 +298,7 @@ func (r *webRenderer) tag(t webTag) {
 				r.sep()
 				r.space = false
 			}
-			r.b.WriteByte('`')
+			r.write("`")
 			if t.end {
 				r.space = false
 			}
@@ -296,31 +315,38 @@ func (r *webRenderer) tag(t webTag) {
 	case "li":
 		r.line(false)
 		if !t.end {
-			depth := max(len(r.lists), 1)
-			r.b.WriteString(strings.Repeat("  ", depth-1))
+			depth := min(max(len(r.lists), 1), webMaxDepth)
+			r.write(strings.Repeat("  ", depth-1))
 			if n := len(r.lists); n > 0 && r.lists[n-1].ordered {
 				r.lists[n-1].n++
-				r.b.WriteString(strconv.Itoa(r.lists[n-1].n) + ". ")
+				r.write(strconv.Itoa(r.lists[n-1].n) + ". ")
 			} else {
-				r.b.WriteString("- ")
+				r.write("- ")
 			}
 		}
 	case "blockquote":
 		r.line(true)
 		if !t.end {
-			r.quotes = append(r.quotes, r.b.Len())
+			if len(r.quotes) == webMaxDepth {
+				r.deeper++
+				return
+			}
+			r.quotes = append(r.quotes, len(r.b))
+			return
+		}
+		if r.deeper > 0 {
+			r.deeper--
 			return
 		}
 		if n := len(r.quotes); n > 0 {
 			start := r.quotes[n-1]
 			r.quotes = r.quotes[:n-1]
-			str := r.b.String()
-			lines := strings.Split(strings.TrimSpace(str[start:]), "\n")
+			lines := strings.Split(strings.TrimSpace(string(r.b[start:])), "\n")
 			for i, l := range lines {
 				lines[i] = strings.TrimRight("> "+l, " ")
 			}
-			r.b.Reset()
-			r.b.WriteString(str[:start] + strings.Join(lines, "\n"))
+			r.b = r.b[:start]
+			r.write(strings.Join(lines, "\n"))
 			r.line(true)
 		}
 	case "tr":
@@ -329,36 +355,36 @@ func (r *webRenderer) tag(t webTag) {
 	case "td", "th":
 		if !t.end {
 			if r.cells > 0 {
-				r.b.WriteString(" | ")
+				r.write(" | ")
 			}
 			r.cells++
 			r.space = false
 		}
 	case "a":
+		// Links do not nest: a start tag ends the one before.
+		if l := r.link; l != nil {
+			r.link = nil
+			// A line that ended may have dropped spaces before the start.
+			l.start = min(l.start, len(r.b))
+			text := string(bytes.TrimSpace(r.b[l.start:]))
+			if l.href != "" && text != "" && text != l.href {
+				r.b = r.b[:l.start]
+				r.write("[" + text + "](" + l.href + ")")
+			}
+		}
 		if !t.end {
 			if r.space {
 				r.sep()
 				r.space = false
 			}
-			r.links = append(r.links, webLink{href: r.href(t.attrs["href"]), start: r.b.Len()})
-			return
-		}
-		if n := len(r.links); n > 0 {
-			l := r.links[n-1]
-			r.links = r.links[:n-1]
-			str := r.b.String()
-			text := strings.TrimSpace(str[l.start:])
-			if l.href != "" && text != "" && text != l.href {
-				r.b.Reset()
-				r.b.WriteString(str[:l.start] + "[" + text + "](" + l.href + ")")
-			}
+			r.link = &webLink{href: r.href(t.attrs["href"]), start: len(r.b)}
 		}
 	case "img":
 		if alt := strings.TrimSpace(t.attrs["alt"]); alt != "" {
 			if r.space {
 				r.sep()
 			}
-			r.b.WriteString("[image: " + alt + "]")
+			r.write("[image: " + alt + "]")
 		}
 	default:
 		if webBlock[t.name] {

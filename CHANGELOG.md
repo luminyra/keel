@@ -19,6 +19,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Glob and Grep reject a glob of more than 4096 bytes, or whose braces stand for more than 1000 patterns, and matching one with many `**` no longer takes exponential time.
+- WebFetch converts HTML in time that grows with the size of the page alone, and stops when the run is aborted. It shows at most 16 levels of nested lists and quotes.
 - When the command asks for approval, it shows all arguments of the call in full, among them the patch of apply_patch and those of MCP tools, and the real paths of files behind symbolic links. Long arguments are shortened visibly, and `v` shows them whole.
 - The command prints control characters, and those that change the direction of text, as `\u001b` and the like instead of sending them to the terminal.
 - `/undo` and `Checkpoints.Restore` write files back where they were changed. If a symbolic link leads elsewhere by now, they fail and change nothing. `/undo` lists the files it restored and removed.

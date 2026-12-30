@@ -233,7 +233,9 @@ func (t *webTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error)
 	var text string
 	switch {
 	case media == "text/html" || media == "application/xhtml+xml":
-		text = webHTMLToText(string(body), resp.Request.URL)
+		if text, err = webHTMLToText(ctx, string(body), resp.Request.URL); err != nil {
+			return keel.Result{}, err
+		}
 	case strings.HasPrefix(media, "text/") || media == "application/json" || strings.HasSuffix(media, "+json") ||
 		media == "application/xml" || strings.HasSuffix(media, "+xml") || media == "application/javascript":
 		text = string(body)

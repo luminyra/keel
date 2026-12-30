@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luminyra/keel"
 )
@@ -36,9 +37,41 @@ func main() {
 <h2>End</h2>
 </body></html>`
 
+func webText(t *testing.T, doc string, base *url.URL) string {
+	t.Helper()
+	text, err := webHTMLToText(t.Context(), doc, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return text
+}
+
+// The time to convert a page grows with its size, whatever it repeats.
+func TestWebHTMLToTextLarge(t *testing.T) {
+	for _, part := range []string{
+		"<title></title>", "<script></script>", "<textarea>x</textarea>", "<li>", "<li>x", "<ul><li>x", "<ol>", "<a href=/x>y</a>", "<a href=/x>y ", "<a>",
+		"<blockquote>x</blockquote>", "<blockquote>x", "<h1>", "<td>", "<br> ", "<pre> x", "</", "<", "<!---->", "<svg>", "<p>x ", "&amp;",
+	} {
+		doc := strings.Repeat(part, 1<<20/len(part))
+		start := time.Now()
+		text := webText(t, doc, nil)
+		if d := time.Since(start); d > 10*time.Second {
+			t.Errorf("%q took %v", part, d)
+		}
+		if len(text) > 24*len(doc) {
+			t.Errorf("%q became %d times as long", part, len(text)/len(doc))
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := webHTMLToText(ctx, "<p>x", nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled: %v", err)
+	}
+}
+
 func TestWebHTMLToText(t *testing.T) {
 	base, _ := url.Parse("https://example.com/guide/")
-	got := webHTMLToText(webPage, base)
+	got := webText(t, webPage, base)
 	for _, want := range []string{
 		"# Main Title",
 		"Hello, world & friends.\nSecond line with [the docs](https://example.com/docs?a=1&b=2) and top.",
@@ -63,12 +96,22 @@ func TestWebHTMLToText(t *testing.T) {
 	}
 	// Broken markup does not panic and keeps the text.
 	for _, doc := range []string{"<p>unclosed <a href='x", "text <!-- open", "<!doctype", "<script>never closed", "<a href=javascript:x>js</a>", "<a href=':bad'>b</a>", "<pre>x</pre></pre>", "</ul></ol></blockquote><li>x"} {
-		_ = webHTMLToText(doc, nil)
+		_ = webText(t, doc, nil)
 	}
-	if got := webHTMLToText(`<a href="http://x">http://x</a>`, nil); got != "http://x" {
+	if got := webText(t, `<a href="http://x">http://x</a>`, nil); got != "http://x" {
 		t.Errorf("self link = %q", got)
 	}
-	if got := webHTMLToText(`<p>a<code>b</code></p>`, nil); got != "a`b`" {
+	for doc, want := range map[string]string{
+		"<TITLE>a</tITLe>b": "b", "<textarea>a</b></textarea>c": "a</b>c",
+		"<a href=http://x>a <a href=http://y>b</a> c</a>":       "[a](http://x) [b](http://y) c",
+		"<pre>x    <a href=http://y><br></a></pre>":             "```\nx\n```",
+		"<blockquote>a<blockquote>b</blockquote></blockquote>c": "> a\n>\n> > b\n\nc",
+	} {
+		if got := webText(t, doc, nil); got != want {
+			t.Errorf("%s = %q, want %q", doc, got, want)
+		}
+	}
+	if got := webText(t, `<p>a<code>b</code></p>`, nil); got != "a`b`" {
 		t.Errorf("code = %q", got)
 	}
 }
