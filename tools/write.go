@@ -107,7 +107,7 @@ func (t *writeTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 			return keel.Result{}, err
 		}
 	}
-	changes, err := t.o.Checkpoints.record(p, before, []byte(a.Content))
+	changes, err := t.o.Checkpoints.record(p, at, before, []byte(a.Content))
 	if err != nil {
 		return keel.Result{}, err
 	}

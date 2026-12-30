@@ -320,6 +320,12 @@ func (a *app) command(sess *keel.Session, line string) (next *keel.Session, quit
 		}
 		fmt.Fprintf(a.stdout, "· restored %d file(s), removed %d; session %s continues from before:\n  %s\n",
 			len(rep.Restored), len(rep.Removed), ns.ID(), prompt)
+		for _, p := range rep.Restored {
+			fmt.Fprintf(a.stdout, "  restored %s\n", p)
+		}
+		for _, p := range rep.Removed {
+			fmt.Fprintf(a.stdout, "  removed %s\n", p)
+		}
 		fmt.Fprintln(a.stdout, "· edits made by shell commands are not undone")
 		return ns, false
 	case "cost":

@@ -18,6 +18,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `/undo` and `Checkpoints.Restore` write files back where they were changed. If a symbolic link leads elsewhere by now, they fail and change nothing. `/undo` lists the files it restored and removed.
+- `tools.Changes`, and with it `/undo`, takes only changes that Write, Edit and apply_patch recorded, not what the results of other tools say.
 - In the Linux sandbox, commands can no longer create `.git` and `.keel` in a workspace that has none, as was already so on macOS: an empty directory stands in their place while commands run. Programs that use `sandbox.Command` call the new `sandbox.Release` afterwards to remove it.
 - Commands in the Linux sandbox have no capabilities when keel runs as root, so they cannot undo its mounts. On macOS, a `.git` or `.keel` that is a link protects what it leads to as well.
 - Command lines are read as bash reads them: continued lines, quotes with escapes, here-documents and redirections without a command. The parser is tested against a real bash.

@@ -147,7 +147,7 @@ func (t *editTool) Run(_ context.Context, call *keel.Call) (keel.Result, error) 
 	if hasBOM {
 		out = bom + out
 	}
-	changes, err := t.o.Checkpoints.record(p, raw, []byte(out))
+	changes, err := t.o.Checkpoints.record(p, at, raw, []byte(out))
 	if err != nil {
 		return keel.Result{}, err
 	}

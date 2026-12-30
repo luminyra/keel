@@ -1,12 +1,15 @@
 package tools
 
 import (
+	"encoding/json/v2"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/internal/fspath"
 	"github.com/luminyra/keel/keeltest"
 	"github.com/luminyra/loom"
 )
@@ -126,7 +129,86 @@ func TestCheckpointStoreErrors(t *testing.T) {
 	}
 	// Without a store nothing is recorded.
 	var none *Checkpoints
-	if ch, err := none.record("p", nil, []byte("x")); ch != nil || err != nil {
+	if ch, err := none.record("p", pin{}, nil, []byte("x")); ch != nil || err != nil {
 		t.Error("nil store recorded")
+	}
+}
+
+// Only the tools that change files say what they changed.
+func TestChangesOfOtherTools(t *testing.T) {
+	details := []byte(`{"changes":[{"path":"/work/a","before":"` + contentID([]byte("x")) + `"}]}`)
+	var entries []keel.Entry
+	for _, name := range []string{"mcp__docs__search", "Bash", "Task", "Write", "Edit", "apply_patch"} {
+		entries = append(entries, keel.Entry{Kind: keel.KindToolResult, Result: &keel.ToolResult{Name: name, Details: details}})
+	}
+	if got := Changes(entries[:3]); len(got) != 0 {
+		t.Errorf("other tools: %+v", got)
+	}
+	if got := Changes(entries); len(got) != 3 {
+		t.Errorf("own tools: %+v", got)
+	}
+}
+
+// A file is restored where it was changed, not where its path leads now.
+func TestRestoreThroughLinks(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	cp := NewCheckpoints(t.TempDir())
+	o := Options{Dir: dir, Checkpoints: cp}
+	write(t, dir, map[string]string{"d/gone": "old", "d/f": "one", "real/f": "one"})
+	if err := os.Symlink("real/f", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	change := func(tool keel.Tool, args string) []FileChange {
+		t.Helper()
+		c := &keel.Call{ID: args, Name: tool.Spec().Name, Args: []byte(args), Dir: dir}
+		res, err := tool.Run(t.Context(), c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		details, err := json.Marshal(res.Details)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Changes([]keel.Entry{{Kind: keel.KindToolResult, Result: &keel.ToolResult{Name: c.Name, Details: details}}})
+	}
+	deleted := change(ApplyPatch(o), `{"input":"*** Begin Patch\n*** Delete File: d/gone\n*** End Patch"}`)
+	edited := change(Edit(o), `{"file_path":"d/f","old_string":"one","new_string":"two"}`)
+	if err := os.Rename(filepath.Join(dir, "d"), filepath.Join(dir, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "d")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, outside, map[string]string{"f": "two"})
+	for _, force := range []bool{false, true} {
+		for _, ch := range [][]FileChange{deleted, edited, {{Path: deleted[0].Path, Before: deleted[0].Before}}} {
+			rep, err := cp.Restore(ch, force)
+			if err == nil || !strings.Contains(err.Error(), "symbolic link") || len(rep.Restored)+len(rep.Removed) != 0 {
+				t.Errorf("restore through a link: %+v %v", rep, err)
+			}
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "gone")); err == nil || readFile(t, filepath.Join(outside, "f")) != "two" {
+		t.Error("a file outside was changed")
+	}
+	// With the directory back in place, both work.
+	if err := os.Remove(filepath.Join(dir, "d")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(dir, "moved"), filepath.Join(dir, "d")); err != nil {
+		t.Fatal(err)
+	}
+	if rep, err := cp.Restore(append(deleted, edited...), false); err != nil || len(rep.Restored) != 2 || readFile(t, filepath.Join(dir, "d/gone")) != "old" || readFile(t, filepath.Join(dir, "d/f")) != "one" {
+		t.Errorf("restore: %+v %v", rep, err)
+	}
+	// A file that is a link stays one, and another target is not written.
+	linked := change(Edit(o), `{"file_path":"link","old_string":"one","new_string":"two"}`)
+	if rep, err := cp.Restore(linked, false); err != nil || len(rep.Restored) != 1 || readFile(t, filepath.Join(dir, "real/f")) != "one" || fspath.Canonical(filepath.Join(dir, "link")) != fspath.Canonical(filepath.Join(dir, "real/f")) {
+		t.Errorf("restore a link's file: %+v %v", rep, err)
+	}
+	again := change(Edit(o), `{"file_path":"link","old_string":"one","new_string":"two"}`)
+	again[0].Real = filepath.Join(outside, "f")
+	if _, err := cp.Restore(append(linked, again...), true); err == nil {
+		t.Error("restored a link that led to two files")
 	}
 }

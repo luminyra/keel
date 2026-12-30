@@ -508,7 +508,7 @@ func (t *patchTool) Run(_ context.Context, call *keel.Call) (keel.Result, error)
 		if string(f.before) == string(f.after) && (f.before == nil) == (f.after == nil) {
 			continue
 		}
-		ch, err := t.o.Checkpoints.record(p, f.before, f.after)
+		ch, err := t.o.Checkpoints.record(p, f.at, f.before, f.after)
 		if err != nil {
 			return keel.Result{}, err
 		}

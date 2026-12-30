@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/luminyra/keel"
 	"github.com/luminyra/keel/internal/fspath"
@@ -37,6 +38,10 @@ type FileChange struct {
 	Path   string `json:"path"`
 	Before string `json:"before,omitzero"`
 	After  string `json:"after,omitzero"`
+	// Real is where the file was when the tool changed it, without symbolic
+	// links. Link is where Path itself was, if that is a link to the file.
+	Real string `json:"real,omitzero"`
+	Link string `json:"link,omitzero"`
 }
 
 func contentID(b []byte) string {
@@ -76,13 +81,16 @@ func (c *Checkpoints) get(id string) ([]byte, error) {
 	return b, nil
 }
 
-// record stores the contents of a change; a nil slice is a file that does
+// record stores the contents of a change at the given place; a nil slice is a file that does
 // not exist. A nil store records nothing.
-func (c *Checkpoints) record(path string, before, after []byte) ([]FileChange, error) {
+func (c *Checkpoints) record(path string, at pin, before, after []byte) ([]FileChange, error) {
 	if c == nil {
 		return nil, nil
 	}
-	ch := FileChange{Path: path}
+	ch := FileChange{Path: path, Real: at.real}
+	if at.link != at.real {
+		ch.Link = at.link
+	}
 	var err error
 	if before != nil {
 		if ch.Before, err = c.put(before); err != nil {
@@ -97,11 +105,16 @@ func (c *Checkpoints) record(path string, before, after []byte) ([]FileChange, e
 	return []FileChange{ch}, nil
 }
 
-// Changes returns the file changes recorded in entries, oldest first.
+// changers are the tools that record changes. What other tools, such as those
+// of MCP servers, have in their details is their word alone.
+var changers = map[string]bool{"Write": true, "Edit": true, "apply_patch": true}
+
+// Changes returns the file changes that Write, Edit and apply_patch recorded
+// in entries, oldest first.
 func Changes(entries []keel.Entry) []FileChange {
 	var out []FileChange
 	for _, e := range entries {
-		if e.Kind != keel.KindToolResult || e.Result == nil || len(e.Result.Details) == 0 {
+		if e.Kind != keel.KindToolResult || e.Result == nil || !changers[e.Result.Name] || len(e.Result.Details) == 0 {
 			continue
 		}
 		var d struct {
@@ -129,34 +142,73 @@ type RestoreReport struct {
 // [Checkpoints.Rewind] when files changed after the tools changed them.
 var ErrConflict = errors.New("files changed since; restoring would overwrite those changes")
 
+// elsewhere is the error for a path that does not lead to where the tools
+// changed the file.
+func elsewhere(p string) error {
+	return fmt.Errorf("%s leads to another place than when it was changed, through a symbolic link; restore it by hand", p)
+}
+
+// unlinked is [locate] for a path on which there are no symbolic links but
+// those of the system in the root directory.
+func unlinked(p string) (pin, error) {
+	_, links := fspath.Resolve(p)
+	if slices.ContainsFunc(links, func(l string) bool { return filepath.Dir(l) != filepath.Dir(filepath.Dir(l)) }) {
+		return pin{}, elsewhere(p)
+	}
+	return locate(p), nil
+}
+
 // Restore undoes changes: every file gets the content it had before the
 // first of its changes. A file whose current content is not what the last
 // of its changes left was changed by something else: unless force is set,
 // Restore then writes nothing, lists those files in Conflicts and returns
 // [ErrConflict].
+//
+// The files are those at the Real places of the changes, wherever their paths
+// lead now. When a symbolic link has come in the way, Restore fails, also with
+// force, as it does for a change without Real whose path goes through links.
 func (c *Checkpoints) Restore(changes []FileChange, force bool) (RestoreReport, error) {
 	var rep RestoreReport
-	type span struct{ before, after string }
-	spans := map[string]*span{}
-	var order []string
+	type span struct {
+		FileChange
+		// place is what has the content now, or is to get it.
+		place string
+	}
+	var spans []*span
+	of := map[string]*span{} // by where the file's name is
 	for _, ch := range changes {
-		s, ok := spans[ch.Path]
-		if !ok {
-			s = &span{before: ch.Before}
-			spans[ch.Path] = s
-			order = append(order, ch.Path)
+		if ch.Real == "" {
+			at, err := unlinked(ch.Path)
+			if err != nil {
+				return rep, err
+			}
+			ch.Real, ch.Link = at.real, at.link
 		}
-		s.after = ch.After
+		if ch.Link == "" {
+			ch.Link = ch.Real
+		}
+		s, ok := of[ch.Link]
+		switch {
+		case !ok:
+			s = &span{FileChange: ch}
+			of[ch.Link] = s
+			spans = append(spans, s)
+		case s.Real != ch.Real:
+			return rep, elsewhere(ch.Path)
+		}
+		s.After, s.place = ch.After, ch.Real
+		if ch.After == "" {
+			s.place = ch.Link // of a link, the link was deleted
+		}
 	}
-	slices.Sort(order)
-	// The content is compared and replaced at the place the path led to
-	// first.
-	at := map[string]pin{}
-	for _, p := range order {
-		at[p] = locate(p)
-	}
-	current := func(p string) (string, error) {
-		b, err := contentOf(at[p].real)
+	slices.SortFunc(spans, func(a, b *span) int { return strings.Compare(a.Path, b.Path) })
+	// The content is compared and replaced where the tools changed it. The
+	// path may lead elsewhere by now.
+	current := func(s *span) (string, error) {
+		if _, links := fspath.Resolve(s.place); len(links) > 0 {
+			return "", elsewhere(s.Path)
+		}
+		b, err := contentOf(s.place)
 		switch {
 		case err == nil:
 			return contentID(b), nil
@@ -165,47 +217,47 @@ func (c *Checkpoints) Restore(changes []FileChange, force bool) (RestoreReport, 
 		}
 		return "", err
 	}
-	for _, p := range order {
-		now, err := current(p)
+	for _, s := range spans {
+		now, err := current(s)
 		if err != nil {
 			return rep, err
 		}
-		if s := spans[p]; now != s.before && now != s.after {
-			rep.Conflicts = append(rep.Conflicts, p)
+		if now != s.Before && now != s.After {
+			rep.Conflicts = append(rep.Conflicts, s.Path)
 		}
 	}
 	if len(rep.Conflicts) > 0 && !force {
 		return rep, ErrConflict
 	}
 	var errs []error
-	for _, p := range order {
-		s := spans[p]
-		now, err := current(p)
+	for _, s := range spans {
+		p := s.Path
+		now, err := current(s)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		if now == s.before {
+		if now == s.Before {
 			continue // already as it was
 		}
-		if s.before == "" {
-			if err := remove(at[p].link); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if s.Before == "" {
+			if err := remove(s.Link); err != nil && !errors.Is(err, os.ErrNotExist) {
 				errs = append(errs, err)
 				continue
 			}
 			rep.Removed = append(rep.Removed, p)
 			continue
 		}
-		b, err := c.get(s.before)
+		b, err := c.get(s.Before)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", p, err))
 			continue
 		}
 		mode := os.FileMode(0o644)
-		if info, err := os.Stat(at[p].real); err == nil {
+		if info, err := os.Stat(s.place); err == nil {
 			mode = info.Mode().Perm()
 		}
-		if _, err := writeAtomic(at[p].real, b, mode); err != nil {
+		if _, err := writeAtomic(s.place, b, mode); err != nil {
 			errs = append(errs, err)
 			continue
 		}
