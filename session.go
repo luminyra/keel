@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -173,7 +174,10 @@ func (s *Session) Subscribe(fn func(Event)) (cancel func()) {
 	}
 }
 
-func (s *Session) emit(e Event) {
+func (s *Session) emit(e Event) { s.deliver(e, func(send func()) { send() }) }
+
+// deliver passes the call of each subscriber to do.
+func (s *Session) deliver(e Event, do func(send func())) {
 	e.Session = s.id
 	s.mu.Lock()
 	subs := make([]func(Event), 0, len(s.subs))
@@ -182,7 +186,7 @@ func (s *Session) emit(e Event) {
 	}
 	s.mu.Unlock()
 	for _, f := range subs {
-		f(e)
+		do(func() { f(e) })
 	}
 }
 
@@ -289,7 +293,11 @@ func (s *Session) enqueue(ctx context.Context, msg *Message, followUp bool) (*Ru
 		return nil, err
 	}
 	s.mu.Lock()
-	s.queue = append(s.queue, queued{id: e.ID, msg: msg, followUp: followUp})
+	// A run that failed meanwhile may have rebuilt the queue from the log.
+	same := func(q queued) bool { return q.id == e.ID }
+	if !slices.ContainsFunc(s.queue, same) && slices.ContainsFunc(queueOf(s.entries), same) {
+		s.queue = append(s.queue, queued{id: e.ID, msg: msg, followUp: followUp})
+	}
 	r := s.run
 	s.mu.Unlock()
 	s.emit(Event{Type: EventInputQueued, Message: msg})
@@ -596,14 +604,20 @@ func (s *Session) loop(r *Run, input *Message) {
 	ctx := r.ctx
 	defer r.cancel()
 	rs := &runState{run: r, ctx: ctx}
-	out := s.drive(rs, input)
+	var out Outcome
+	if err := s.protect(r.ID, func() { out = s.drive(rs, input) }); err != nil {
+		out = failed(err)
+		_ = s.protect(r.ID, func() { s.abandon(rs) })
+	}
 	out.Turns, out.Usage, out.Cost = rs.turn, rs.usage, toll.Amount(r.cost.Load())
 	if out.Text == "" {
 		out.Text = rs.text
 	}
-	if err := s.commit(ctx, Entry{Kind: KindRun, Run: &RunMark{ID: r.ID, End: true, Outcome: &out}}); err != nil {
-		s.agent.logger().Error("keel: record run end", "session", s.id, "run", r.ID, "err", err)
-	}
+	_ = s.protect(r.ID, func() {
+		if err := s.commit(ctx, Entry{Kind: KindRun, Run: &RunMark{ID: r.ID, End: true, Outcome: &out}}); err != nil {
+			s.agent.logger().Error("keel: record run end", "session", s.id, "run", r.ID, "err", err)
+		}
+	})
 	s.mu.Lock()
 	r.outcome = out
 	s.run = nil
@@ -612,7 +626,9 @@ func (s *Session) loop(r *Run, input *Message) {
 		next, s.queue = s.queue, nil
 	}
 	s.mu.Unlock()
-	s.emit(Event{Type: EventRunCompleted, Run: r.ID, Outcome: &out, Usage: &out.Usage, Cost: out.Cost})
+	s.deliver(Event{Type: EventRunCompleted, Run: r.ID, Outcome: &out, Usage: &out.Usage, Cost: out.Cost}, func(send func()) {
+		_ = s.protect(r.ID, send) // one subscriber must not cost the others the end
+	})
 	close(r.done)
 	// Input queued after the last chance to take it in starts a new run.
 	if len(next) > 0 {
@@ -626,6 +642,54 @@ func (s *Session) loop(r *Run, input *Message) {
 			s.queue = append(s.queue, next...)
 			s.mu.Unlock()
 		}
+	}
+}
+
+// protect calls fn and turns a panic, such as one of a model, hook, store or
+// subscriber, into an error. A run has a goroutine of its own, where a panic
+// would end the program and with it all other sessions.
+func (s *Session) protect(run string, fn func()) (err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = fmt.Errorf("keel: the run panicked: %v", v)
+			s.agent.logger().Error("keel: run panicked", "session", s.id, "run", run, "panic", fmt.Sprint(v), "stack", string(debug.Stack()))
+		}
+	}()
+	fn()
+	return nil
+}
+
+// abandon settles what a panic left open, so that the next run neither
+// repeats a call nor meets the same panic at once.
+func (s *Session) abandon(rs *runState) {
+	s.mu.Lock()
+	s.queue = queueOf(s.entries) // some may have been taken but not stored
+	calls, _ := s.unfinishedLocked()
+	pending := s.pendingLocked()
+	started := map[string]bool{}
+	for _, e := range s.entries {
+		if e.Kind == KindToolStart && e.Tool != nil {
+			started[e.Tool.CallID] = true
+		}
+	}
+	s.mu.Unlock()
+	const reason = "The run failed before this call finished."
+	var entries []Entry
+	for _, a := range pending {
+		entries = append(entries, Entry{Kind: KindDecision, Decision: &Decision{ID: a.ID, Reason: reason}})
+	}
+	for _, tc := range calls {
+		res := errResult(tc, reason)
+		if started[tc.ID] {
+			res = unknownResult(tc)
+		}
+		entries = append(entries, Entry{Kind: KindToolResult, Result: res})
+	}
+	if len(entries) == 0 {
+		return
+	}
+	if err := s.commit(rs.ctx, entries...); err != nil {
+		s.agent.logger().Error("keel: settle a failed run", "session", s.id, "run", rs.run.ID, "err", err)
 	}
 }
 
@@ -865,8 +929,7 @@ func (s *Session) execute(rs *runState, last *Message, calls []loom.ToolCall) (S
 		call.rules, call.readOnly = s.agent.Policy.Rules, p.spec.ReadOnly
 		if started[tc.ID] {
 			if !p.spec.ReadOnly && !p.spec.Idempotent {
-				p.result = errResult(tc, "This call was interrupted and its outcome is unknown. Check its effects before retrying it.")
-				p.result.Unknown = true
+				p.result = unknownResult(tc)
 				continue
 			}
 			p.rerun = true
@@ -956,6 +1019,14 @@ func (s *Session) settle(rs *runState) error {
 
 func errResult(tc loom.ToolCall, text string) *ToolResult {
 	return &ToolResult{CallID: tc.ID, Name: tc.Name, Content: []loom.Part{loom.Text(text)}, IsError: true}
+}
+
+// unknownResult is for a call with side effects that started and has no
+// result.
+func unknownResult(tc loom.ToolCall) *ToolResult {
+	r := errResult(tc, "This call was interrupted and its outcome is unknown. Check its effects before retrying it.")
+	r.Unknown = true
+	return r
 }
 
 func denial(reason string) string {
@@ -1080,20 +1151,10 @@ func (s *Session) runBatch(rs *runState, batch []*prepared) error {
 			}
 		}
 		group := batch[i:j]
-		results := make([]ToolResult, len(group))
-		var wg sync.WaitGroup
-		for k, g := range group {
-			if !g.spec.ReadOnly && !g.rerun {
-				if err := s.commit(rs.ctx, Entry{Kind: KindToolStart, Tool: &ToolMark{CallID: g.call.ID, Name: g.call.Name}}); err != nil {
-					return err
-				}
-			}
-			s.emit(Event{Type: EventToolStarted, Run: rs.run.ID, Call: &CallInfo{ID: g.call.ID, Name: g.call.Name, Args: g.call.Args}})
-			wg.Go(func() {
-				results[k] = s.invoke(rs.ctx, g)
-			})
+		results, err := s.runGroup(rs, group)
+		if err != nil {
+			return err
 		}
-		wg.Wait()
 		for k, g := range group {
 			if err := s.finish(rs, g, results[k]); err != nil {
 				return err
@@ -1102,6 +1163,32 @@ func (s *Session) runBatch(rs *runState, batch []*prepared) error {
 		i = j
 	}
 	return nil
+}
+
+// runGroup runs calls in parallel. None outlives it, even if it fails.
+func (s *Session) runGroup(rs *runState, group []*prepared) ([]ToolResult, error) {
+	results := make([]ToolResult, len(group))
+	var wg sync.WaitGroup
+	started := false
+	defer func() {
+		if !started {
+			rs.run.cancel()
+		}
+		wg.Wait()
+	}()
+	for k, g := range group {
+		if !g.spec.ReadOnly && !g.rerun {
+			if err := s.commit(rs.ctx, Entry{Kind: KindToolStart, Tool: &ToolMark{CallID: g.call.ID, Name: g.call.Name}}); err != nil {
+				return nil, err
+			}
+		}
+		s.emit(Event{Type: EventToolStarted, Run: rs.run.ID, Call: &CallInfo{ID: g.call.ID, Name: g.call.Name, Args: g.call.Args}})
+		wg.Go(func() {
+			results[k] = s.invoke(rs.ctx, g)
+		})
+	}
+	started = true
+	return results, nil
 }
 
 // invoke runs one tool call, turning errors and panics into error results.

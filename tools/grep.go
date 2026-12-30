@@ -127,6 +127,6 @@ func readText(f *os.File) ([]byte, bool) {
 	if err != nil || !info.Mode().IsRegular() || info.Size() > search.MaxFileBytes {
 		return nil, false
 	}
-	data, err := readAll(f, info)
+	data, err := readUpTo(f, info, search.MaxFileBytes)
 	return data, err == nil
 }

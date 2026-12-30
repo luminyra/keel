@@ -87,8 +87,8 @@ func entrySize(e Entry) int {
 
 func (s *Session) autoCompact(ctx context.Context, rs *runState) error {
 	cfg := s.agent.Compaction
+	window := s.Model().Info().Window // not under mu: a model may panic
 	s.mu.Lock()
-	window := s.model.Info().Window
 	tokens := estimate(s.entries)
 	s.mu.Unlock()
 	if cfg.Disabled || window == 0 || tokens < int64(window-cfg.reserve()) {

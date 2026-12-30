@@ -109,8 +109,18 @@ func contentOf(path string) ([]byte, error) {
 	return readAll(f, info)
 }
 
+// readUpTo is readAll for a file that may grow while it is read. It fails for
+// one of more than limit bytes.
+func readUpTo(f *os.File, info os.FileInfo, limit int64) ([]byte, error) {
+	b, err := readAll(io.LimitReader(f, limit+1), info)
+	if err == nil && int64(len(b)) > limit {
+		return nil, fmt.Errorf("the file has more than %d bytes", limit)
+	}
+	return b, err
+}
+
 // readAll returns the content of the open file f.
-func readAll(f *os.File, info os.FileInfo) ([]byte, error) {
+func readAll(f io.Reader, info os.FileInfo) ([]byte, error) {
 	b := make([]byte, 0, info.Size()+1)
 	for {
 		n, err := f.Read(b[len(b):cap(b)])

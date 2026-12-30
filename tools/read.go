@@ -158,18 +158,17 @@ func (t *readTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 		if ctx.Err() != nil {
 			return keel.Result{}, ctx.Err()
 		}
-		line, err := r.ReadString('\n')
-		if len(line) == 0 && err != nil {
-			if err != io.EOF {
-				return keel.Result{}, err
-			}
+		line, err := readLine(ctx, r, maxLineBytes+len("\uFEFF")+1)
+		if err == io.EOF {
 			break
+		}
+		if err != nil {
+			return keel.Result{}, err
 		}
 		total++
 		if total < start || shown >= limit {
 			continue
 		}
-		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
 		if total == 1 {
 			line = strings.TrimPrefix(line, "\uFEFF")
 		}
@@ -183,9 +182,6 @@ func (t *readTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 		end = total
 		if len(line) > maxLineBytes {
 			full = false
-		}
-		if err == io.EOF {
-			break
 		}
 	}
 	details := ReadDetails{Path: p, Total: total}
@@ -207,11 +203,51 @@ func (t *readTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error
 	return keel.Result{Content: []loom.Part{loom.Text(out.String())}, Details: details}, nil
 }
 
+// readLine returns the next line without its end, cut to at most keep bytes. A
+// longer line is read to its end but not held. It returns io.EOF after the
+// last line.
+func readLine(ctx context.Context, r *bufio.Reader, keep int) (string, error) {
+	var head []byte
+	size, returned := 0, false // of the line so far, and whether it ends in \r
+	for {
+		part, err := r.ReadSlice('\n')
+		if len(part) > 0 {
+			ended := err == nil
+			if ended {
+				part = part[:len(part)-1]
+			}
+			head = append(head, part[:min(len(part), max(keep-len(head), 0))]...)
+			size += len(part)
+			if len(part) > 0 {
+				returned = part[len(part)-1] == '\r'
+			}
+			if ended {
+				break
+			}
+		} else if err == io.EOF && size == 0 {
+			return "", io.EOF
+		}
+		if err == io.EOF {
+			break // the last line has no end
+		}
+		if err != bufio.ErrBufferFull {
+			return "", err
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+	}
+	if returned {
+		size--
+	}
+	return string(head[:min(len(head), size)]), nil
+}
+
 func (t *readTool) image(call *keel.Call, p string, f *os.File, info os.FileInfo, mime string) (keel.Result, error) {
 	if info.Size() > maxImageBytes {
 		return keel.Result{}, fmt.Errorf("the image %s is %d bytes, more than the %d bytes Read returns", p, info.Size(), maxImageBytes)
 	}
-	data, err := readAll(f, info)
+	data, err := readUpTo(f, info, maxImageBytes)
 	if err != nil {
 		return keel.Result{}, err
 	}

@@ -111,7 +111,7 @@ type Grep struct {
 
 	args    grepArgs
 	globs   []string
-	entries []string
+	entries lines.Pager
 	details GrepDetails
 }
 
@@ -142,7 +142,8 @@ func NewGrep(call *keel.Call) (*Grep, error) {
 	if a.Context > 0 {
 		a.Before, a.After = max(a.Before, a.Context), max(a.After, a.Context)
 	}
-	g := &Grep{Path: a.Path, Regexp: re, args: a, details: GrepDetails{Mode: a.OutputMode}}
+	g := &Grep{Path: a.Path, Regexp: re, args: a, details: GrepDetails{Mode: a.OutputMode},
+		entries: lines.Pager{Offset: a.Offset, Limit: a.HeadLimit}}
 	if a.Glob != "" {
 		g.globs = expandBraces(a.Glob)
 	}
@@ -167,11 +168,11 @@ func (g *Grep) Add(name string, content []byte) {
 	g.details.Matches += n
 	switch g.args.OutputMode {
 	case "files_with_matches":
-		g.entries = append(g.entries, name)
+		g.entries.Add(func() string { return name })
 	case "count":
-		g.entries = append(g.entries, fmt.Sprintf("%s:%d", name, n))
+		g.entries.Add(func() string { return fmt.Sprintf("%s:%d", name, n) })
 	default:
-		g.entries = append(g.entries, contentLines(name, content, hits, g.args.Before, g.args.After, g.args.LineNums == nil || *g.args.LineNums)...)
+		contentLines(&g.entries, name, content, hits, g.args.Before, g.args.After, g.args.LineNums == nil || *g.args.LineNums)
 	}
 }
 
@@ -179,7 +180,7 @@ func (g *Grep) Add(name string, content []byte) {
 // files that were left out.
 func (g *Grep) Result(note string) keel.Result {
 	d := g.details
-	if len(g.entries) == 0 {
+	if g.entries.Len() == 0 {
 		return keel.Result{Content: keel.Text("No matches found." + note).Content, Details: d}
 	}
 	var head string
@@ -189,7 +190,7 @@ func (g *Grep) Result(note string) keel.Result {
 	case "count":
 		head = fmt.Sprintf("Found %d matches in %d files\n", d.Matches, d.Files)
 	}
-	return keel.Result{Content: keel.Text(head + lines.Page(g.entries, g.args.Offset, g.args.HeadLimit) + note).Content, Details: d}
+	return keel.Result{Content: keel.Text(head + g.entries.Text() + note).Content, Details: d}
 }
 
 // fileWanted applies the glob and type filters to a relative path.
@@ -213,64 +214,78 @@ func fileWanted(rel string, globs, types []string) bool {
 	return len(types) == 0 || match(types)
 }
 
-// matchLines returns the 0-based indexes of the lines that hold a match, in
-// order, and the number of matches.
-func matchLines(re *regexp.Regexp, data []byte, multiline bool) (map[int]bool, int) {
-	lines := map[int]bool{}
+// lineSet is a set of 0-based line indexes, a bit each: a file may consist of
+// millions of lines that all match.
+type lineSet []uint64
+
+func (s lineSet) add(i int)      { s[i/64] |= 1 << (i % 64) }
+func (s lineSet) has(i int) bool { return i/64 < len(s) && s[i/64]&(1<<(i%64)) != 0 }
+
+// matchLines returns the lines that hold a match and the number of matches.
+func matchLines(re *regexp.Regexp, data []byte, multiline bool) (lineSet, int) {
+	found := make(lineSet, bytes.Count(data, []byte{'\n'})/64+1)
 	if multiline {
 		locs := re.FindAllIndex(data, -1)
+		line, at := 0, 0 // the line that the byte at is in
+		next := 0        // the first line that is not in found yet
 		for _, l := range locs {
-			first := bytes.Count(data[:l[0]], []byte{'\n'})
-			last := first + bytes.Count(data[l[0]:max(l[1]-1, l[0])], []byte{'\n'})
-			for i := first; i <= last; i++ {
-				lines[i] = true
+			line += bytes.Count(data[at:l[0]], []byte{'\n'})
+			at = l[0]
+			last := line + bytes.Count(data[l[0]:max(l[1]-1, l[0])], []byte{'\n'})
+			for next = max(next, line); next <= last; next++ {
+				found.add(next)
 			}
 		}
-		return lines, len(locs)
+		return found, len(locs)
 	}
-	n := 0
-	for i, line := range bytes.Split(data, []byte{'\n'}) {
+	n, i := 0, 0
+	for line := range bytes.SplitSeq(data, []byte{'\n'}) {
 		if re.Match(bytes.TrimSuffix(line, []byte{'\r'})) {
-			lines[i] = true
+			found.add(i)
 			n++
 		}
+		i++
 	}
-	return lines, n
+	return found, n
 }
 
 // contentLines renders matching lines with context, grep style: "path:N:"
 // for matches, "path-N-" for context, "--" between groups.
-func contentLines(abs string, data []byte, hits map[int]bool, before, after int, numbers bool) []string {
-	all := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
-	show := make([]bool, len(all))
-	for i := range all {
-		if !hits[i] {
-			continue
-		}
-		for k := max(i-before, 0); k <= min(i+after, len(all)-1); k++ {
-			show[k] = true
+func contentLines(out *lines.Pager, abs string, data []byte, hits lineSet, before, after int, numbers bool) {
+	data = bytes.TrimSuffix(data, []byte{'\n'})
+	count := bytes.Count(data, []byte{'\n'}) + 1
+	before, after = min(before, count), min(after, count)
+	show := make(lineSet, count/64+1)
+	next := 0 // the first line that is not in show yet
+	for i := range count {
+		if hits.has(i) {
+			for next = max(next, i-before); next <= min(i+after, count-1); next++ {
+				show.add(next)
+			}
 		}
 	}
-	var out []string
-	last := -2
-	for i, l := range all {
-		if !show[i] {
+	last, i := -2, -1
+	for l := range bytes.SplitSeq(data, []byte{'\n'}) {
+		i++
+		if !show.has(i) {
 			continue
 		}
 		if last >= 0 && i > last+1 && (before > 0 || after > 0) {
-			out = append(out, "--")
+			out.Add(func() string { return "--" })
 		}
 		last = i
-		sep := "-"
-		if hits[i] {
-			sep = ":"
-		}
-		text := lines.Cut(strings.TrimSuffix(l, "\r"), maxLineBytes)
-		if numbers {
-			out = append(out, fmt.Sprintf("%s%s%d%s%s", abs, sep, i+1, sep, text))
-		} else {
-			out = append(out, abs+sep+text)
-		}
+		out.Add(func() string {
+			sep := "-"
+			if hits.has(i) {
+				sep = ":"
+			}
+			// Cut needs one byte more than it keeps to see that there is more.
+			l = bytes.TrimSuffix(l, []byte{'\r'})
+			text := lines.Cut(string(l[:min(len(l), maxLineBytes+1)]), maxLineBytes)
+			if numbers {
+				return fmt.Sprintf("%s%s%d%s%s", abs, sep, i+1, sep, text)
+			}
+			return abs + sep + text
+		})
 	}
-	return out
 }

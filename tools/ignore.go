@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
@@ -9,6 +10,9 @@ import (
 	"github.com/luminyra/keel/internal/fspath"
 	"github.com/luminyra/keel/tools/search"
 )
+
+// maxIgnoreBytes is how much of a .gitignore file counts.
+const maxIgnoreBytes = 1 << 20
 
 // ignorer applies the .gitignore files of a tree on this machine.
 type ignorer struct {
@@ -61,8 +65,11 @@ func (ig *ignorer) load(dir string) {
 		return
 	}
 	defer f.Close()
-	// What was read before an error counts.
-	b, _ := io.ReadAll(f)
+	// What was read before an error counts, but not half a pattern.
+	b, _ := io.ReadAll(io.LimitReader(f, maxIgnoreBytes+1))
+	if len(b) > maxIgnoreBytes {
+		b = b[:bytes.LastIndexByte(b[:maxIgnoreBytes], '\n')+1]
+	}
 	ig.rules.Add(filepath.ToSlash(dir), string(b))
 }
 

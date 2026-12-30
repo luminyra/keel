@@ -40,7 +40,8 @@ type Glob struct {
 	Path string
 
 	patterns []string
-	hits     []hit
+	hits     []hit // the latest ones; fewer than twice maxGlobResults
+	total    int
 }
 
 type hit struct {
@@ -91,18 +92,30 @@ func (g *Glob) Literals() []string {
 
 // Add adds a file to the result. The zero time is for one whose time of
 // modification is not known.
-func (g *Glob) Add(path string, modified time.Time) { g.hits = append(g.hits, hit{path, modified}) }
+func (g *Glob) Add(path string, modified time.Time) {
+	g.total++
+	g.hits = append(g.hits, hit{path, modified})
+	if len(g.hits) == 2*maxGlobResults {
+		g.sort()
+		g.hits = g.hits[:maxGlobResults]
+	}
+}
 
-// Result returns what the model sees, the latest files first, with a note at
-// its end, such as on files that were left out.
-func (g *Glob) Result(note string) keel.Result {
+// sort puts the latest files first.
+func (g *Glob) sort() {
 	slices.SortStableFunc(g.hits, func(x, y hit) int {
 		if c := y.mod.Compare(x.mod); c != 0 {
 			return c
 		}
 		return strings.Compare(x.path, y.path)
 	})
-	d := GlobDetails{Total: len(g.hits), Truncated: len(g.hits) > maxGlobResults}
+}
+
+// Result returns what the model sees, the latest files first, with a note at
+// its end, such as on files that were left out.
+func (g *Glob) Result(note string) keel.Result {
+	g.sort()
+	d := GlobDetails{Total: g.total, Truncated: g.total > maxGlobResults}
 	for _, h := range g.hits[:min(len(g.hits), maxGlobResults)] {
 		d.Files = append(d.Files, h.path)
 	}

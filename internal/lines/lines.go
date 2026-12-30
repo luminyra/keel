@@ -23,36 +23,47 @@ func Cut(s string, n int) string {
 	return s[:cut] + "… [line truncated]"
 }
 
-// head joins lines into text of at most maxBytes, never cutting a
-// line. It returns the text and how many lines it holds.
-func head(lines []string, maxBytes int) (string, int) {
-	var b strings.Builder
-	for i, l := range lines {
-		if b.Len()+len(l)+1 > maxBytes && i > 0 {
-			return b.String(), i
-		}
-		b.WriteString(l)
-		b.WriteByte('\n')
-	}
-	return b.String(), len(lines)
+// Pager applies offset and limit to entries and caps their text at MaxBytes.
+// It keeps only the text it will show, however many entries there are.
+type Pager struct {
+	// Offset is how many entries to skip, and Limit how many to show at
+	// most. Zero is no limit.
+	Offset, Limit int
+
+	total, shown int
+	full         bool
+	text         strings.Builder
 }
 
-// Page applies offset and limit to entries and caps their text,
-// returning the text and a note about what was left out, if anything.
-func Page(entries []string, offset, limit int) string {
-	total := len(entries)
-	if offset > total {
-		offset = total
+// Add adds an entry. It calls entry only for one that may be shown.
+func (p *Pager) Add(entry func() string) {
+	p.total++
+	if p.full || p.total <= p.Offset {
+		return
 	}
-	entries = entries[offset:]
-	limited := false
-	if limit > 0 && len(entries) > limit {
-		entries, limited = entries[:limit], true
+	if p.Limit > 0 && p.shown == p.Limit {
+		p.full = true
+		return
 	}
-	text, n := head(entries, MaxBytes)
-	shown := offset + n
-	if n < len(entries) || limited {
-		text += fmt.Sprintf("\n[Showing results %d-%d of %d. Use offset=%d to see more.]\n", offset+1, shown, total, shown)
+	e := entry()
+	if p.shown > 0 && p.text.Len()+len(e)+1 > MaxBytes {
+		p.full = true
+		return
+	}
+	p.text.WriteString(e)
+	p.text.WriteByte('\n')
+	p.shown++
+}
+
+// Len returns how many entries were added.
+func (p *Pager) Len() int { return p.total }
+
+// Text returns the entries to show and a note about what was left out after
+// them, if anything.
+func (p *Pager) Text() string {
+	text := p.text.String()
+	if p.full {
+		text += fmt.Sprintf("\n[Showing results %d-%d of %d. Use offset=%d to see more.]\n", p.Offset+1, p.Offset+p.shown, p.total, p.Offset+p.shown)
 	}
 	return text
 }

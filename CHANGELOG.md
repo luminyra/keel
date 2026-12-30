@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A panic during a run, such as in a model, hook, approver, store or subscriber, no longer ends the program. The run fails with an error, its stack goes to `Agent.Logger`, and the session stays usable: open tool calls get a result, queued input is kept and calls with side effects are not repeated.
+- Read holds only the part of a line that it shows, so a file that is one huge line no longer exhausts memory. Its output is unchanged.
+- Grep and Glob hold only the results that they show, however many there are, and Grep and image reads stop at the size limit if a file grows meanwhile. Only the first 1 MiB of a `.gitignore` file counts.
+
 ## [0.8.0] - 2026-12-29
 
 Released as `v0.8.0`.
