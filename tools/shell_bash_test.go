@@ -1,0 +1,181 @@
+package tools
+
+import (
+	"context"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/luminyra/keel/internal/shell"
+)
+
+// shPieces are what random command lines are made of. The program "mark"
+// tells that it ran.
+var shPieces = []string{
+	"mark", "mark", "mark", "ls", "echo", "echo a", "cat", "true", "comm", "and", "test -v", "x=", "x", "a[", "]", "1",
+	" ", " ", " ", " ", " ", "\n", "\n", "\\\n", "\t", "\r", "'", "'", "\"", "\"", "\\", "`", "$", "$x", "$$",
+	"$(", "$(", "$((", ")", ")", "))", "(", "((", "${", "${x:-", "}", "{", "{ ", "$[", "$'", "$\"", "<(", "-eq", ",", "..",
+	";", ";", "&&", "||", "|", "&", "#", " # ", "!", ">", ">>", ">&", "&>", "<", "<>", "<<<", "2", "1", "f", "/dev/null",
+	"<<E\n", "<<'E'\n", "<<-E\n", "<<E", "<<\\E", "\nE\n", "\nE", "E", "=", "[ ", "[[ ", " ]]", "if ", "then ", "fi", "do ", "done",
+	"while ", "case x in ", "esac", "for x in a; do ", "function ", "f()", "time ", "coproc ", "exit",
+}
+
+// shLine returns a random line.
+func shLine(r *rand.Rand) string {
+	var b strings.Builder
+	for range 2 + r.IntN(14) {
+		b.WriteString(shPieces[r.IntN(len(shPieces))])
+	}
+	return b.String()
+}
+
+// shProbe runs a line in an empty directory. It reports whether mark ran,
+// and what the line left in the directory.
+type shProbe struct {
+	bash, dir, log string
+	env            []string
+}
+
+func newShProbe(t testing.TB) *shProbe {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash is not installed")
+	}
+	root := t.TempDir()
+	p := &shProbe{bash: bash, dir: filepath.Join(root, "work"), log: filepath.Join(root, "log")}
+	bin := filepath.Join(root, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "mark"), []byte("#!"+bash+"\necho x >> '"+p.log+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"ls", "cat", "comm"} {
+		if from, err := exec.LookPath(name); err == nil {
+			if err := os.Symlink(from, filepath.Join(bin, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	p.env = []string{"PATH=" + bin, "HOME=" + p.dir, "LC_ALL=C"}
+	// The probe itself must notice both.
+	if marked, left := p.run(t, "mark; echo a > f"); !marked || !slices.Equal(left, []string{"f"}) {
+		t.Fatalf("the probe saw mark: %v, left %q", marked, left)
+	}
+	return p
+}
+
+func (p *shProbe) run(t testing.TB, line string) (marked bool, left []string) {
+	if err := os.RemoveAll(p.dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(p.dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(p.log)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, p.bash, "-c", line)
+	cmd.Dir, cmd.Env, cmd.WaitDelay = p.dir, p.env, time.Second
+	bashGroup(cmd)
+	cmd.Cancel = func() error { return bashKill(cmd) }
+	_, _ = cmd.CombinedOutput() // which waits for what runs in the background
+	entries, err := os.ReadDir(p.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		left = append(left, e.Name())
+	}
+	_, err = os.Stat(p.log)
+	return err == nil, left
+}
+
+// check compares what keel says about a line with what bash does.
+func (p *shProbe) check(t testing.TB, line string) (safe, clear bool) {
+	l, err := shell.Parse(line)
+	if err != nil {
+		return false, false // the call fails and nothing runs
+	}
+	safe, clear = shSafe(l), !l.Unclear
+	listed := slices.ContainsFunc(l.Commands, func(c shell.Command) bool {
+		return len(c.Words) > 0 && c.Words[0] == "mark"
+	})
+	if !safe && (!clear || listed) {
+		return safe, clear // nothing is claimed
+	}
+	marked, left := p.run(t, line)
+	if safe && (marked || len(left) > 0) {
+		t.Errorf("%q counts as read-only, but ran mark: %v, left %q", line, marked, left)
+	}
+	// A first word that the shell expands is not a name, and test runs what
+	// its arguments say, as sh -c does.
+	if clear && marked && !listed && !slices.ContainsFunc(l.Commands, func(c shell.Command) bool {
+		return len(c.Words) > 0 && (c.Dynamic[0] || c.Words[0] == "test" || c.Words[0] == "[")
+	}) {
+		t.Errorf("%q runs mark, which is not among its commands: %+v", line, l.Commands)
+	}
+	return safe, clear
+}
+
+// The lines of the read-only shortcut and the commands listed for rules are
+// compared with a real bash.
+func TestShellAgainstBash(t *testing.T) {
+	p := newShProbe(t)
+	for _, line := range []string{
+		"comm\\\nand mark", "ls\\\n;mark", "ls &\\\n& mark", "$\\\n(mark)", "\"$\\\n(mark)\"", "cat <\\\n<E\n$(mark)\nE",
+		"cat <<E\n$(mark)\nE", "cat <<E\n`mark`\nE", "cat <<'E'\n$(mark)\nE", "cat <<\\E\n$(mark)\nE", "cat <<'E'\nx\nE\nmark",
+		"cat <<E\\\nF\nE\nmark\nEF", "cat <<E\nx\\\nE\nmark\nE", "cat <<E \"\n\"\nE\nmark", "cat <<-E\n\tx\n\tE\nmark", "cat <<E $(echo\n) \nmark\nE\n",
+		`echo $'\'' ; mark ; echo \'`, `echo $'\\' ; mark`, `echo "$'" ; mark ; echo "'"`, `echo $$'\' ; mark`,
+		`echo "$$(" ; mark ; echo ")"`, `echo "$$(mark)"`, "echo ${x='a[$(mark)]'} $((x))", "echo $[a['$(mark)']]",
+		"echo $((mark) )", "echo $((mark))", "((a['$(mark)'])); ls", "test -v 'a[$(mark)]'", `\[ -v 'a[$(mark)]' ]`,
+		"[[ a -eq 'b[$(mark)]' ]]", "[[ a =~ # ]] ; mark", "wait -n -p 'a[$(mark)]'", `echo "${x:-"'"$(mark)"'"}"`,
+		"echo a\r#b; mark", "echo a\v#b; mark", "echo a # b\rmark", "echo {a,`mark`}", "{ls,mark}", "{mark,x}", "echo `ls # '`; mark; echo \\'",
+		"> f", "ls; > f", "(echo a) > f", "{ echo a; } > f", "if true; then echo a; fi > f", "echo $(> f)", "echo a >&1f", "echo a >&f",
+		"echo a &> f", "echo a {x}> f", "cat <> f", "echo $(ls # )\nmark\n)", "echo $(ls # '\nmark\n# '\n)", "echo \"$(case x in x) mark;; esac)\"",
+		"case x in x) mark;; esac", "function f { mark; }; f", "f() { mark; }; f", "coproc mark; wait", "time -p mark", "! mark",
+		"i\\\nf mark; then ls; fi", "if mark; then ls; fi", "for x in a; do mark; done", "x=(`mark`)", "x=1 mark", "LANG=C mark",
+		`"ma"rk`, `m\ark`, "echo `echo \\`mark\\``", "echo \"`echo \"$(mark)\"`\"", "echo <(mark)", "true | mark", "true & mark",
+		"echo $(cat <<'E'\n) ; mark ; echo '\nE\n)", "echo $(cat <<E\n$(mark)\nE\n)", "cat <<< $(mark)", "exit; mark",
+	} {
+		p.check(t, line)
+	}
+	n := 3000
+	if testing.Short() {
+		n = 300
+	}
+	r := rand.New(rand.NewPCG(1, 2))
+	safe, clear := 0, 0
+	for range n {
+		s, c := p.check(t, shLine(r))
+		if s {
+			safe++
+		}
+		if c {
+			clear++
+		}
+	}
+	// The lines would test nothing if hardly any were accepted.
+	if clear < n/20 || safe == 0 {
+		t.Errorf("of %d lines, %d are clear and %d read-only", n, clear, safe)
+	}
+	t.Logf("of %d lines, %d are clear and %d read-only", n, clear, safe)
+}
+
+func FuzzShellAgainstBash(f *testing.F) {
+	p := newShProbe(f)
+	for seed := range uint64(8) {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, seed uint64) {
+		r := rand.New(rand.NewPCG(seed, 0))
+		for range 50 {
+			p.check(t, shLine(r))
+		}
+	})
+}

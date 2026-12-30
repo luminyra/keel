@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/internal/shell"
 	"github.com/luminyra/keel/sandbox"
 )
 
@@ -36,7 +38,8 @@ type BashOptions struct {
 	// Env is added to the process environment, as KEY=value.
 	Env []string
 	// Shell is the shell that runs the command line with -c. Empty uses
-	// bash, or sh when bash is not installed.
+	// bash, or sh when bash is not installed. With one that is not named
+	// bash, sh or dash, no command counts as read-only.
 	Shell string
 }
 
@@ -130,6 +133,7 @@ type bashTool struct{ o BashOptions }
 // Bash returns the Bash tool, which runs shell command lines. Its scope
 // lists the line's simple commands for permission rules such as
 // Bash(go test *), and marks lines made only of read-only commands as safe.
+// It marks a line with syntax that it does not follow in full as unclear.
 // It does not name the files a line reads: rules such as Read(.env) do not
 // cover it. Keep files from commands with [sandbox.Policy].DenyRead.
 func Bash(o BashOptions) keel.Tool { return &bashTool{o} }
@@ -163,20 +167,13 @@ func (t *bashTool) Scope(call *keel.Call) (keel.Scope, error) {
 	if err := call.Decode(&a); err != nil {
 		return keel.Scope{}, err
 	}
-	cmds, err := shSplit(a.Command)
+	l, err := shell.Parse(a.Command)
 	if err != nil {
 		return keel.Scope{}, err
 	}
-	sc := keel.Scope{Safe: shSafe(cmds), Unsandboxed: t.o.unsandboxed(a)}
-	if sc.Unsandboxed {
-		sc.Safe = false
-	}
-	for _, c := range cmds {
-		sc.Commands = append(sc.Commands, c.text)
-	}
-	if len(sc.Commands) == 0 {
-		sc.Commands = []string{strings.TrimSpace(a.Command)}
-	}
+	sc := shScope(a.Command, l)
+	sc.Unsandboxed = t.o.unsandboxed(a)
+	sc.Safe = !sc.Unsandboxed && t.o.known() && shSafe(l)
 	return sc, nil
 }
 
@@ -199,6 +196,16 @@ func (o BashOptions) shell() string {
 		return p
 	}
 	return "sh"
+}
+
+// known reports whether the shell reads a line the way the shell package
+// does. Others, such as zsh, have expansions of their own that run commands.
+func (o BashOptions) known() bool {
+	switch filepath.Base(o.shell()) {
+	case "bash", "sh", "dash":
+		return true
+	}
+	return false
 }
 
 // command prepares the process for a command line.

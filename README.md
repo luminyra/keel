@@ -257,7 +257,17 @@ The command `keel` does not start with a rule that `ParseRule` rejects, and warn
 
 Path rules do not cover MCP tools, whose arguments keel does not understand: deny the tool itself, such as `mcp__files__*`. They do not see hard links either, nor, on Linux, that a directory is mounted in a second place: a rule covers the path you name, not the other mount. On HFS+ and exFAT disks a rule can miss a file whose name on the disk has invisible characters or, on exFAT, Korean letters in decomposed form; APFS and Linux file systems do not have this gap.
 
-Shell commands that only read, such as `ls`, `git status` or `go list`, run without approval. Keel refuses that shortcut for commands with options that write or run programs (`sort --compress-program`, `git grep -O`, `go list -toolexec`, `tree -o`), commands named by a path outside `/bin` and `/usr/bin`, commands after variable assignments, and, for commands other than plain readers like `cat` and `grep`, words the shell expands from a glob or substitution, which could turn into such options. Shell commands run with git's `safe.bareRepository` set to `explicit`, so that a repository the agent wrote cannot configure programs for git to run.
+**Shell commands that only read**, such as `ls`, `git status`, `cat file | head` or `go list`, run without approval. All else asks, and so does whatever keel does not know for certain:
+
+- Lines with syntax beyond words, quotes, plain variables such as `$HOME`, `$(...)`, operators and redirections: here-documents, arithmetic, `${x:-y}`, `$'...'`, `case`, functions, a word continued on the next line.
+- Options that keel does not know to be harmless, and those that write or run programs (`sort --compress-program`, `rg --pre`, `git grep -O`, `go list -toolexec`, `tree -o`).
+- Commands named by a path outside `/bin`, `/usr/bin`, `/sbin` and `/usr/sbin`, commands after variable assignments, and redirections to files.
+- For commands other than plain readers like `cat` and `grep`, words the shell expands from a glob or substitution, which could turn into such options.
+- Every command when `BashOptions.Shell` is a shell not named `bash`, `sh` or `dash`.
+
+Shell commands run with git's `safe.bareRepository` set to `explicit`, so that a repository the agent wrote cannot configure programs for git to run.
+
+**Rules for commands.** Allow rules go by a command as it is written. Deny and ask rules also see it as the shell does, without quotes and leading assignments, and by the name of a program given with its path: `Bash(git push *)` as an ask rule covers `'git' push`, `A=1 git push` and `/usr/bin/git push`. When a line has syntax that keel does not follow in full, or an expansion for the name of the program, it may run more than keel can list. Allow rules with a pattern then do not cover it, and if there is a deny or ask rule with a pattern for the tool, the call asks in every mode, also in `bypassPermissions`; `plan` and `dontAsk` deny it. Rules do not see commands that another program runs, as in `sh -c "..."` or a script: to keep something from happening whatever the command, use the [sandbox](#sandbox-the-shell). Tools of your own that run command lines get the same with `tools.CommandScope`.
 
 ### Approve calls
 

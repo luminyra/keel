@@ -71,6 +71,11 @@ type Scope struct {
 	// Commands are the simple commands of a shell command line, split at
 	// operators, each as written.
 	Commands []string
+	// Unclear reports that Commands may lack some that the line runs, as it
+	// has syntax the tool does not follow. Allow rules with a pattern then
+	// do not cover the call, nor does Safe, and if there are deny or ask
+	// rules with a pattern for the tool, it needs approval in every mode.
+	Unclear bool
 	// Domains are the network hosts.
 	Domains []string
 	// Safe reports a call the tool knows to be harmless, such as a

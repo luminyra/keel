@@ -12,6 +12,7 @@ import (
 
 	"github.com/luminyra/keel/internal/fspath"
 	"github.com/luminyra/keel/internal/hostname"
+	"github.com/luminyra/keel/internal/shell"
 )
 
 // Mode is a permission mode: how much the agent may do without asking.
@@ -70,6 +71,11 @@ const (
 // A command pattern matches a simple command; "*" matches any text and a
 // trailing " *" also matches the bare command. A shell line made of several
 // commands is allowed only when each of them is, and denied when any is.
+// Allow rules go by a command as written. Deny and ask rules also see it as
+// the shell does: without quotes and leading assignments, and by the name of
+// a program given with its path. They do not see commands that another
+// program runs, as in sh -c "...", nor the value of a variable among the
+// arguments.
 // A path pattern is a gitignore-style glob: relative to the working
 // directory, with or without a leading "/" or "./", "~/" for the home
 // directory, "//" for the file system root. A trailing "/" covers what is
@@ -350,15 +356,35 @@ type verdict struct {
 // Aliases can make the verdict stricter, and never more lenient.
 func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdict {
 	rules := append(p.Rules[:len(p.Rules):len(p.Rules)], extra...)
-	v := p.decide(spec, call, sc, sc, rules)
+	known := sc
+	known.Commands = spelled(sc.Commands)
+	v := p.decide(spec, call, sc, known, rules)
 	if len(sc.Aliases) > 0 {
-		known := sc
 		known.Paths = sc.all()
 		if strict := p.decide(spec, call, sc, known, rules); v.effect == Allow || strict.effect == Deny {
 			v = strict
 		}
 	}
 	return v
+}
+
+// spelled returns commands and the other ways to spell them that deny and ask
+// rules cover.
+func spelled(commands []string) []string {
+	out := slices.Clone(commands)
+	for _, c := range commands {
+		l, err := shell.Parse(c)
+		if err != nil || len(l.Commands) == 0 || len(l.Commands[0].Words) == 0 {
+			continue
+		}
+		// The others are those of substitutions, which are listed already.
+		words := l.Commands[0].Words
+		out = append(out, strings.Join(words, " "))
+		if name := path.Base(words[0]); name != words[0] {
+			out = append(out, strings.Join(append([]string{name}, words[1:]...), " "))
+		}
+	}
+	return out
 }
 
 // decide is check for the paths of known in all that restricts a call, and
@@ -396,6 +422,16 @@ func (p *Policy) decide(spec ToolSpec, call *Call, sc, known Scope, rules []Rule
 	if r, ok := newPathRules(rules, "Read", "", call.Dir, Ask).find(sc.Reads...); ok {
 		return verdict{Ask, "rule " + r.String() + " asks for approval"}
 	}
+	if sc.Unclear {
+		for _, r := range rules {
+			if r.Effect != Allow && r.Pattern != "" && r.matchTool(spec.Name) {
+				if mode == ModePlan || mode == ModeDontAsk {
+					return verdict{Deny, "the command has syntax that rule " + r.String() + " cannot be checked against; write it in a simpler way"}
+				}
+				return verdict{Ask, "the command has syntax that rule " + r.String() + " cannot be checked against"}
+			}
+		}
+	}
 	inside := len(sc.Paths) > 0 && allInside(sc.Paths, call.Dir)
 	if spec.Edits && mode != ModeBypass && slices.ContainsFunc(known.Paths, protected) {
 		// Hooks, git configuration and keel's project configuration run
@@ -410,7 +446,7 @@ func (p *Policy) decide(spec ToolSpec, call *Call, sc, known Scope, rules []Rule
 	case ModeBypass:
 		return verdict{Allow, ""}
 	case ModePlan:
-		if spec.ReadOnly || sc.Safe {
+		if spec.ReadOnly || sc.Safe && !sc.Unclear {
 			return verdict{Allow, ""}
 		}
 		return verdict{Deny, "plan mode allows only read-only tools; present the plan instead"}
@@ -422,7 +458,7 @@ func (p *Policy) decide(spec ToolSpec, call *Call, sc, known Scope, rules []Rule
 	if allowed(rules, spec.Name, sc, call.Dir) {
 		return verdict{Allow, ""}
 	}
-	if sc.Safe || (spec.ReadOnly && (inside || len(sc.Paths) == 0 && len(sc.Domains) == 0)) {
+	if sc.Safe && !sc.Unclear || (spec.ReadOnly && (inside || len(sc.Paths) == 0 && len(sc.Domains) == 0)) {
 		return verdict{Allow, ""}
 	}
 	if mode == ModeDontAsk {
@@ -460,7 +496,7 @@ func allowed(rules []Rule, name string, sc Scope, dir string) bool {
 			allows = append(allows, r)
 		}
 	}
-	if len(allows) == 0 {
+	if len(allows) == 0 || sc.Unclear {
 		return false
 	}
 	covered := func(one Scope) bool {
@@ -540,7 +576,7 @@ func isWord(s string) bool {
 // suggest proposes a rule that would allow calls like this one.
 func suggest(name string, sc Scope) string {
 	switch {
-	case sc.Unsandboxed:
+	case sc.Unsandboxed, sc.Unclear:
 		return ""
 	case len(sc.Commands) == 1:
 		f := strings.Fields(sc.Commands[0])

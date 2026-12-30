@@ -192,6 +192,20 @@ func TestPolicyCheck(t *testing.T) {
 		{ModeDontAsk, nil, bash, Scope{Commands: []string{"ls"}, Unsandboxed: true}, Deny},
 		{ModePlan, nil, bash, Scope{Commands: []string{"ls"}, Unsandboxed: true}, Deny},
 		{ModeDefault, rules(Deny, "Bash(rm *)"), bash, Scope{Commands: []string{"rm x"}, Unsandboxed: true}, Deny},
+		// Deny and ask rules see commands as the shell does, allow rules as written.
+		{ModeBypass, rules(Deny, "Bash(rm *)"), bash, Scope{Commands: []string{`'rm' x`}}, Deny},
+		{ModeBypass, rules(Deny, "Bash(rm *)"), bash, Scope{Commands: []string{"/bin/rm x"}}, Deny},
+		{ModeBypass, rules(Ask, "Bash(rm *)"), bash, Scope{Commands: []string{"A=1 rm x"}}, Ask},
+		{ModeDefault, rules(Allow, "Bash(rm *)"), bash, Scope{Commands: []string{"A=1 rm x"}}, Ask},
+		{ModeDefault, rules(Allow, "Bash(rm *)"), bash, Scope{Commands: []string{"/tmp/rm x"}}, Ask},
+		// The commands may not be all.
+		{ModeDefault, nil, bash, Scope{Commands: []string{"ls"}, Safe: true, Unclear: true}, Ask},
+		{ModePlan, nil, bash, Scope{Commands: []string{"ls"}, Safe: true, Unclear: true}, Deny},
+		{ModeDefault, rules(Allow, "Bash(ls *)"), bash, Scope{Commands: []string{"ls"}, Unclear: true}, Ask},
+		{ModeDefault, rules(Allow, "Bash"), bash, Scope{Commands: []string{"ls"}, Unclear: true}, Allow},
+		{ModeBypass, nil, bash, Scope{Commands: []string{"ls"}, Unclear: true}, Allow},
+		{ModeBypass, rules(Deny, "Bash(rm *)"), bash, Scope{Commands: []string{"ls"}, Unclear: true}, Ask},
+		{ModeDontAsk, append(rules(Allow, "Bash"), rules(Ask, "Bash(rm *)")...), bash, Scope{Commands: []string{"ls"}, Unclear: true}, Deny},
 		// .git and .keel edits always ask, except in bypass mode.
 		{ModeAcceptEdits, nil, edit, Scope{Paths: []string{"/work/.git/config"}}, Ask},
 		{ModeAcceptEdits, nil, edit, Scope{Paths: []string{"/work/.git/hooks/pre-commit"}}, Ask},
@@ -268,6 +282,7 @@ func TestSuggest(t *testing.T) {
 		{Scope{Commands: []string{"git -C x status"}}, "Bash(git *)"},
 		{Scope{Commands: []string{"  "}}, ""},
 		{Scope{Commands: []string{"ls"}, Unsandboxed: true}, ""},
+		{Scope{Commands: []string{"ls"}, Unclear: true}, ""},
 		{Scope{Domains: []string{"go.dev"}}, "Bash(domain:go.dev)"},
 		{Scope{Paths: []string{"/a/b/c.txt"}}, "Bash(//a/b/**)"},
 		{Scope{}, "Bash"},

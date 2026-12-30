@@ -6,6 +6,21 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `tools.CommandScope` returns the permission scope of a shell command line, for tools of your own that run them, and `Scope.Unclear` reports that a line has syntax keel does not follow in full.
+
+### Changed
+
+- Bash runs without approval only lines that keel understands in full. Here-documents, arithmetic, `${x:-y}` and its like, `$'...'`, words continued on the next line, options that keel does not know, and shells not named `bash`, `sh` or `dash` need approval. Plain lines such as `git status`, `ls`, `grep` and `cat file | head` run as before.
+- When a line has syntax that keel does not follow, allow rules with a pattern do not cover it, and if there are deny or ask rules with a pattern for Bash, it asks in every mode; `plan` and `dontAsk` deny it.
+
+### Fixed
+
+- Command lines are read as bash reads them: continued lines, quotes with escapes, here-documents and redirections without a command. The parser is tested against a real bash.
+- Commands with options or operands that run other commands no longer count as read-only, among them some of `test`, `rg`, `wait` and `lsof`, and version commands that run a file or target of the project.
+- Deny and ask rules for Bash also cover a command that is quoted, follows a variable assignment or is named by its path.
+
 ## [0.8.1] - 2026-12-31
 
 Released as `v0.8.1`.
