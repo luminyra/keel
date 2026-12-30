@@ -289,7 +289,7 @@ func (a *app) runMemories(arg string) error {
 			return err
 		}
 		for _, v := range versions {
-			fmt.Fprintf(a.stdout, "  v%d %s  %s\n     from %s\n", v.Version, v.Updated.Local().Format(time.DateTime), v.Text, v.Source)
+			fmt.Fprintf(a.stdout, "  v%d %s  %s\n     from %s\n", v.Version, v.Updated.Local().Format(time.DateTime), indented(v.Text), v.Source)
 		}
 	case "skill":
 		path, err := memory.WriteSkill(filepath.Join(a.root, ".keel", "skills"), e)
@@ -315,7 +315,7 @@ func (a *app) listMemories() error {
 		fmt.Fprintln(a.stdout, "· nothing is remembered yet")
 	}
 	for _, e := range facts {
-		fmt.Fprintf(a.stdout, "  %s/%s (%s)  %s\n", e.Scope.Kind, e.Key, e.Kind, e.Text)
+		fmt.Fprintf(a.stdout, "  %s/%s (%s)  %s\n", e.Scope.Kind, e.Key, e.Kind, indented(e.Text))
 	}
 	if len(pending) == 0 {
 		return nil
@@ -326,7 +326,7 @@ func (a *app) listMemories() error {
 		if c.Current > 0 {
 			change = "changes the memory above"
 		}
-		fmt.Fprintf(a.stdout, "  %d. %s/%s (%s, %s)  %s\n", i+1, c.Scope.Kind, c.Key, c.Kind, change, c.Text)
+		fmt.Fprintf(a.stdout, "  %d. %s/%s (%s, %s)  %s\n", i+1, c.Scope.Kind, c.Key, c.Kind, change, indented(c.Text))
 	}
 	return nil
 }

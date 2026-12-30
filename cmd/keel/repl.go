@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 
@@ -115,19 +116,17 @@ func (a *app) repl(first string) int {
 				mu.Lock()
 				r.newline()
 				mu.Unlock()
-				fmt.Fprintf(a.stdout, "? Allow %s? %s\n  %s: ",
-					callSummary(&keel.CallInfo{Name: ask.req.Call.Name, Args: ask.req.Call.Args}), ask.req.Reason, answerChoices(ask.req.Suggest))
-				select {
-				case l, ok := <-lines:
-					if !ok {
-						ask.answer <- keel.Decision{Allow: false, Reason: "the user left"}
-						sess.Abort()
-						continue
-					}
-					ask.answer <- parseAnswer(l)
-				case <-interrupt:
+				l, ok, interrupted := a.answer(question{ask.req.Call.Name, ask.req.Call.Args,
+					slices.Concat(ask.req.Scope.Paths, ask.req.Scope.Aliases), ask.req.Reason, ask.req.Suggest}, lines, interrupt)
+				switch {
+				case interrupted:
 					ask.answer <- keel.Decision{Allow: false, Reason: "interrupted"}
 					sess.Abort()
+				case !ok:
+					ask.answer <- keel.Decision{Allow: false, Reason: "the user left"}
+					sess.Abort()
+				default:
+					ask.answer <- parseAnswer(l)
 				}
 			case l, ok := <-typed:
 				if !ok {
@@ -219,9 +218,7 @@ func (a *app) repl(first string) int {
 // answerPending asks about an approval left from an earlier run and, when
 // it was the last one, waits for the run it continues.
 func (a *app) answerPending(sess *keel.Session, ap keel.Approval, lines <-chan string) bool {
-	fmt.Fprintf(a.stdout, "? Allow %s? %s\n  %s: ",
-		callSummary(&keel.CallInfo{Name: ap.Tool, Args: ap.Args}), ap.Reason, answerChoices(ap.Suggest))
-	l, ok := <-lines
+	l, ok, _ := a.answer(question{ap.Tool, ap.Args, ap.Paths, ap.Reason, ap.Suggest}, lines, nil)
 	if !ok {
 		return false
 	}
@@ -236,15 +233,6 @@ func (a *app) answerPending(sess *keel.Session, ap keel.Approval, lines <-chan s
 		<-run.Done()
 	}
 	return true
-}
-
-// answerChoices lists the answers to an approval; "always" needs a rule
-// to add.
-func answerChoices(suggest string) string {
-	if suggest == "" {
-		return "[y]es  [n]o, or say what to do instead"
-	}
-	return "[y]es  [a]lways (" + suggest + ")  [n]o, or say what to do instead"
 }
 
 func addTokens(a *loom.Usage, b loom.Usage) {

@@ -862,9 +862,6 @@ func TestSandboxConfig(t *testing.T) {
 			t.Errorf("strict=%v: escape offered=%v", strict, offered)
 		}
 	}
-	if answerChoices("") == answerChoices("Bash(ls *)") || strings.Contains(answerChoices(""), "always") {
-		t.Error("answer choices")
-	}
 }
 
 func TestUndoTodosAndCost(t *testing.T) {

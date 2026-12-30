@@ -98,7 +98,7 @@ keel rpc                          # JSON Lines protocol on stdin/stdout
 keel sessions                     # this project's sessions
 ```
 
-In a conversation, keel asks before running anything that is not read-only work inside the project: answer `y` once, `a` to always allow the suggested rule for this session, `n` to deny, or type why not, and the model reads it. `/help` lists the commands (`/model`, `/mode`, `/compact`, `/cost`, `/todos`, `/undo`, `/new`, `/sessions`, `/resume`, …). `/undo` restores the files the last prompt changed and continues in a copy of the conversation from before it.
+In a conversation, keel asks before running anything that is not read-only work inside the project: answer `y` once, `a` to always allow the suggested rule for this session, `n` to deny, or type why not, and the model reads it. The question shows every argument of the call, and where a path really leads if that is elsewhere; of long arguments it shows the beginning and end, says what is missing, and `v` shows all. Control characters in anything that keel prints, whoever wrote it, appear as `\u001b` and the like and do nothing to your terminal. `/help` lists the commands (`/model`, `/mode`, `/compact`, `/cost`, `/todos`, `/undo`, `/new`, `/sessions`, `/resume`, …). `/undo` restores the files the last prompt changed and continues in a copy of the conversation from before it.
 
 With `-p`, calls that need approval are denied, unless `--approve pending` leaves them waiting: keel exits with status 3, and `keel --resume <id>` asks about them later. Other exit statuses: 0 done, 1 failed, 2 usage, 4 out of turns, 130 interrupted.
 

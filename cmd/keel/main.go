@@ -66,6 +66,7 @@ Flags:
 
 // run is main without the process: it returns the exit code.
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env func(string) string) int {
+	stdout, stderr = plainWriter{stdout}, plainWriter{stderr}
 	cmd := ""
 	if len(args) > 0 {
 		switch args[0] {

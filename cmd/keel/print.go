@@ -149,6 +149,7 @@ func (r *renderer) event(e keel.Event) {
 		text := strings.TrimSpace(res.Text())
 		lines := strings.Count(text, "\n") + 1
 		first, _, _ := strings.Cut(text, "\n")
+		first = strings.TrimSuffix(first, "\r")
 		if len([]rune(first)) > 100 {
 			first = string([]rune(first)[:100]) + "…"
 		}
@@ -199,21 +200,21 @@ func printTodos(w io.Writer, todos []tools.Todo) {
 	}
 }
 
-// callSummary shows a call as Name(main argument).
+// callSummary shows a call as Name(main argument), cut to one short line. To
+// decide about a call, see [question].
 func callSummary(c *keel.CallInfo) string {
 	if c == nil {
 		return ""
 	}
 	var args map[string]any
 	_ = json.Unmarshal(c.Args, &args)
-	for _, k := range []string{"command", "file_path", "pattern", "url", "description", "skill", "path"} {
-		if v, ok := args[k].(string); ok && v != "" {
-			v = strings.Join(strings.Fields(v), " ")
-			if r := []rune(v); len(r) > 80 {
-				v = string(r[:80]) + "…"
-			}
-			return c.Name + "(" + v + ")"
-		}
+	k := mainArg(args)
+	if k == "" {
+		return c.Name
 	}
-	return c.Name
+	v := strings.Join(strings.Fields(args[k].(string)), " ")
+	if r := []rune(v); len(r) > 80 {
+		v = string(r[:80]) + "…"
+	}
+	return c.Name + "(" + v + ")"
 }
