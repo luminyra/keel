@@ -73,8 +73,9 @@ const (
 // commands is allowed only when each of them is, and denied when any is.
 // Allow rules go by a command as written. Deny and ask rules also see it as
 // the shell does: without quotes and leading assignments, and by the name of
-// a program given with its path. They do not see commands that another
-// program runs, as in sh -c "...", nor the value of a variable among the
+// a program given with its path, and look behind commands such as env, xargs
+// and sudo. They do not see commands in the arguments of other programs, as in
+// sh -c "...", nor the value of a variable among the
 // arguments.
 // A path pattern is a gitignore-style glob: relative to the working
 // directory, with or without a leading "/" or "./", "~/" for the home
@@ -375,6 +376,12 @@ func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdic
 	return v
 }
 
+// wrappers are commands that run the one in their arguments.
+var wrappers = map[string]bool{
+	"command": true, "builtin": true, "exec": true, "env": true, "nohup": true, "nice": true, "timeout": true,
+	"setsid": true, "stdbuf": true, "xargs": true, "sudo": true, "doas": true,
+}
+
 // spelled returns commands and the other ways to spell them that deny and ask
 // rules cover.
 func spelled(commands []string) []string {
@@ -386,9 +393,17 @@ func spelled(commands []string) []string {
 		}
 		// The others are those of substitutions, which are listed already.
 		words := l.Commands[0].Words
-		out = append(out, strings.Join(words, " "))
-		if name := path.Base(words[0]); name != words[0] {
-			out = append(out, strings.Join(append([]string{name}, words[1:]...), " "))
+		for n := 0; ; {
+			name := path.Base(words[0])
+			out = append(out, strings.Join(words, " "))
+			if name != words[0] {
+				out = append(out, strings.Join(append([]string{name}, words[1:]...), " "))
+			}
+			// Which argument is the command depends on the options before.
+			if n == 0 && !wrappers[name] || n == 16 || len(words) == 1 {
+				break
+			}
+			words, n = words[1:], n+1
 		}
 	}
 	return out

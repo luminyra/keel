@@ -198,6 +198,10 @@ func TestPolicyCheck(t *testing.T) {
 		{ModeBypass, rules(Deny, "Bash(rm *)"), bash, Scope{Commands: []string{`'rm' x`}}, Deny},
 		{ModeBypass, rules(Deny, "Bash(rm *)"), bash, Scope{Commands: []string{"/bin/rm x"}}, Deny},
 		{ModeBypass, rules(Ask, "Bash(rm *)"), bash, Scope{Commands: []string{"A=1 rm x"}}, Ask},
+		{ModeBypass, rules(Deny, "Bash(rm *)"), bash, Scope{Commands: []string{"command rm x"}}, Deny},
+		{ModeBypass, rules(Deny, "Bash(rm *)"), bash, Scope{Commands: []string{"/usr/bin/env -u A B=1 sudo -n /bin/rm x"}}, Deny},
+		{ModeBypass, rules(Deny, "Bash(rm *)"), bash, Scope{Commands: []string{"echo rm x"}}, Allow},
+		{ModeDefault, rules(Allow, "Bash(rm *)"), bash, Scope{Commands: []string{"env rm x"}}, Ask},
 		{ModeDefault, rules(Allow, "Bash(rm *)"), bash, Scope{Commands: []string{"A=1 rm x"}}, Ask},
 		{ModeDefault, rules(Allow, "Bash(rm *)"), bash, Scope{Commands: []string{"/tmp/rm x"}}, Ask},
 		// The commands may not be all.

@@ -138,7 +138,7 @@ func TestShellSafe(t *testing.T) {
 		"tree -L 2 -a", "sort -u -k2 a", "sort --unique a", "date +%s", "date -u",
 		"git grep -n foo", "git grep -e Ofoo", "go list -json ./...", "go list -deps ./...", "go doc -all fmt",
 		"git log --oneline -- '*.go'", "find . -name '*.go'", "printf '%s\n' a", "file a.png",
-		"cat file | head", "echo ${HOME}", "ls \\\n  -la", "ls *.{go,md}", "git diff HEAD@{1}", "git log -5 --stat",
+		"cat file | head", `printf '%s\n' a%b "100%\n"`, "echo ${HOME}", "ls \\\n  -la", "ls *.{go,md}", "git diff HEAD@{1}", "git log -5 --stat",
 		"git status -sb", "git grep -n -i --word-regexp foo", "git tag -l --sort=-v:refname", "git show -s --format=%H",
 		"rg -n -g '*.go' --hidden foo src", "rg -A3 -tgo foo", "find . -type f -mtime -7 -size +10k", "find . -perm -u+x",
 		"test -f go.mod && cat go.mod", "date -d yesterday +%F", "go list -m -json all", "go list -mod=vendor ./...",
@@ -185,7 +185,7 @@ func TestShellSafe(t *testing.T) {
 		"echo $((1 + 2))", "echo $((x))", "echo ${x='a[$(rm y)]'} $((x))", "echo ${x[y]}", "echo ${x:y}", "echo ${x@P}",
 		"echo $[1 + 2]", `echo $[a['$(rm x)']]`, "((x = 1)); ls", "echo $((rm x) )", "echo $((rm x);(ls))",
 		`test -v 'a[$(rm x)]'`, `\[ -v 'a[$(rm x)]' ]`, `'[' -v 'a[$(rm x)]' ]`, `test -R x`, "wait -p x", "wait -n -p 'a[$(rm x)]'",
-		"[[ a -eq 'b[$(rm x)]' ]]",
+		"[[ a -eq 'b[$(rm x)]' ]]", "printf '%n' PATH; ls", "printf 'a%5hhn' PATH; ls", "printf -- '%n' PATH",
 		// Redirections of a group, or without a command.
 		"> f", "ls; > f", "(echo a) > f", "{ echo a; } > f", "while false; do ls; done > f", "echo $(> f)", "echo a >&1f",
 		"cat < /dev/tcp/example.com/80", "cat < $x", "echo a {x}> f",

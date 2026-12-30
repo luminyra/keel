@@ -110,6 +110,8 @@ var shSystemDirs = []string{"/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/"}
 
 var shSedScript = regexp.MustCompile(`^[0-9,$p;\s]+$`)
 
+var shPrintfAssigns = regexp.MustCompile(`%[^A-Za-z%\\]*[hlLjtzq]*n`)
+
 const shDigits = "0123456789"
 
 // shOptions are the options of a command that neither write nor run
@@ -281,8 +283,8 @@ func shReadOnly(w []string, dynamic []bool) bool {
 		// -D writes a cache file.
 		return !slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "-") && strings.Contains(a, "D") })
 	case "printf":
-		// -v assigns a variable, such as PATH for the next command.
-		return len(args) == 0 || !strings.HasPrefix(args[0], "-v")
+		// -v and %n assign a variable, such as PATH for the next command.
+		return len(args) == 0 || !strings.HasPrefix(args[0], "-v") && !slices.ContainsFunc(args, shPrintfAssigns.MatchString)
 	case "file":
 		return shFileOptions.cover(args)
 	case "tree":
