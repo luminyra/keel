@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/internal/goflags"
 	"github.com/luminyra/keel/internal/shell"
 	"github.com/luminyra/keel/sandbox"
 )
@@ -176,7 +177,7 @@ func (t *bashTool) Scope(call *keel.Call) (keel.Scope, error) {
 	}
 	sc := shScope(a.Command, l)
 	sc.Unsandboxed = t.o.unsandboxed(a)
-	sc.Safe = !sc.Unsandboxed && t.o.safe(a.Command, l)
+	sc.Safe = !sc.Unsandboxed && t.o.safe(a.Command, l, t.o.dir(call))
 	return sc, nil
 }
 
@@ -211,10 +212,11 @@ func (o BashOptions) known() bool {
 	return false
 }
 
-// safe reports whether a line only reads and so needs no approval. command
-// runs such a line with bashSafeEnv.
-func (o BashOptions) safe(line string, l shell.Line) bool {
-	return o.known() && (o.unicode() || !strings.ContainsFunc(line, func(r rune) bool { return r > 0x7f })) && shSafe(line, l)
+// safe reports whether a line only reads and so needs no approval in dir.
+// command runs such a line with bashSafeEnv.
+func (o BashOptions) safe(line string, l shell.Line, dir string) bool {
+	return o.known() && (o.unicode() || !strings.ContainsFunc(line, func(r rune) bool { return r > 0x7f })) &&
+		shSafe(line, l) && shOwnPrograms(l, dir, slices.Concat(os.Environ(), o.Env))
 }
 
 var bashUnicode = regexp.MustCompile(`^(?:C|POSIX|(?i:.*utf-?8(?:@.*)?))$`)
@@ -233,10 +235,21 @@ func (o BashOptions) unicode() bool {
 	return bashUnicode.MatchString(name)
 }
 
-// bashSafeEnv is for lines that run without approval. The go command does
-// not download the modules and toolchains that go.mod names, and git does
-// not fetch objects that a partial clone lacks.
-var bashSafeEnv = []string{"GOPROXY=off", "GONOPROXY=none", "GIT_NO_LAZY_FETCH=1"}
+// bashSafeEnv adds to env what holds for lines that run without approval.
+// The go command does not download the modules and toolchains that go.mod
+// names, and git does not fetch objects that a partial clone lacks. Hooks can
+// be files of the project, and git status runs one when it refreshes the
+// index. The go command asks version control systems such as hg about the
+// project, which can have them load extensions of its own. rg reads a file of
+// options, which can name programs.
+func bashSafeEnv(env []string) []string {
+	flags := "-buildvcs=false"
+	if strings.Contains(goflags.Get(env), "-mod=mod") {
+		flags += " -mod=readonly" // the last one counts; mod writes go.mod
+	}
+	return append(gitConfig(env, "core.hooksPath", os.DevNull), goflags.Add(env, flags),
+		"GOPROXY=off", "GONOPROXY=none", "GIT_NO_LAZY_FETCH=1", "RIPGREP_CONFIG_PATH=")
+}
 
 // command prepares the process for a command line.
 func (o BashOptions) command(ctx context.Context, call *keel.Call, line string, unsandboxed bool) (*exec.Cmd, error) {
@@ -259,10 +272,8 @@ func (o BashOptions) command(ctx context.Context, call *keel.Call, line string, 
 	cmd.Env = append(base, "PAGER=cat", "GIT_PAGER=cat", "GIT_TERMINAL_PROMPT=0", "TERM=dumb")
 	cmd.Env = append(cmd.Env, o.Env...)
 	cmd.Env = gitConfig(cmd.Env, "safe.bareRepository", "explicit")
-	if l, err := shell.Parse(line); err == nil && !unsandboxed && o.safe(line, l) {
-		// Hooks can be files of the project, and git status runs one when it
-		// refreshes the index.
-		cmd.Env = append(gitConfig(cmd.Env, "core.hooksPath", os.DevNull), bashSafeEnv...)
+	if l, err := shell.Parse(line); err == nil && !unsandboxed && o.safe(line, l, dir) {
+		cmd.Env = bashSafeEnv(cmd.Env)
 	}
 	bashGroup(cmd)
 	cmd.Cancel = func() error { return bashKill(cmd) }

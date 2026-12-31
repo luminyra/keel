@@ -217,9 +217,10 @@ func TestShellSafe(t *testing.T) {
 		// Formats with signatures run gpg.
 		"git log -1 --pretty=format:%GK", "git show -s '--format=%h %+G?'", "git log --format '%G?'", "git branch '--format=%(signature)'",
 		"git tag -l '--format=%(signature:grade)'", "git tag -l --format '%(*signature)'",
+		"git branch --sort=signature", "git branch --sort=-signature:key", "git tag -l --sort=-signature:key", "git tag --list --sort '*signature'",
 		"git branch x --contains", "git branch -v x", "git branch --contains --list x", "git branch -avd x", "git branch --list -D x", "git stash", "git stash list -p x", "git worktree list x", "git reflog -n 1 expire",
 		// A value that looks like an option leaves the next word on its own.
-		"date -d -d 01010000", "date -v -v 01010000", "date -v 01010000", "date -d x 01010000",
+		"date -d -d 01010000", "date -f%m%d%H%M 01010000", "date -f%m%d%H%M +%F", "date -v -v 01010000", "date -v 01010000", "date -d x 01010000",
 		"sed -n '/[/]w out/p' f", `sed -n '/\/w out/p' f`, "sed -n '/a/w out' f", "sed -n 1p -e 'w out' f", "sed -n -e", "sed -e 1p f", "sed -n '1p w' f", "sed -n 1e f", "sed -n 1r f",
 		// Names in the arguments go to a module proxy or a name server.
 		"lsof -n -i @x.example.com", "lsof -n -iTCP@x.example.com:80", "go list -m x.example/y", "go list -m x.example/y@v1.0.0",

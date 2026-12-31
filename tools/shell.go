@@ -179,8 +179,8 @@ var (
 	// Not here: -o, and -R, which writes a file in every directory.
 	shTreeOptions = shOptions{"adfilxpsughDFNQqvtcUrnCASLPIJX" + shDigits, "", shLong(`noreport dirsfirst filesfirst
 		prune gitignore du si inodes device charset filelimit timefmt sort matchdirs ignore-case metafirst info`)}
-	// Not here: -s, which sets the clock.
-	shDateOptions = shOptions{"ujnR", "drvfI", shLong("date utc universal iso-8601 rfc-3339 rfc-email reference")}
+	// Not here: -s, which sets the clock, and -f, which does on macOS.
+	shDateOptions = shOptions{"ujnR", "drvI", shLong("date utc universal iso-8601 rfc-3339 rfc-email reference")}
 	// Not here: --pre and --hostname-bin, which run a program, and -z,
 	// which runs those that decompress.
 	shRgOptions = shOptions{"FHILNPSUVabchilnopqsuvwx.0" + shDigits, "ABCEMTdefgjmrt", shLong(`after-context before-context
@@ -446,6 +446,10 @@ func shGitReadOnly(args []string) bool {
 		return false
 	}
 	sub, rest := args[0], args[1:]
+	// Sorting by signature runs gpg.
+	if (sub == "branch" || sub == "tag") && slices.ContainsFunc(rest, func(a string) bool { return strings.Contains(a, "signature") }) {
+		return false
+	}
 	switch sub {
 	case "grep":
 		// -O runs the given program on the matching files.

@@ -18,6 +18,7 @@ import (
 	"weak"
 
 	"github.com/luminyra/keel/internal/fspath"
+	"github.com/luminyra/keel/internal/goflags"
 )
 
 // bwrap mounts a protected directory read-only, for which it must exist: one
@@ -125,33 +126,7 @@ func (g *guard) env(dir string) []string {
 	if !found {
 		return nil
 	}
-	return []string{"GOFLAGS=" + strings.TrimSpace(goFlags()+" -buildvcs=false")}
-}
-
-// goFlags returns the GOFLAGS that the go command would use: those of the
-// environment, or those that go env -w has set.
-func goFlags() string {
-	if v := os.Getenv("GOFLAGS"); v != "" {
-		return v
-	}
-	file := os.Getenv("GOENV")
-	if file == "" {
-		dir, err := os.UserConfigDir()
-		if err != nil {
-			return ""
-		}
-		file = filepath.Join(dir, "go", "env")
-	}
-	if file == "off" {
-		return ""
-	}
-	b, _ := os.ReadFile(file)
-	for line := range strings.Lines(string(b)) {
-		if v, ok := strings.CutPrefix(line, "GOFLAGS="); ok {
-			return strings.TrimSpace(v)
-		}
-	}
-	return ""
+	return []string{goflags.Add(os.Environ(), "-buildvcs=false")}
 }
 
 func ownsParent(path string) bool {

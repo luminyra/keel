@@ -246,15 +246,15 @@ func TestBashGitHardened(t *testing.T) {
 // Lines that run without approval run no hooks and download nothing.
 // Others run as the user would run them.
 func TestBashSafeEnv(t *testing.T) {
-	for _, v := range []string{"GOPROXY", "GONOPROXY", "GIT_NO_LAZY_FETCH"} {
+	for _, v := range []string{"GOPROXY", "GONOPROXY", "GIT_NO_LAZY_FETCH", "RIPGREP_CONFIG_PATH"} {
 		t.Setenv(v, "0")
 	}
 	tool, dir := Bash(BashOptions{}), t.TempDir()
-	const print = "printenv GOPROXY; printenv GONOPROXY; printenv GIT_NO_LAZY_FETCH"
-	if _, text := shRun(t, tool, dir, nil, shArgs{"command": print}); !strings.Contains(text, "off\nnone\n1") {
+	const print = "printenv GOPROXY; printenv GONOPROXY; printenv GIT_NO_LAZY_FETCH; printenv RIPGREP_CONFIG_PATH; echo end"
+	if _, text := shRun(t, tool, dir, nil, shArgs{"command": print}); !strings.Contains(text, "off\nnone\n1\n\nend") {
 		t.Errorf("a line that only reads:\n%s", text)
 	}
-	if _, text := shRun(t, tool, dir, nil, shArgs{"command": print + "; true > f"}); !strings.Contains(text, "0\n0\n0") {
+	if _, text := shRun(t, tool, dir, nil, shArgs{"command": print + "; true > f"}); !strings.Contains(text, "0\n0\n0\n0\nend") {
 		t.Errorf("another line:\n%s", text)
 	}
 
