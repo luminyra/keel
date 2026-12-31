@@ -15,10 +15,12 @@ import (
 var SystemDirs = []string{"/bin", "/usr/bin", "/sbin", "/usr/sbin"}
 
 // DirIn reports whether programs in dir, an entry of PATH, can be of one of
-// roots. A relative entry always counts. The system's directories never do,
+// roots, by its name or by where its links lead. A relative entry always
+// counts. The system's directories never do,
 // even if a root is the root directory.
 func DirIn(dir string, roots []string) bool {
-	return !filepath.IsAbs(dir) || !slices.Contains(SystemDirs, filepath.Clean(dir)) && fspath.Within(dir, roots)
+	return !filepath.IsAbs(dir) || !slices.Contains(SystemDirs, filepath.Clean(dir)) &&
+		(fspath.Within(dir, roots) || fspath.Within(fspath.Real(dir), roots))
 }
 
 // In reports whether the program file, or the one that its symbolic links
