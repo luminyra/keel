@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -83,7 +84,7 @@ func hold(path string) (*os.File, error) {
 			return nil, fail(err)
 		case info.Mode()&os.ModeSymlink != 0:
 			return nil, fail(errors.New("it is a symbolic link that they could replace"))
-		case !info.IsDir() || info.Mode()&os.ModeSticky == 0:
+		case !placeholder(info):
 			return nil, nil
 		}
 		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
@@ -101,6 +102,56 @@ func hold(path string) (*os.File, error) {
 		}
 		f.Close() // it was removed before the lock was there
 	}
+}
+
+func placeholder(info fs.FileInfo) bool { return info.IsDir() && info.Mode()&os.ModeSticky != 0 }
+
+// env returns what the placeholders change for commands in dir. go build
+// takes the repository's state from git where it finds a .git directory, and
+// fails if git says that there is none.
+func (g *guard) env(dir string) []string {
+	found := false
+	for d := resolve(dir); ; d = filepath.Dir(d) {
+		if info, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
+			if !placeholder(info) {
+				return nil // git finds this one
+			}
+			found = true
+		}
+		if d == filepath.Dir(d) {
+			break
+		}
+	}
+	if !found {
+		return nil
+	}
+	return []string{"GOFLAGS=" + strings.TrimSpace(goFlags()+" -buildvcs=false")}
+}
+
+// goFlags returns the GOFLAGS that the go command would use: those of the
+// environment, or those that go env -w has set.
+func goFlags() string {
+	if v := os.Getenv("GOFLAGS"); v != "" {
+		return v
+	}
+	file := os.Getenv("GOENV")
+	if file == "" {
+		dir, err := os.UserConfigDir()
+		if err != nil {
+			return ""
+		}
+		file = filepath.Join(dir, "go", "env")
+	}
+	if file == "off" {
+		return ""
+	}
+	b, _ := os.ReadFile(file)
+	for line := range strings.Lines(string(b)) {
+		if v, ok := strings.CutPrefix(line, "GOFLAGS="); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 func ownsParent(path string) bool {

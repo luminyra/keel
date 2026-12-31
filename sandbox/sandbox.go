@@ -47,6 +47,8 @@ const (
 	// Commands cannot create them either. On Linux, where that takes a
 	// directory to mount, a missing one exists and is empty while commands
 	// run, see [Release], and processes a command leaves behind end with it.
+	// Without a git repository, the command gets -buildvcs=false in GOFLAGS,
+	// as go build would fail on the empty .git.
 	WorkspaceWrite Mode = "workspace-write"
 	// FullAccess runs the command without a sandbox.
 	FullAccess Mode = "full-access"
@@ -208,6 +210,7 @@ func Command(ctx context.Context, p Policy, dir string, argv []string) (*exec.Cm
 				if g, err = newGuard(protected(workspace)); err != nil {
 					return nil, err
 				}
+				env = append(env, g.env(abs)...)
 			}
 			full = bwrapArgv(bwrap, p, abs, argv, br)
 		}

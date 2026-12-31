@@ -11,6 +11,8 @@ func newGuard([]string) (*guard, error) { return &guard{}, nil }
 
 func (*guard) attach(*exec.Cmd) {}
 
+func (*guard) env(string) []string { return nil }
+
 func (*guard) release() {}
 
 func release(*exec.Cmd) {}

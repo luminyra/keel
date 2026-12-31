@@ -197,3 +197,41 @@ func TestGuardGit(t *testing.T) {
 		t.Errorf("top: %q %v, want %s", out, err, top)
 	}
 }
+
+// go build works without a repository, whose state it would record, and keeps
+// the flags that the user has set.
+func TestGuardGoBuild(t *testing.T) {
+	ws, run := guardRun(t)
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is not installed")
+	}
+	for name, text := range map[string]string{"go.mod": "module x.example/x\n", "main.go": "package main\n\nfunc main() {}\n"} {
+		if err := os.WriteFile(filepath.Join(ws, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const build = "GOCACHE=$PWD/cache GOWORK=off go build -o x . && echo \"$GOFLAGS\""
+	config := filepath.Join(t.TempDir(), "env")
+	if err := os.WriteFile(config, []byte("GOPROXY=off\nGOFLAGS=-tags=b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct{ flags, config, want string }{
+		{"", "off", "-buildvcs=false"}, {"-tags=a", config, "-tags=a -buildvcs=false"}, {"", config, "-tags=b -buildvcs=false"},
+	} {
+		t.Setenv("GOFLAGS", tt.flags)
+		t.Setenv("GOENV", tt.config)
+		if out, err := run(build); err != nil || strings.TrimSpace(out) != tt.want {
+			t.Errorf("without a repository: %q %v, want %q", out, err, tt.want)
+		}
+	}
+	// The repository above still counts.
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not installed")
+	}
+	if out, err := exec.Command("git", "init", "-q", filepath.Dir(ws)).CombinedOutput(); err != nil {
+		t.Fatalf("%s: %v", out, err)
+	}
+	if out, err := run("echo \"$GOFLAGS\""); err != nil || strings.TrimSpace(out) != "" {
+		t.Errorf("with a repository: %q %v", out, err)
+	}
+}
