@@ -29,6 +29,7 @@ import (
 	"sync"
 
 	"github.com/luminyra/keel/internal/fspath"
+	"github.com/luminyra/keel/internal/program"
 )
 
 // Mode is how much a sandboxed command may write.
@@ -174,6 +175,13 @@ func Command(ctx context.Context, p Policy, dir string, argv []string) (*exec.Cm
 		return nil, errors.New("sandbox: DenyRead needs a sandbox, and mode full-access has none")
 	}
 	if mode != FullAccess {
+		bwrap := ""
+		if goos == "linux" {
+			// Available runs it.
+			if bwrap, err = helper("bwrap", p, abs); err != nil {
+				return nil, err
+			}
+		}
 		name, ok := Available()
 		if !ok {
 			return nil, ErrUnavailable
@@ -196,11 +204,13 @@ func Command(ctx context.Context, p Policy, dir string, argv []string) (*exec.Cm
 			}
 			full = seatbeltArgv(p, abs, argv, port)
 		default:
-			bwrap, _ := lookPath("bwrap")
 			var br *bridge
 			if px != nil {
-				socat, err := lookPath("socat")
+				socat, err := helper("socat", p, abs)
 				if err != nil {
+					return nil, err
+				}
+				if socat == "" {
 					return nil, errNoBridge
 				}
 				br = &bridge{socat: socat, sock: px.sock}
@@ -224,6 +234,23 @@ func Command(ctx context.Context, p Policy, dir string, argv []string) (*exec.Cm
 		g.attach(cmd)
 	}
 	return cmd, nil
+}
+
+// helper looks up a program that runs outside the sandbox to set it up, and
+// returns "" if there is none. It fails if the program is where commands or
+// the agent's file tools can write: with such a directory in PATH, the agent
+// could put its own there.
+func helper(name string, p Policy, dir string) (string, error) {
+	file, err := lookPath(name)
+	if err != nil {
+		return "", nil
+	}
+	p.Mode = WorkspaceWrite // the directories, also if commands only read
+	workspace, temp := roots(p, dir)
+	if _, in := program.In(file, slices.Concat(workspace, temp)); in {
+		return "", fmt.Errorf("sandbox: %s is in a directory that commands can write to; take that out of PATH", file)
+	}
+	return file, nil
 }
 
 // Release removes the empty .git and .keel directories that a command of

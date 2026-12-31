@@ -1,0 +1,37 @@
+package program
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestIn(t *testing.T) {
+	dir := t.TempDir()
+	in := func(name string) string { return filepath.Join(dir, name) }
+	for _, d := range []string{"work", "bin"} {
+		if err := os.Mkdir(in(d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(in(d), "a"), nil, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for link, target := range map[string]string{"bin/to-work": "work/a", "work/to-bin": "bin/a", "alias": "work"} {
+		if err := os.Symlink(in(target), in(link)); err != nil {
+			t.Skip(err)
+		}
+	}
+	for file, want := range map[string]bool{
+		"bin/a": false, "work/a": true, "bin/to-work": true, "work/to-bin": true, "alias/a": true, "bin/none": false, "work/none": true,
+	} {
+		if _, got := In(in(file), []string{in("work")}); got != want {
+			t.Errorf("In(%s) = %v", file, got)
+		}
+	}
+	for d, want := range map[string]bool{"": true, ".": true, "bin": true, "/usr/bin": false, "/bin/": false, in("bin"): true} {
+		if got := DirIn(d, []string{"/"}); got != want {
+			t.Errorf("DirIn(%q) = %v", d, got)
+		}
+	}
+}

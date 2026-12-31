@@ -18,7 +18,7 @@ import (
 	"weak"
 
 	"github.com/luminyra/keel/internal/fspath"
-	"github.com/luminyra/keel/internal/goflags"
+	"github.com/luminyra/keel/internal/goenv"
 )
 
 // bwrap mounts a protected directory read-only, for which it must exist: one
@@ -126,7 +126,7 @@ func (g *guard) env(dir string) []string {
 	if !found {
 		return nil
 	}
-	return []string{goflags.Add(os.Environ(), "-buildvcs=false")}
+	return []string{goenv.AddFlags(os.Environ(), "-buildvcs=false")}
 }
 
 func ownsParent(path string) bool {

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/luminyra/keel"
+	"github.com/luminyra/keel/internal/program"
 	"github.com/luminyra/keel/internal/shell"
 )
 
@@ -104,10 +105,6 @@ var shVersionArgs = map[string][]string{
 	"make": {"--version", "-v"}, "go": {"version"}, "git": {"--version", "version", "-v"},
 	"docker": {"--version", "-v"},
 }
-
-// shSystemDirs are the directories a command named by its path may be in
-// and still count as the system's.
-var shSystemDirs = []string{"/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/"}
 
 // shSedScript matches scripts of p, q and = with addresses. In a regular
 // expression there is no backslash or bracket, as not every sed agrees on
@@ -265,7 +262,7 @@ func shReadOnly(w []string, dynamic []bool) bool {
 		// A path names this program only in the system's directories:
 		// ./ls or bin/cat may be anything.
 		dir, base, _ := strings.CutLast(name, "/")
-		if !slices.Contains(shSystemDirs, dir+"/") {
+		if !slices.Contains(program.SystemDirs, dir) {
 			return false
 		}
 		name = base
@@ -429,6 +426,15 @@ func shGoReadOnly(args []string) bool {
 	})
 }
 
+func shGitSortsSignature(args []string) bool {
+	for i, a := range args {
+		if (strings.HasPrefix(a, "--sort=") || i > 0 && args[i-1] == "--sort") && strings.Contains(a, "signature") {
+			return true
+		}
+	}
+	return false
+}
+
 func shGitReadOnly(args []string) bool {
 	// Global options before the subcommand. --git-dir and --work-tree are
 	// out: a repository the agent wrote can configure programs to run.
@@ -447,7 +453,7 @@ func shGitReadOnly(args []string) bool {
 	}
 	sub, rest := args[0], args[1:]
 	// Sorting by signature runs gpg.
-	if (sub == "branch" || sub == "tag") && slices.ContainsFunc(rest, func(a string) bool { return strings.Contains(a, "signature") }) {
+	if (sub == "branch" || sub == "tag") && shGitSortsSignature(rest) {
 		return false
 	}
 	switch sub {

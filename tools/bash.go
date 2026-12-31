@@ -18,7 +18,8 @@ import (
 	"time"
 
 	"github.com/luminyra/keel"
-	"github.com/luminyra/keel/internal/goflags"
+	"github.com/luminyra/keel/internal/goenv"
+	"github.com/luminyra/keel/internal/program"
 	"github.com/luminyra/keel/internal/shell"
 	"github.com/luminyra/keel/sandbox"
 )
@@ -212,10 +213,26 @@ func (o BashOptions) known() bool {
 	return false
 }
 
+// own reports whether the shell itself is not a program of the project in dir,
+// which could have its own bash in PATH. One given with its path is the
+// user's choice.
+func (o BashOptions) own(dir string) bool {
+	if o.Shell != "" && filepath.Base(o.Shell) != o.Shell {
+		return true
+	}
+	file, err := exec.LookPath(o.shell())
+	if err != nil {
+		return false
+	}
+	dir, err = filepath.Abs(dir)
+	_, in := program.In(file, []string{dir})
+	return err == nil && !in && !shShim(file)
+}
+
 // safe reports whether a line only reads and so needs no approval in dir.
 // command runs such a line with bashSafeEnv.
 func (o BashOptions) safe(line string, l shell.Line, dir string) bool {
-	return o.known() && (o.unicode() || !strings.ContainsFunc(line, func(r rune) bool { return r > 0x7f })) &&
+	return o.known() && o.own(dir) && (o.unicode() || !strings.ContainsFunc(line, func(r rune) bool { return r > 0x7f })) &&
 		shSafe(line, l) && shOwnPrograms(l, dir, slices.Concat(os.Environ(), o.Env))
 }
 
@@ -244,10 +261,10 @@ func (o BashOptions) unicode() bool {
 // options, which can name programs.
 func bashSafeEnv(env []string) []string {
 	flags := "-buildvcs=false"
-	if strings.Contains(goflags.Get(env), "-mod=mod") {
+	if strings.Contains(goenv.Get(env, "GOFLAGS"), "-mod=mod") {
 		flags += " -mod=readonly" // the last one counts; mod writes go.mod
 	}
-	return append(gitConfig(env, "core.hooksPath", os.DevNull), goflags.Add(env, flags),
+	return append(gitConfig(env, "core.hooksPath", os.DevNull), goenv.AddFlags(env, flags),
 		"GOPROXY=off", "GONOPROXY=none", "GIT_NO_LAZY_FETCH=1", "RIPGREP_CONFIG_PATH=")
 }
 

@@ -17,7 +17,7 @@ func TestBashPrograms(t *testing.T) {
 	in := func(names ...string) string { return filepath.Join(append([]string{dir}, names...)...) }
 	for _, f := range []string{
 		"bin/go", "bin/rg", "bin/node", "mise/bin/mise", "volta/bin/volta-shim", ".pyenv/shims/python3", ".pyenv/shims/node",
-		"work/bin/rg", "work/tools/real",
+		"work/bin/rg", "work/tools/real", "bin/npm", "bin/egrep", "bin/grep", "work/grep/grep", "cc/shims/gcc", "shell/bash", "work/shell/bash",
 	} {
 		if err := os.MkdirAll(filepath.Dir(in(f)), 0o755); err != nil {
 			t.Fatal(err)
@@ -57,7 +57,21 @@ func TestBashPrograms(t *testing.T) {
 		{[]string{in("links")}, "python3 --version", true},
 		{[]string{in("work/bin"), in("bin")}, "rg a", false},
 		{[]string{in("alias/bin"), in("bin")}, "rg a", false},
-		{[]string{in("work/bin"), in("bin")}, "node --version", true},
+		{[]string{in("work/bin"), in("bin")}, "grep a f", true},
+		// What a command starts itself counts, too.
+		{[]string{in("work/bin"), in("bin")}, "node --version", false},
+		{[]string{in("bin"), in("work/bin")}, "git status", false},
+		{[]string{"/usr/bin", in("work/bin")}, "/usr/bin/go version", false},
+		{[]string{in("bin")}, "npm --version && egrep a f && /usr/bin/fgrep a f", true},
+		{[]string{in("work/grep"), in("bin")}, "egrep a f", false},
+		{[]string{in("work/grep"), in("bin")}, "/usr/bin/egrep a f", false},
+		{[]string{in(".pyenv/shims"), in("bin")}, "npm --version", false},
+		{[]string{in("bin"), in("cc/shims")}, "go env", false},
+		{[]string{in("bin"), in("cc/shims")}, "/usr/bin/go list ./...", false},
+		{[]string{in("bin"), in("cc/shims")}, "go version", true},
+		{[]string{in("bin"), in("cc/shims")}, "git status", true},
+		{nil, "rg a", false},
+		{nil, "echo a", true},
 		{[]string{in("bin"), in("work/bin")}, "rg a", true},
 		{[]string{in("bin"), in("work/bin")}, "go version", false},
 		{[]string{"bin", in("bin")}, "rg a", false},
@@ -66,12 +80,38 @@ func TestBashPrograms(t *testing.T) {
 		{[]string{in("bin"), "."}, "jq . f", false},
 		{[]string{"."}, "cd sub && echo a && pwd && /bin/ls", true},
 	} {
-		tool := Bash(BashOptions{Shell: "bash", Env: []string{"PATH=" + strings.Join(tt.path, ":")}}).(*bashTool)
+		tool := Bash(BashOptions{Shell: "bash", Env: []string{"PATH=" + strings.Join(tt.path, ":"), "GOENV=off", "CC=", "CXX=", "PKG_CONFIG="}}).(*bashTool)
 		c, _ := shCall(t, in("work"), nil, shArgs{"command": tt.line})
 		if sc, err := tool.Scope(c); err != nil || sc.Safe != tt.safe {
 			t.Errorf("PATH=%q: %q is safe: %v (err %v)", tt.path, tt.line, sc.Safe, err)
 		}
 	}
+	// The compiler that go would start is the one of its settings.
+	for cc, safe := range map[string]bool{
+		"": false, "/usr/bin/cc": true, "/usr/bin/cc -O1": true, "none": true, in("cc/shims/gcc"): false, "none 'gcc' -O1": false, "./cc": false,
+		in("work/tools/real"): false,
+	} {
+		tool := Bash(BashOptions{Shell: "bash", Env: []string{"PATH=" + in("bin") + ":" + in("cc/shims"), "GOENV=off", "CC=" + cc, "CXX="}}).(*bashTool)
+		c, _ := shCall(t, in("work"), nil, shArgs{"command": "go env"})
+		if sc, err := tool.Scope(c); err != nil || sc.Safe != safe {
+			t.Errorf("CC=%q: go env is safe: %v (err %v)", cc, sc.Safe, err)
+		}
+	}
+	// The shell itself comes from keel's PATH.
+	for _, tt := range []struct {
+		path, shell string
+		safe        bool
+	}{
+		{in("shell"), "", true}, {in("shell"), "bash", true}, {in("work/shell") + ":" + in("shell"), "", false},
+		{in("work/shell") + ":" + in("shell"), "bash", false}, {in("work/shell"), in("shell/bash"), true}, {in("bin"), "bash", false},
+	} {
+		t.Setenv("PATH", tt.path)
+		c, _ := shCall(t, in("work"), nil, shArgs{"command": "echo hi"})
+		if sc, err := Bash(BashOptions{Shell: tt.shell}).(*bashTool).Scope(c); err != nil || sc.Safe != tt.safe {
+			t.Errorf("PATH=%q, shell %q: echo is safe: %v (err %v)", tt.path, tt.shell, sc.Safe, err)
+		}
+	}
+	t.Setenv("PATH", "/usr/bin:/bin")
 	// The programs of the system are not the project's.
 	c, _ := shCall(t, "/", nil, shArgs{"command": "ls | cat"})
 	if sc, err := Bash(BashOptions{Shell: "bash", Env: []string{"PATH=/usr/bin:/bin"}}).(*bashTool).Scope(c); err != nil || !sc.Safe {

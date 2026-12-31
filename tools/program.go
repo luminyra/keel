@@ -6,7 +6,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/luminyra/keel/internal/fspath"
+	"github.com/luminyra/keel/internal/goenv"
+	"github.com/luminyra/keel/internal/program"
 	"github.com/luminyra/keel/internal/shell"
 )
 
@@ -14,51 +15,88 @@ import (
 // has built in, so that no file is run for them.
 var shBuiltins = []string{"cd", "echo", "false", "printf", "pwd", "test", "true", "type", "wait"}
 
+// shStarts are the programs that commands start by a name of their own, as
+// far as they depend on no configuration. egrep and fgrep are scripts on
+// some systems.
+var shStarts = map[string][]string{"egrep": {"grep"}, "fgrep": {"grep"}, "npm": {"node"}}
+
 // shOwnPrograms reports whether the shell, run in dir, takes all commands of
 // a line from programs that the project does not choose. A project could put
 // its own under a familiar name in PATH, or name the program in a file such
 // as mise.toml or .tool-versions, by which a version manager's stand-in picks
 // what to run.
 func shOwnPrograms(l shell.Line, dir string, env []string) bool {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return false
+	}
 	path := ""
 	for _, kv := range env {
 		if k, v, _ := strings.Cut(kv, "="); k == "PATH" {
 			path = v
 		}
 	}
-	dirs := filepath.SplitList(path)
-	dir, err := filepath.Abs(dir)
-	if err != nil {
-		return false
-	}
-	// foreign reports whether programs in d can be the project's. Those of
-	// the system are not, even if the project is the root directory.
-	foreign := func(d string) bool {
-		return !filepath.IsAbs(d) || !slices.Contains(shSystemDirs, d+"/") && fspath.Within(d, []string{dir})
-	}
+	p := shPath{filepath.SplitList(path), []string{dir}}
+	// Whatever a program that starts others looks up, it finds none of the
+	// project's.
+	clean := !slices.ContainsFunc(p.dirs, func(d string) bool { return program.DirIn(d, p.roots) })
 	return !slices.ContainsFunc(l.Commands, func(c shell.Command) bool {
-		name := c.Words[0]
-		if strings.Contains(name, "/") || slices.Contains(shBuiltins, name) {
+		name := filepath.Base(c.Words[0])
+		if slices.Contains(shBuiltins, name) && name == c.Words[0] {
 			return false
 		}
-		// go itself looks in PATH for the toolchain that go.mod names, and
-		// for a C compiler.
-		if name == "go" && slices.ContainsFunc(dirs, foreign) {
-			return true
+		starts := shStarts[name]
+		if name == "go" && len(c.Words) > 1 && c.Words[1] != "version" {
+			starts = shCompilers(env)
 		}
-		for _, d := range dirs {
-			if !filepath.IsAbs(d) {
-				return true
-			}
-			file, err := exec.LookPath(filepath.Join(d, name))
-			if err != nil {
-				continue
-			}
-			real, err := filepath.EvalSymlinks(file)
-			return err != nil || foreign(d) || foreign(filepath.Dir(real)) || shShim(file) || shShim(real)
-		}
-		return false // there is none to run
+		_, tool := shVersionArgs[name] // with go, git and npm
+		return len(p.dirs) == 0 || (tool || starts != nil) && !clean ||
+			!p.own(c.Words[0]) || slices.ContainsFunc(starts, func(s string) bool { return !p.own(s) })
 	})
+}
+
+// shCompilers returns the programs that go list, doc and env may start,
+// besides those of Go itself.
+func shCompilers(env []string) []string {
+	names := []string{"pkg-config"}
+	for name, usual := range map[string][]string{"CC": {"cc", "gcc", "clang"}, "CXX": {"c++", "g++", "clang++"}, "PKG_CONFIG": nil} {
+		// The value may have arguments, or be a wrapper and the compiler.
+		set := strings.FieldsFunc(goenv.Get(env, name), func(r rune) bool { return strings.ContainsRune(" \t\"'", r) })
+		if len(set) == 0 {
+			set = usual // which one depends on how Go was built
+		}
+		names = append(names, slices.DeleteFunc(set, func(s string) bool { return strings.HasPrefix(s, "-") })...)
+	}
+	return names
+}
+
+// shPath is where a shell looks for programs.
+type shPath struct{ dirs, roots []string }
+
+// own reports whether a program is not of the project's choice, or there is
+// none.
+func (p shPath) own(name string) bool {
+	if strings.Contains(name, "/") {
+		return filepath.IsAbs(name) && p.fine(name)
+	}
+	for _, d := range p.dirs {
+		if !filepath.IsAbs(d) {
+			return false
+		}
+		if file, err := exec.LookPath(filepath.Join(d, name)); err == nil {
+			return p.fine(file)
+		}
+	}
+	return true
+}
+
+// fine is own for a file.
+func (p shPath) fine(file string) bool {
+	if _, err := exec.LookPath(file); err != nil {
+		return true
+	}
+	real, in := program.In(file, p.roots)
+	return !in && !shShim(file) && !shShim(real)
 }
 
 // shShim reports whether a program is the stand-in of a version manager, such

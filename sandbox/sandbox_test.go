@@ -221,3 +221,34 @@ func TestSeatbelt(t *testing.T) {
 		t.Errorf("extra writable root: %q %v", out, err)
 	}
 }
+
+// The sandbox is set up by programs that run outside it, which must not be
+// the agent's.
+func TestHelperInWorkspace(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"bwrap", "socat"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, own := range []string{"bwrap", "socat"} {
+		stub(t, "linux", func(name string) (string, error) {
+			if name == own {
+				return filepath.Join(dir, name), nil
+			}
+			return "/usr/bin/" + name, nil
+		}, "")
+		probe = func(path string) bool {
+			if path != "/usr/bin/bwrap" {
+				t.Errorf("%s ran", path)
+			}
+			return true
+		}
+		for _, mode := range []Mode{ReadOnly, WorkspaceWrite} {
+			_, err := Command(t.Context(), Policy{Mode: mode, Domains: []string{"example.com"}}, dir, []string{"true"})
+			if err == nil || !strings.Contains(err.Error(), filepath.Join(dir, own)) {
+				t.Errorf("%s of the workspace in mode %s: %v", own, mode, err)
+			}
+		}
+	}
+}

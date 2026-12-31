@@ -143,7 +143,7 @@ func TestShellSafe(t *testing.T) {
 		"git grep -n foo", "git grep -e Ofoo", "go list -json ./...", "go list -deps ./...", "go doc -all fmt",
 		"git log --oneline -- '*.go'", "find . -name '*.go'", "printf '%s\n' a", "file a.png",
 		"cat file | head", `printf '%s\n' a%b "100%\n"`, "echo ${HOME}", "ls *.{go,md}", "git diff HEAD@{1}", "git log -5 --stat",
-		"git status -sb", "git grep -n -i --word-regexp foo", "git tag -l --sort=-v:refname", "git show -s --format=%H",
+		"git status -sb", "git grep -n -i --word-regexp foo", "git tag -l --sort=-v:refname", "git tag -l --sort v:refname '*signature*'", "git branch --contains fix-signature", "git show -s --format=%H",
 		"rg -n -g '*.go' --hidden foo src", "rg -A3 -tgo foo", "find . -type f -mtime -7 -size +10k", "find . -perm -u+x",
 		"test -f go.mod && cat go.mod", "date -d yesterday +%F", "go list -m -json all", "go list -mod=vendor ./...",
 		"go list -m -f '{{.Path}}' all", "go list -m", "go doc net/http.Client", "go doc x.example/y.Z",
