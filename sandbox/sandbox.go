@@ -71,7 +71,8 @@ type Policy struct {
 	// Mode is how much the command may write. Empty is [ReadOnly].
 	Mode Mode
 	// Writable lists further directories the command may write to in
-	// [WorkspaceWrite] mode.
+	// [WorkspaceWrite] mode: absolute paths, "~/" for the home directory,
+	// or paths relative to the working directory. They must exist on Linux.
 	Writable []string
 	// Network allows network access.
 	Network bool
@@ -296,6 +297,14 @@ func roots(p Policy, dir string) (workspace, temp []string) {
 	}
 	workspace = add(workspace, dir)
 	for _, w := range p.Writable {
+		if w == "~" || strings.HasPrefix(w, "~/") {
+			if home, err := os.UserHomeDir(); err == nil {
+				w = filepath.Join(home, w[1:])
+			}
+		}
+		if !filepath.IsAbs(w) {
+			w = filepath.Join(dir, w)
+		}
 		workspace = add(workspace, w)
 	}
 	temp = add(temp, tempDir())

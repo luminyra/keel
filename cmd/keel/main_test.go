@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -112,6 +113,8 @@ type env struct {
 	dir  string
 	fake *fakeAnthropic
 	vars map[string]string
+	// sandbox leaves the default sandbox on where the system has none.
+	sandbox bool
 }
 
 func newEnv(t *testing.T, turns ...turn) *env {
@@ -131,8 +134,24 @@ func (e *env) run(stdin string, args ...string) (code int, stdout, stderr string
 	if len(args) > 2 && (args[2] == "rpc" || args[2] == "sessions") {
 		args = append([]string{args[2], "--cwd", e.dir}, args[3:]...)
 	}
+	args = e.sandboxed(args)
 	code = run(e.t.Context(), args, strings.NewReader(stdin), &out, &errb, e.getenv)
 	return code, out.String(), errb.String()
+}
+
+// sandboxed adds --sandbox off to args where the system has no sandbox and
+// the test does not say what it wants, so that tests of other things run.
+func (e *env) sandboxed(args []string) []string {
+	if e.sandbox || slices.Contains(args, "--sandbox") {
+		return args
+	}
+	if _, ok := sandbox.Available(); ok {
+		return args
+	}
+	if cfg, _ := os.ReadFile(filepath.Join(e.home, "config.toml")); bytes.Contains(cfg, []byte("[sandbox]")) {
+		return args
+	}
+	return slices.Insert(slices.Clone(args), slices.Index(args, "--cwd"), "--sandbox", "off")
 }
 
 func (e *env) write(name, content string) {
@@ -293,7 +312,7 @@ func TestRPC(t *testing.T) {
 	done := make(chan int)
 	go func() {
 		var errb bytes.Buffer
-		done <- run(t.Context(), []string{"rpc", "--cwd", e.dir, "--session", "r1"}, inR, outW, &errb, e.getenv)
+		done <- run(t.Context(), e.sandboxed([]string{"rpc", "--cwd", e.dir, "--session", "r1"}), inR, outW, &errb, e.getenv)
 		outW.Close()
 	}()
 	var mu sync.Mutex
@@ -798,7 +817,7 @@ func TestDenyReadConfig(t *testing.T) {
 		t.Errorf("merged: %q", c.Sandbox.DenyRead)
 	}
 	for cfg, want := range map[string]string{
-		"deny_read = [\".env\"]":                              "needs a sandbox",
+		"mode = \"off\"\ndeny_read = [\".env\"]":              "needs a sandbox",
 		"mode = \"full-access\"\ndeny_read = [\".env\"]":      "full-access has none",
 		"mode = \"workspace-write\"\ndeny_read = [\"*.pem\"]": "patterns are not supported",
 	} {
@@ -841,6 +860,68 @@ func TestAllowInternalConfig(t *testing.T) {
 	e := newEnv(t)
 	if code, _, errs := e.run("", "-p", "--allow-internal", "http://localhost", "hi"); code == 0 || !strings.Contains(errs, "without a scheme") {
 		t.Errorf("a URL: %d %s", code, errs)
+	}
+}
+
+// Without a word about it, commands write only to the workspace. Only off
+// runs them with all permissions, also where there is no sandbox.
+func TestSandboxDefault(t *testing.T) {
+	_, ok := sandbox.Available()
+	for _, tc := range []struct {
+		name, user, project string
+		args                []string
+		confined            bool
+	}{
+		{name: "default", confined: true},
+		{name: "no mode", user: "[sandbox]\nstrict = true\n", confined: true},
+		{name: "project without mode", project: "[sandbox]\nwritable = [\"sub\"]\n", confined: true},
+		{name: "config off", user: "[sandbox]\nmode = \"off\"\n"},
+		{name: "flag off", user: "[sandbox]\nmode = \"read-only\"\n", args: []string{"--sandbox", "off"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The temporary directory is writable in the sandbox, .git is not.
+			e := newEnv(t, turn{calls: [][2]string{{"Bash", `{"command":"echo a > in.txt; echo b > .git/out.txt"}`}}}, turn{text: "ok"})
+			e.sandbox = true
+			if err := os.WriteFile(filepath.Join(e.home, "config.toml"), []byte(tc.user), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.project != "" {
+				e.write(".keel/config.toml", tc.project)
+				_ = os.Mkdir(filepath.Join(e.dir, "sub"), 0o700)
+			}
+			code, _, errs := e.run("", append(tc.args, "--trust", "-p", "--mode", "bypassPermissions", "x")...)
+			if tc.confined && !ok {
+				if code == 0 || !strings.Contains(errs, "--sandbox off") || len(e.fake.requests()) != 0 {
+					t.Fatalf("without a sandbox: %d %s", code, errs)
+				}
+				return
+			}
+			if code != 0 {
+				t.Fatalf("%d %s", code, errs)
+			}
+			if _, err := os.Stat(filepath.Join(e.dir, "in.txt")); err != nil {
+				t.Error(err)
+			}
+			if _, err := os.Stat(filepath.Join(e.dir, ".git", "out.txt")); (err != nil) != tc.confined {
+				t.Errorf("confined = %v, want %v", err != nil, tc.confined)
+			}
+		})
+	}
+}
+
+// A project's sandbox without a mode adds to the user's, one with a mode
+// replaces it.
+func TestMergeSandbox(t *testing.T) {
+	user := SandboxConfig{Mode: "read-only", Domains: []string{"a"}, Strict: true}
+	c := Config{Sandbox: user}
+	merge(&c, Config{Sandbox: SandboxConfig{Domains: []string{"b"}, Writable: []string{"w"}, Network: true}})
+	if want := (SandboxConfig{Mode: "read-only", Network: true, Domains: []string{"a", "b"}, Writable: []string{"w"}, Strict: true}); !reflect.DeepEqual(c.Sandbox, want) {
+		t.Errorf("without a mode: %+v", c.Sandbox)
+	}
+	c = Config{Sandbox: user}
+	merge(&c, Config{Sandbox: SandboxConfig{Mode: "workspace-write", Domains: []string{"b"}}})
+	if want := (SandboxConfig{Mode: "workspace-write", Domains: []string{"b"}}); !reflect.DeepEqual(c.Sandbox, want) {
+		t.Errorf("with a mode: %+v", c.Sandbox)
 	}
 }
 
@@ -918,6 +999,7 @@ func TestSandboxHelper(t *testing.T) {
 		t.Skip("no bubblewrap")
 	}
 	e := newEnv(t)
+	e.sandbox = true
 	bin, ran := filepath.Join(e.dir, "bin"), filepath.Join(t.TempDir(), "ran")
 	if err := os.Mkdir(bin, 0o755); err != nil {
 		t.Fatal(err)

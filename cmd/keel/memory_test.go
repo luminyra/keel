@@ -134,7 +134,7 @@ func TestMemoryRPC(t *testing.T) {
 	done := make(chan int)
 	go func() {
 		var errs bytes.Buffer
-		done <- run(t.Context(), []string{"rpc", "--cwd", e.dir, "--memory", "auto"}, in, out, &errs, e.getenv)
+		done <- run(t.Context(), e.sandboxed([]string{"rpc", "--cwd", e.dir, "--memory", "auto"}), in, out, &errs, e.getenv)
 		out.Close()
 	}()
 	// Reads all the time: the pipes have no buffer, so a command sent while

@@ -6,6 +6,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The `keel` command runs shell commands in a `workspace-write` sandbox without network by default. Commands that need more, such as `git commit` or a download, ask to run outside it, and do not run with `-p`: open hosts with `domains` or `network`, directories with `writable`, or turn the sandbox off with `--sandbox off` or `mode = "off"` under `[sandbox]`. On Linux it needs `bubblewrap`; keel does not start without a working sandbox unless it is off. The library's default is unchanged.
+- A `[sandbox]` section of a trusted project that sets no `mode` adds its `network`, `domains`, `writable` and `strict` to those of the user instead of being ignored.
+
+### Fixed
+
+- `writable` of the sandbox takes `~/` for the home directory, and relative paths start at the working directory of the agent, not that of the process.
+
 ## [0.9.0] - 2026-12-31
 
 Released as `v0.9.0`.

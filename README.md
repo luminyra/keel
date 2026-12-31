@@ -15,7 +15,7 @@ keel is a runtime for coding agents, written in Go: the loop that sends a conver
 - **Coding tools.** Read, Write, Edit (exact or whitespace-tolerant, line endings preserved), apply_patch for GPT models, Glob, Grep, Bash with background jobs, WebFetch, TodoWrite for a task list, Skill and Task for subagents, plus every tool of your MCP servers.
 - **Undo.** File changes are checkpointed; rewinding a prompt restores the files and continues from a copy of the conversation before it.
 - **Cost limits.** With a [toll](https://github.com/luminyra/toll) price catalog, every request, run and session has a cost, and a run stops at its budget, subagents included.
-- **Sandboxed shell.** Commands can run under Seatbelt on macOS or bubblewrap on Linux: read anywhere, write only to the workspace, and reach no network, only the domains a filtering proxy lets through, or all of it. When the sandbox blocks something the task needs, the model can ask to run that one command outside, and a person decides.
+- **Sandboxed shell.** Commands can run under Seatbelt on macOS or bubblewrap on Linux, and those of the `keel` command do by default: read anywhere, write only to the workspace, and reach no network, only the domains a filtering proxy lets through, or all of it. When the sandbox blocks something the task needs, the model can ask to run that one command outside, and a person decides.
 - **Long sessions.** When the window fills, the session compacts into a structured summary (goal, constraints, progress, decisions, files, next steps) and keeps the recent turns verbatim. The log keeps everything.
 - **Memory across sessions.** Optionally, keel learns decisions, rules and preferences from conversations, recalls those that bear on each prompt, and hands unfinished work to a later session. Changes to what it knows wait for your review.
 - **Steer as it works.** Input sent during a run is stored, then taken between turns; follow-ups wait until the model is done. Hooks see prompts, requests, tool calls and the end of every run.
@@ -124,10 +124,11 @@ allow = ["Bash(go test *)", "Bash(git diff *)", "WebFetch(domain:pkg.go.dev)"]
 deny = ["Read(.env)", "Bash(git push *)"]
 
 [sandbox]
-mode = "workspace-write"         # off (default), read-only, full-access
+mode = "workspace-write"         # default; or read-only, full-access, off
 network = false                  # true opens the whole network
 domains = ["proxy.golang.org", "sum.golang.org", "*.npmjs.org"]  # reachable through keel's proxy
 deny_read = [".env", "secrets", "~/.ssh"]  # files and directories commands cannot read; no patterns
+writable = ["~/.npm"]            # more directories commands may write to; they must exist
 strict = false                   # true: never offer to run outside the sandbox
 
 [web]
@@ -384,6 +385,15 @@ Addresses in your configuration, those of model providers and MCP servers, are n
 
 ### Sandbox the shell
 
+The `keel` command runs shell commands in a `workspace-write` sandbox without network unless you say otherwise. What needs more, such as `git commit`, which writes to `.git`, or a download, fails in it; the model can then ask you to run that command outside. With `-p` there is no one to ask, so such commands do not run:
+
+- Let commands reach hosts with `domains`, or everything with `network = true`, and write to caches with `writable`, all under `[sandbox]` in the configuration. A trusted project without a `mode` there adds to your settings; one with a `mode` replaces them, but for `deny_read`.
+- Pass `--sandbox off`, or set `mode = "off"`, to run commands with all your permissions, as in a container or on a CI machine that is thrown away.
+
+keel does not start where there is no working sandbox, unless you turn it off: on Linux, install `bubblewrap`, and allow unprivileged user namespaces if your system restricts them. MCP servers and hooks always run outside.
+
+In a program, there is a sandbox only if you pass one:
+
 ```go
 shell := tools.Shell(tools.BashOptions{Dir: dir, Sandbox: &sandbox.Policy{Mode: sandbox.WorkspaceWrite}})
 ```
@@ -538,7 +548,7 @@ Requests are assembled for the model in use: results are placed right after thei
 - A non-idempotent call that started and has no result is never rerun automatically; the model is told its outcome is unknown.
 - A call runs only after the policy allowed it or an approver said yes; with no approver, calls that need approval are denied.
 - Queued input is taken in at least once: if the process dies after the run took it in but before that was stored, the next process takes it in again.
-- Without a sandbox, Bash runs with your permissions. Rules restrict what the model may ask for, not what an allowed command does; in a sandbox, commands still read every file that `DenyRead` does not list, also those that `Read` rules deny.
+- Without a sandbox, which is the default of the library but not of the `keel` command, Bash runs with your permissions. Rules restrict what the model may ask for, not what an allowed command does; in a sandbox, commands still read every file that `DenyRead` does not list, also those that `Read` rules deny.
 - The domain proxy filters by host name only, and only for clients that use the proxy variables; others stay offline. An allowed host that resolves to a private address is still reached.
 - Token estimates between responses are approximations (bytes divided by four).
 

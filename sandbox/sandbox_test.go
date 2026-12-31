@@ -162,6 +162,17 @@ func TestResolve(t *testing.T) {
 }
 
 // TestSeatbelt runs real commands under sandbox-exec.
+// Writable paths are found like those of DenyRead.
+func TestWritablePaths(t *testing.T) {
+	home, dir := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	got, _ := roots(Policy{Mode: WorkspaceWrite, Writable: []string{"sub", "~/.npm", "/abs"}}, dir)
+	want := []string{resolve(dir), filepath.Join(dir, "sub"), filepath.Join(home, ".npm"), "/abs"}
+	if !slices.Equal(got, want) {
+		t.Errorf("roots = %q, want %q", got, want)
+	}
+}
+
 func TestSeatbelt(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("macOS only")

@@ -290,15 +290,16 @@ func (a *app) localTools(dialect string) ([]keel.Tool, error) {
 	return append(ts, tools.WebFetch(web)), nil
 }
 
-// bashOptions confines the shell to the sandbox that was asked for. It
-// fails when the system has none.
+// bashOptions confines the shell to the configured sandbox, by default one
+// that writes only to the workspace. It fails when the system has none, so
+// that commands run unconfined only where the user said so.
 func (a *app) bashOptions() (tools.BashOptions, error) {
 	bash := tools.BashOptions{Dir: a.dir}
 	sb := a.cfg.Sandbox
-	name := orDefault(a.opts.sandbox, sb.Mode)
-	if name == "" || name == "off" {
+	name := orDefault(orDefault(a.opts.sandbox, sb.Mode), string(sandbox.WorkspaceWrite))
+	if name == "off" {
 		if len(sb.DenyRead) > 0 {
-			return bash, errors.New("sandbox.deny_read needs a sandbox: set sandbox.mode or --sandbox to read-only or workspace-write")
+			return bash, errors.New("sandbox.deny_read needs a sandbox: set sandbox.mode or --sandbox to read-only or workspace-write, not off")
 		}
 		return bash, nil
 	}
@@ -309,7 +310,9 @@ func (a *app) bashOptions() (tools.BashOptions, error) {
 	bash.Sandbox = &sandbox.Policy{Mode: mode, Network: sb.Network, Domains: sb.Domains, Writable: sb.Writable, DenyRead: sb.DenyRead}
 	// Say now what every command would fail with.
 	if _, err := sandbox.Command(a.ctx, sandbox.Policy{Mode: mode, Writable: sb.Writable, DenyRead: sb.DenyRead}, a.dir, []string{"true"}); errors.Is(err, sandbox.ErrUnavailable) {
-		return bash, fmt.Errorf("sandbox %s requested, but this system has no sandbox (sandbox-exec or bwrap)", name)
+		return bash, fmt.Errorf("commands run in a sandbox (%s), but this system has none that works: on Linux install bubblewrap and allow unprivileged user namespaces; "+
+			"to run commands without a sandbox, with all your permissions, pass --sandbox off or set mode = \"off\" under [sandbox] in %s",
+			name, filepath.Join(a.keelHome, "config.toml"))
 	} else if err != nil {
 		return bash, err
 	}

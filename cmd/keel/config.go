@@ -107,13 +107,16 @@ type PermissionConfig struct {
 
 // SandboxConfig confines Bash commands.
 type SandboxConfig struct {
-	// Mode is off (default), read-only, workspace-write or full-access.
+	// Mode is workspace-write (default), read-only, full-access or off.
 	Mode    string `toml:"mode"`
 	Network bool   `toml:"network"`
 	// Domains are the hosts commands may reach through keel's filtering
 	// proxy when network is false, such as "proxy.golang.org" or
 	// "*.npmjs.org".
-	Domains  []string `toml:"domains"`
+	Domains []string `toml:"domains"`
+	// Writable are more directories that commands may write to in mode
+	// workspace-write: absolute, beneath "~/" or relative to the working
+	// directory.
 	Writable []string `toml:"writable"`
 	// DenyRead are files and directories that commands cannot read or
 	// change, relative to the working directory or absolute; not patterns.
@@ -252,7 +255,8 @@ func readTOML(path string, v any) error {
 
 // merge lays a project config over the user config: values it sets win,
 // maps are merged and permission rules, hooks, the sandbox's deny_read and
-// the web's allow_internal are added.
+// the web's allow_internal are added. A sandbox with a mode replaces the
+// user's; one without adds to it.
 func merge(c *Config, p Config) {
 	if p.Model != "" {
 		c.Model = p.Model
@@ -270,6 +274,11 @@ func merge(c *Config, p Config) {
 	denyRead := append(c.Sandbox.DenyRead, p.Sandbox.DenyRead...)
 	if p.Sandbox.Mode != "" {
 		c.Sandbox = p.Sandbox
+	} else {
+		c.Sandbox.Network = c.Sandbox.Network || p.Sandbox.Network
+		c.Sandbox.Strict = c.Sandbox.Strict || p.Sandbox.Strict
+		c.Sandbox.Domains = append(c.Sandbox.Domains, p.Sandbox.Domains...)
+		c.Sandbox.Writable = append(c.Sandbox.Writable, p.Sandbox.Writable...)
 	}
 	c.Sandbox.DenyRead = denyRead
 	c.Web.AllowInternal = append(c.Web.AllowInternal, p.Web.AllowInternal...)

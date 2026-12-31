@@ -100,7 +100,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	fs.Var(&o.deny, "deny", "deny rule (repeatable)")
 	fs.Var(&o.allowInternal, "allow-internal", "internal host, IP address or network WebFetch may fetch from, such as localhost (repeatable)")
 	fs.Var(&o.allowImports, "allow-import", "file or directory outside the project that its instruction files may import with @path and its skills may link to (repeatable)")
-	fs.StringVar(&o.sandbox, "sandbox", "", "confine Bash: off, read-only, workspace-write, full-access")
+	fs.StringVar(&o.sandbox, "sandbox", "", "confine Bash: workspace-write (default), read-only, full-access, off")
 	fs.BoolVar(&o.trust, "trust", false, "read this project's .keel/config.toml")
 	fs.BoolVar(&o.noMCP, "no-mcp", false, "do not start MCP servers")
 	fs.StringVar(&o.appendSystem, "append-system-prompt", "", "text to add to the system prompt")
