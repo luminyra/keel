@@ -1,6 +1,8 @@
 package tools
 
 import (
+	"cmp"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -26,33 +28,36 @@ var shStarts = map[string][]string{"egrep": {"grep"}, "fgrep": {"grep"}, "npm": 
 // as mise.toml or .tool-versions, by which a version manager's stand-in picks
 // what to run.
 func shOwnPrograms(l shell.Line, dir string, env []string) bool {
-	dir, err := filepath.Abs(dir)
-	if err != nil {
-		return false
-	}
-	path := ""
-	for _, kv := range env {
-		if k, v, _ := strings.Cut(kv, "="); k == "PATH" {
-			path = v
-		}
-	}
-	p := shPath{filepath.SplitList(path), []string{dir}}
-	// Whatever a program that starts others looks up, it finds none of the
-	// project's.
-	clean := !slices.ContainsFunc(p.dirs, func(d string) bool { return program.DirIn(d, p.roots) })
-	return !slices.ContainsFunc(l.Commands, func(c shell.Command) bool {
-		name := filepath.Base(c.Words[0])
-		if slices.Contains(shBuiltins, name) && name == c.Words[0] {
+	p, ok := shPathOf(env, dir)
+	return ok && !slices.ContainsFunc(l.Commands, func(c shell.Command) bool {
+		if slices.Contains(shBuiltins, c.Words[0]) {
 			return false
 		}
-		starts := shStarts[name]
-		if name == "go" && len(c.Words) > 1 && c.Words[1] != "version" {
+		starts := shStarts[filepath.Base(c.Words[0])]
+		if filepath.Base(c.Words[0]) == "go" && len(c.Words) > 1 && c.Words[1] != "version" {
 			starts = shCompilers(env)
 		}
-		_, tool := shVersionArgs[name] // with go, git and npm
-		return len(p.dirs) == 0 || (tool || starts != nil) && !clean ||
-			!p.own(c.Words[0]) || slices.ContainsFunc(starts, func(s string) bool { return !p.own(s) })
+		return len(p.dirs) == 0 || !p.own(c.Words[0]) || slices.ContainsFunc(starts, func(s string) bool { return !p.own(s) })
 	})
+}
+
+// shToolPath returns the setting of PATH for a line that [shOwnPrograms]
+// accepts, or "" to leave PATH alone. If a command is one that starts others
+// by names we do not know, such as git with its filters and go with the
+// toolchain of go.mod, PATH loses its entries in dir and relative ones.
+func shToolPath(l shell.Line, dir string, env []string) string {
+	tool := slices.ContainsFunc(l.Commands, func(c shell.Command) bool {
+		name := filepath.Base(c.Words[0])
+		_, version := shVersionArgs[name] // with go, git and npm
+		return version || shStarts[name] != nil
+	})
+	p, ok := shPathOf(env, dir)
+	if !ok || !tool {
+		return ""
+	}
+	dirs := slices.DeleteFunc(p.dirs, func(d string) bool { return program.DirIn(d, p.roots) })
+	// An empty PATH would stand for the working directory.
+	return "PATH=" + cmp.Or(strings.Join(dirs, string(filepath.ListSeparator)), os.DevNull)
 }
 
 // shCompilers returns the programs that go list, doc and env may start,
@@ -72,6 +77,17 @@ func shCompilers(env []string) []string {
 
 // shPath is where a shell looks for programs.
 type shPath struct{ dirs, roots []string }
+
+func shPathOf(env []string, dir string) (p shPath, ok bool) {
+	dir, err := filepath.Abs(dir)
+	path := ""
+	for _, kv := range env {
+		if k, v, _ := strings.Cut(kv, "="); k == "PATH" {
+			path = v
+		}
+	}
+	return shPath{filepath.SplitList(path), []string{dir}}, err == nil
+}
 
 // own reports whether a program is not of the project's choice, or there is
 // none.

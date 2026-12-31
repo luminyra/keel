@@ -193,20 +193,19 @@ func (o BashOptions) dir(call *keel.Call) string {
 	return wd
 }
 
+// shell returns the program to run. A name is looked up in keel's PATH, not
+// in that of Env, which the sandbox would use.
 func (o BashOptions) shell() string {
-	if o.Shell != "" {
-		return o.Shell
-	}
-	if p, err := exec.LookPath("bash"); err == nil {
+	if p, err := exec.LookPath(cmp.Or(o.Shell, "bash")); err == nil {
 		return p
 	}
-	return "sh"
+	return cmp.Or(o.Shell, "sh")
 }
 
 // known reports whether the shell reads a line the way the shell package
 // does. Others, such as zsh, have expansions of their own that run commands.
 func (o BashOptions) known() bool {
-	switch filepath.Base(o.shell()) {
+	switch filepath.Base(cmp.Or(o.Shell, o.shell())) {
 	case "bash", "sh", "dash":
 		return true
 	}
@@ -258,8 +257,11 @@ func (o BashOptions) unicode() bool {
 // be files of the project, and git status runs one when it refreshes the
 // index. The go command asks version control systems such as hg about the
 // project, which can have them load extensions of its own. rg reads a file of
-// options, which can name programs.
-func bashSafeEnv(env []string) []string {
+// options, which can name programs. For PATH, see shToolPath.
+func bashSafeEnv(env []string, l shell.Line, dir string) []string {
+	if path := shToolPath(l, dir, env); path != "" {
+		env = append(env, path)
+	}
 	flags := "-buildvcs=false"
 	if strings.Contains(goenv.Get(env, "GOFLAGS"), "-mod=mod") {
 		flags += " -mod=readonly" // the last one counts; mod writes go.mod
@@ -290,7 +292,7 @@ func (o BashOptions) command(ctx context.Context, call *keel.Call, line string, 
 	cmd.Env = append(cmd.Env, o.Env...)
 	cmd.Env = gitConfig(cmd.Env, "safe.bareRepository", "explicit")
 	if l, err := shell.Parse(line); err == nil && !unsandboxed && o.safe(line, l, dir) {
-		cmd.Env = bashSafeEnv(cmd.Env)
+		cmd.Env = bashSafeEnv(cmd.Env, l, dir)
 	}
 	bashGroup(cmd)
 	cmd.Cancel = func() error { return bashKill(cmd) }

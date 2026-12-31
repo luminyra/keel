@@ -911,3 +911,25 @@ output = "15"
 		t.Error("bad max cost accepted")
 	}
 }
+
+// Setting up the sandbox does not run a bwrap of the project.
+func TestSandboxHelper(t *testing.T) {
+	if name, _ := sandbox.Available(); name != "bubblewrap" {
+		t.Skip("no bubblewrap")
+	}
+	e := newEnv(t)
+	bin, ran := filepath.Join(e.dir, "bin"), filepath.Join(t.TempDir(), "ran")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "bwrap"), []byte("#!/bin/sh\necho x > '"+ran+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	if code, _, errs := e.run("", "--sandbox", "read-only", "-p", "hi"); code == 0 || !strings.Contains(errs, "commands can write to") {
+		t.Errorf("%d %s", code, errs)
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Error("the project's bwrap ran")
+	}
+}

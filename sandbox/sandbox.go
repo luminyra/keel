@@ -136,7 +136,8 @@ func probeBwrap(path string) bool {
 
 // Available reports the sandbox mechanism of this system: "seatbelt" on
 // macOS, "bubblewrap" on Linux with a bwrap that works, which needs
-// unprivileged user namespaces or a setuid bwrap.
+// unprivileged user namespaces or a setuid bwrap. It runs the bwrap that PATH
+// leads to; [Command] checks before that the agent cannot have written it.
 func Available() (name string, ok bool) {
 	switch goos {
 	case "darwin":

@@ -59,9 +59,7 @@ func TestBashPrograms(t *testing.T) {
 		{[]string{in("alias/bin"), in("bin")}, "rg a", false},
 		{[]string{in("work/bin"), in("bin")}, "grep a f", true},
 		// What a command starts itself counts, too.
-		{[]string{in("work/bin"), in("bin")}, "node --version", false},
-		{[]string{in("bin"), in("work/bin")}, "git status", false},
-		{[]string{"/usr/bin", in("work/bin")}, "/usr/bin/go version", false},
+		{[]string{in("work/bin"), in("bin")}, "node --version", true},
 		{[]string{in("bin")}, "npm --version && egrep a f && /usr/bin/fgrep a f", true},
 		{[]string{in("work/grep"), in("bin")}, "egrep a f", false},
 		{[]string{in("work/grep"), in("bin")}, "/usr/bin/egrep a f", false},
@@ -73,7 +71,7 @@ func TestBashPrograms(t *testing.T) {
 		{nil, "rg a", false},
 		{nil, "echo a", true},
 		{[]string{in("bin"), in("work/bin")}, "rg a", true},
-		{[]string{in("bin"), in("work/bin")}, "go version", false},
+		{[]string{in("bin"), in("work/bin")}, "go version", true},
 		{[]string{"bin", in("bin")}, "rg a", false},
 		{[]string{"", in("bin")}, "rg a", false},
 		{[]string{in("bin"), "."}, "rg a", true},
@@ -161,5 +159,60 @@ func TestBashGoList(t *testing.T) {
 	shRun(t, tool, dir, nil, shArgs{"command": "go list -json . > out"})
 	if _, err := os.Stat(ran); err != nil {
 		t.Error("go list does not run hg for other lines, so the test shows nothing")
+	}
+}
+
+// Programs that commands look up themselves are not the project's either.
+func TestBashToolPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a shell script")
+	}
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("no git")
+	}
+	dir := t.TempDir()
+	bin, ran := filepath.Join(dir, ".venv", "bin"), filepath.Join(t.TempDir(), "ran")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{".venv/bin/x-filter": "#!/bin/sh\necho x >> '" + ran + "'\ncat\n", ".gitattributes": "f filter=x\n", "f": "a\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"add", "f"}, {"config", "filter.x.clean", "x-filter"}} {
+		cmd := exec.Command(git, args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %q: %v\n%s", args, err, out)
+		}
+	}
+	rest := filepath.Dir(git) + ":/usr/bin:/bin"
+	tool := Bash(BashOptions{Shell: "bash", Env: []string{"PATH=" + bin + ":" + rest + ":."}})
+	for _, tt := range []struct {
+		line, path string
+		ran        bool
+	}{
+		{"git diff --stat; echo \"$PATH\"", rest, false},
+		{"git diff --stat; echo \"$PATH\"; true > out", bin + ":" + rest + ":.", true},
+		{"echo \"$PATH\"", bin + ":" + rest + ":.", false},
+	} {
+		// The size stays, so git has to compare the contents.
+		_ = os.Remove(ran)
+		if err := os.WriteFile(filepath.Join(dir, "f"), []byte("b\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, text := shRun(t, tool, dir, nil, shArgs{"command": tt.line})
+		if !strings.Contains("\n"+text+"\n", "\n"+tt.path+"\n") {
+			t.Errorf("%s: want PATH %s in\n%s", tt.line, tt.path, text)
+		}
+		if _, err := os.Stat(ran); (err == nil) != tt.ran {
+			t.Errorf("%s: the filter of the project ran: %v", tt.line, err == nil)
+		}
+	}
+	tool = Bash(BashOptions{Shell: "bash", Env: []string{"PATH=" + bin}})
+	if _, text := shRun(t, tool, dir, nil, shArgs{"command": "git status; echo \"$PATH\""}); !strings.Contains(text, os.DevNull) {
+		t.Errorf("without other entries:\n%s", text)
 	}
 }

@@ -306,12 +306,11 @@ func (a *app) bashOptions() (tools.BashOptions, error) {
 	if err != nil {
 		return bash, err
 	}
-	if _, ok := sandbox.Available(); !ok && mode != sandbox.FullAccess {
-		return bash, fmt.Errorf("sandbox %s requested, but this system has no sandbox (sandbox-exec or bwrap)", name)
-	}
 	bash.Sandbox = &sandbox.Policy{Mode: mode, Network: sb.Network, Domains: sb.Domains, Writable: sb.Writable, DenyRead: sb.DenyRead}
 	// Say now what every command would fail with.
-	if _, err := sandbox.Command(a.ctx, sandbox.Policy{Mode: mode, Writable: sb.Writable, DenyRead: sb.DenyRead}, a.dir, []string{"true"}); err != nil {
+	if _, err := sandbox.Command(a.ctx, sandbox.Policy{Mode: mode, Writable: sb.Writable, DenyRead: sb.DenyRead}, a.dir, []string{"true"}); errors.Is(err, sandbox.ErrUnavailable) {
+		return bash, fmt.Errorf("sandbox %s requested, but this system has no sandbox (sandbox-exec or bwrap)", name)
+	} else if err != nil {
 		return bash, err
 	}
 	bash.Strict = sb.Strict

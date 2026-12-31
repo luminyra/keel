@@ -113,7 +113,8 @@ func TestREPLShowsWholeCall(t *testing.T) {
 		t.Fatalf("code %d %s", code, errs)
 	}
 	for _, want := range []string{"touch made.txt", `\u001b[G\u001b[K`, "touches: " + outside, `done \u001b]0;title\u0007`} {
-		if !strings.Contains(strings.ReplaceAll(out, "\n    ↳ ", ""), want) {
+		// Long lines are broken, such as one with a temporary path on macOS.
+		if !strings.Contains(strings.NewReplacer("\n    ↳ ", "", ":\n    | ", ": ").Replace(out), want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
 	}
