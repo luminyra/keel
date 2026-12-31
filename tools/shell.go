@@ -59,10 +59,10 @@ func shScope(line string, l shell.Line) keel.Scope {
 	return sc
 }
 
-// shSafe reports whether keel follows a line in full and every command of it
-// only reads.
-func shSafe(l shell.Line) bool {
-	if l.Unclear || l.Complex || len(l.Commands) == 0 {
+// shSafe reports whether line, which l is of, is plain, keel follows it in
+// full and every command of it only reads.
+func shSafe(line string, l shell.Line) bool {
+	if !shPlain(line) || l.Unclear || l.Complex || len(l.Commands) == 0 {
 		return false
 	}
 	for _, c := range l.Commands {

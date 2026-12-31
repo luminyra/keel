@@ -259,9 +259,9 @@ Path rules do not cover MCP tools, whose arguments keel does not understand: den
 
 **Shell commands that only read**, such as `ls`, `git status`, `cat file | head` or `go list`, run without approval. All else asks, and so does whatever keel does not know for certain:
 
-- Lines with syntax beyond words, quotes, plain variables such as `$HOME`, `$(...)`, operators and redirections: here-documents, arithmetic, `${x:-y}`, `$'...'`, `case`, functions, arrays, `x+=y`, `time` before a variable assignment, a word continued on the next line, and words after the target of `&>`, which a plain `sh` runs as another command.
+- Lines that are not plain: keel takes commands of words, with quotes, `$HOME`, `$(...)` and globs, joined by `|`, `&&`, `||`, `;` and new lines, input from a file with `<`, and output to `/dev/null` or with `2>&1`. Anything else asks, though it may only read: `if` and loops, `( )` and `{ }`, `&`, `time`, `LANG=C ls`, here-documents, backticks, arithmetic, `${x:-y}`, `$'...'` and lines continued with `\`.
 - Options that keel does not know to be harmless, and those that write or run programs (`sort --compress-program`, `rg --pre`, `git grep -O`, `go list -toolexec`, `tree -o`).
-- Commands named by a path outside `/bin`, `/usr/bin`, `/sbin` and `/usr/sbin`, commands after variable assignments, assignments without a command (`LANG=C; ls`, but not `LANG=C ls`), and redirections to files.
+- Commands named by a path outside `/bin`, `/usr/bin`, `/sbin` and `/usr/sbin`, and redirections to files.
 - `go list` and `go doc` with a module path or version to look up, and `lsof -i @host`, as they send the name to a server.
 - For commands other than plain readers like `cat` and `grep`, words the shell expands from a glob or substitution, which could turn into such options.
 - Every command when `BashOptions.Shell` is a shell not named `bash`, `sh` or `dash`.

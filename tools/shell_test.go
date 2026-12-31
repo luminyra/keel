@@ -137,19 +137,19 @@ func TestShellSafe(t *testing.T) {
 		"go version", "go env GOPATH", "go list ./...", "go doc fmt", "node --version", "python3 -V",
 		"find . -name '*.go'", "grep -rn foo .", "rg foo", "sort a | uniq", "uniq -c in",
 		"sed -n '1,20p' file", "sed -n 5p f", "echo hi > /dev/null", "date", "env", "hostname",
-		"/bin/ls", "/usr/bin/sort a", "cd sub && ls", "LANG=C ls", "LC_ALL=C TZ=UTC sort a", "git reflog", "git reflog show", "jq . f.json",
+		"/bin/ls", "/usr/bin/sort a", "cd sub && ls", "git reflog", "git reflog show", "jq . f.json",
 		"echo $(pwd)", "stat f", "tail -n 20 log", "cat *.go", "ls $HOME", "grep foo $(git ls-files)",
 		"tree -L 2 -a", "sort -u -k2 a", "sort --unique a", "date +%s", "date -u",
 		"git grep -n foo", "git grep -e Ofoo", "go list -json ./...", "go list -deps ./...", "go doc -all fmt",
 		"git log --oneline -- '*.go'", "find . -name '*.go'", "printf '%s\n' a", "file a.png",
-		"cat file | head", `printf '%s\n' a%b "100%\n"`, "echo ${HOME}", "ls \\\n  -la", "ls *.{go,md}", "git diff HEAD@{1}", "git log -5 --stat",
+		"cat file | head", `printf '%s\n' a%b "100%\n"`, "echo ${HOME}", "ls *.{go,md}", "git diff HEAD@{1}", "git log -5 --stat",
 		"git status -sb", "git grep -n -i --word-regexp foo", "git tag -l --sort=-v:refname", "git show -s --format=%H",
 		"rg -n -g '*.go' --hidden foo src", "rg -A3 -tgo foo", "find . -type f -mtime -7 -size +10k", "find . -perm -u+x",
 		"test -f go.mod && cat go.mod", "date -d yesterday +%F", "go list -m -json all", "go list -mod=vendor ./...",
-		"go list -m -f '{{.Path}}' all", "go list -m", "go list -f {{.Module}} std", "go doc net/http.Client", "go doc x.example/y.Z",
-		"ls &>/dev/null", "ls &>/dev/null; pwd", "ls 2>&1 >/dev/null", "echo a 1>&2-", "LC_ALL=C grep 错误 $(git ls-files)\nls",
-		"time ls", "time (ls; pwd)", "! (ls)", "if (ls) then (pwd); fi", "ls | (cat; pwd)", "LANG=C time ls",
-		"wait", "uniq -c - ", "lsof -i :80", "make --version", "ls 2>&1 | head", "cat < in", "(ls; pwd) 2>/dev/null",
+		"go list -m -f '{{.Path}}' all", "go list -m", "go doc net/http.Client", "go doc x.example/y.Z",
+		"ls 2>&1 >/dev/null",
+		"grep 错误 $(git ls-files)\nls", "# what is here\nls -la\n\n# and there\nls ..", `grep "a$" f | grep "^b$|c"`, `cat a\ b`, "go list -f '{{.Module}}' std",
+		"wait", "uniq -c - ", "lsof -i :80", "make --version", "ls 2>&1 | head", "cat < in",
 	}
 	unsafe := []string{
 		"rm -rf x", "echo hi > f", "ls && rm x", "echo $(rm x)", "git commit -m x", "git push",
@@ -231,15 +231,20 @@ func TestShellSafe(t *testing.T) {
 		"make version", "python version", "node version", "bun version", "ruby version", "java version", "deno version",
 		"yarn --version", "pnpm --version", "cargo --version", "rustc --version", "dotnet --version",
 	)
+	unsafe = append(unsafe,
+		// Only reading, but not in plain syntax.
+		"LANG=C ls", "LC_ALL=C TZ=UTC sort a", "ls \\\n  -la", "ls &>/dev/null", "echo a 1>&2-", "time ls", "! ls", "(ls; pwd)",
+		"if (ls) then (pwd); fi", "for f in a; do cat a; done", "ls & pwd", "ls | (cat; pwd)", "{ ls; }", "echo `pwd`",
+	)
 	for _, line := range safe {
 		l, err := shell.Parse(line)
-		if err != nil || !shSafe(l) {
+		if err != nil || !shSafe(line, l) {
 			t.Errorf("%q should be safe (err %v)", line, err)
 		}
 	}
 	for _, line := range unsafe {
 		l, err := shell.Parse(line)
-		if err == nil && shSafe(l) {
+		if err == nil && shSafe(line, l) {
 			t.Errorf("%q should not be safe", line)
 		}
 	}

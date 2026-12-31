@@ -173,7 +173,7 @@ func (t *bashTool) Scope(call *keel.Call) (keel.Scope, error) {
 	}
 	sc := shScope(a.Command, l)
 	sc.Unsandboxed = t.o.unsandboxed(a)
-	sc.Safe = !sc.Unsandboxed && t.o.known() && shSafe(l)
+	sc.Safe = !sc.Unsandboxed && t.o.known() && shSafe(a.Command, l)
 	return sc, nil
 }
 

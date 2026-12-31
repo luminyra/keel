@@ -121,7 +121,7 @@ func (p *shProbe) check(t testing.TB, line string) (safe, clear bool) {
 	if err != nil {
 		return false, false // the call fails and nothing runs
 	}
-	safe, clear = shSafe(l), !l.Unclear
+	safe, clear = shSafe(line, l), !l.Unclear
 	listed := slices.ContainsFunc(l.Commands, func(c shell.Command) bool {
 		return len(c.Words) > 0 && (c.Words[0] == "mark" || strings.HasSuffix(c.Words[0], "=/m"))
 	})
