@@ -116,7 +116,7 @@ func TestShellRulesSeeCommands(t *testing.T) {
 	push := shRule(t, keel.Deny, "Bash(git push *)")
 	for line, ran := range map[string]bool{
 		"git {push,origin,main}": false, "git pu{sh,x}": false, "git push{,x}": false, "sudo git {push,x}": false, "/usr/bin/git {push,x}": false,
-		"git p{u..u}sh": false, "git log{,x}": true, "echo {push,x}": true, "sudo mkdir -p a/{b,c}": true, "echo git '{push,x}'": true,
+		"git p{u..u}sh": false, "git log{,x}": true, "echo {push,x}": true, "sudo -n true a/{b,c}": true, "echo git '{push,x}'": true,
 		"A={x,y} git {push,origin,main}": false, "env A={x,y} git {push,origin,main}": false, "A={x,y} git log{,x}": true, "env A={x,y} git log": true,
 		"env echo" + strings.Repeat(" push", 100): true, "echo" + strings.Repeat(" push", 5000): true, "LANG=C time echo push": true,
 	} {

@@ -29,6 +29,19 @@ func TestIn(t *testing.T) {
 			t.Errorf("In(%s) = %v", file, got)
 		}
 	}
+	// A system directory with a link, as /usr/bin/ls is on Ubuntu 26.04.
+	system := SystemDirs
+	SystemDirs = []string{in("bin")}
+	defer func() { SystemDirs = system }()
+	for root, want := range map[string]bool{"/": false, dir: false, in("work"): true} {
+		if _, got := In(in("bin/to-work"), []string{root}); got != want {
+			t.Errorf("In with root %s = %v", root, got)
+		}
+	}
+	if _, got := In(in("bin/to-work"), []string{"/", in("work")}); !got {
+		t.Error("In misses the second root")
+	}
+	SystemDirs = system
 	for d, want := range map[string]bool{"work": true, "work/sub": true, "alias/sub": true, "sub": true, "bin": false, "none": false} {
 		if got := DirIn(in(d), []string{in("work")}); got != want {
 			t.Errorf("DirIn(%s) = %v", d, got)
