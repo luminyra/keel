@@ -135,11 +135,19 @@ func TestGuardExisting(t *testing.T) {
 	if _, err := run("true"); err != nil || names(t, ws) != "ok" {
 		t.Errorf("abandoned: %v, %s", err, names(t, ws))
 	}
-	cmd, err := Command(t.Context(), Policy{Mode: WorkspaceWrite}, ws, []string{"sleep", "10"})
+	cmd, err := Command(t.Context(), Policy{Mode: WorkspaceWrite}, ws, []string{"sh", "-c", "echo; exec sleep 10"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// Killed while it starts, it may leave .keel to the next command.
+	if _, err := out.Read(make([]byte, 1)); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(git, "HEAD"), nil, 0o644); err != nil {
