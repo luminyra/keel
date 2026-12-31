@@ -23,7 +23,7 @@ var shPieces = []string{
 	";", ";", "&&", "||", "|", "&", "#", " # ", "!", ">", ">>", ">&", "&>", "<", "<>", "<<<", "2", "1", "f", "/dev/null",
 	"<<E\n", "<<'E'\n", "<<-E\n", "<<E", "<<\\E", "\nE\n", "\nE", "E", "=", "[ ", "[[ ", " ]]", "if ", "then ", "fi", "do ", "done",
 	"while ", "case x in ", "esac", "for x in a; do ", "function ", "f()", "time ", "coproc ", "exit",
-	"LANG='a[$(mark)]'", "LANG", "TZ=", "${LANG@P}", "${LANG}", "${ mark; }", "${x:", "&>/dev/null ", "10", "2-3", "uniq - ",
+	"LANG=/m ", "LANG+=/m ", "x=/m ", "x[0]=/m ", "LANG='a[$(mark)]'", "LANG", "TZ=", "${LANG@P}", "${LANG}", "${ mark; }", "${x:", "&>/dev/null ", "10", "2-3", "uniq - ",
 }
 
 // shLine returns a random line.
@@ -35,8 +35,12 @@ func shLine(r *rand.Rand) string {
 	return b.String()
 }
 
-// shProbe runs a line in an empty directory. It reports whether mark ran,
-// and what the line left in the directory.
+// shAssigns are directories in which the probe has a program m that does the
+// same as mark. The paths of these programs look like assignments.
+var shAssigns = []string{"LANG=", "LANG+=", "TZ=", "x=", "x+=", "x[0]="}
+
+// shProbe runs a line in a directory that has only shAssigns. It reports
+// whether mark ran, and what the line left in the directory.
 type shProbe struct {
 	shell, dir, log string
 	env             []string
@@ -63,6 +67,10 @@ func newShProbe(t testing.TB, name string) *shProbe {
 			}
 		}
 	}
+	// Some systems have no program time.
+	if err := os.WriteFile(filepath.Join(bin, "time"), []byte("#!"+bash+"\n\"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	p.env = []string{"PATH=" + bin, "HOME=" + p.dir, "LC_ALL=C"}
 	// The probe itself must notice both.
 	if marked, left := p.run(t, "mark; echo a > f"); !marked || !slices.Equal(left, []string{"f"}) {
@@ -78,6 +86,14 @@ func (p *shProbe) run(t testing.TB, line string) (marked bool, left []string) {
 	if err := os.Mkdir(p.dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	for _, name := range shAssigns {
+		if err := os.Mkdir(filepath.Join(p.dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(filepath.Dir(p.dir), "bin", "mark"), filepath.Join(p.dir, name, "m")); err != nil {
+			t.Fatal(err)
+		}
+	}
 	_ = os.Remove(p.log)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
@@ -91,7 +107,9 @@ func (p *shProbe) run(t testing.TB, line string) (marked bool, left []string) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		left = append(left, e.Name())
+		if !slices.Contains(shAssigns, e.Name()) {
+			left = append(left, e.Name())
+		}
 	}
 	_, err = os.Stat(p.log)
 	return err == nil, left
@@ -105,7 +123,7 @@ func (p *shProbe) check(t testing.TB, line string) (safe, clear bool) {
 	}
 	safe, clear = shSafe(l), !l.Unclear
 	listed := slices.ContainsFunc(l.Commands, func(c shell.Command) bool {
-		return len(c.Words) > 0 && c.Words[0] == "mark"
+		return len(c.Words) > 0 && (c.Words[0] == "mark" || strings.HasSuffix(c.Words[0], "=/m"))
 	})
 	if !safe && (!clear || listed) {
 		return safe, clear // nothing is claimed
@@ -114,10 +132,10 @@ func (p *shProbe) check(t testing.TB, line string) (safe, clear bool) {
 	if safe && (marked || len(left) > 0) {
 		t.Errorf("%q counts as read-only, but ran mark: %v, left %q", line, marked, left)
 	}
-	// A first word that the shell expands is not a name, and test runs what
-	// its arguments say, as sh -c does.
+	// A first word that the shell expands is not a name, and test and time run
+	// what their arguments say, as sh -c does.
 	if clear && marked && !listed && !slices.ContainsFunc(l.Commands, func(c shell.Command) bool {
-		return len(c.Words) > 0 && (c.Dynamic[0] || c.Words[0] == "test" || c.Words[0] == "[")
+		return len(c.Words) > 0 && (c.Dynamic[0] || slices.Contains([]string{"test", "[", "time"}, c.Words[0]))
 	}) {
 		t.Errorf("%q runs mark, which is not among its commands: %+v", line, l.Commands)
 	}
@@ -151,6 +169,9 @@ func shAgainst(t *testing.T, p *shProbe) {
 		"ls &>/dev/null mark", "ls &>&2 mark", "ls &>>/dev/null x=1 mark", "{ ls; } &>/dev/null mark", "ls &>/dev/null 2 mark", "ls &>/dev/null; mark",
 		"LANG='a[$(mark)]'; echo $((LANG))", "LANG='a[$(mark)]'; echo ${HOME:LANG}", "LANG='a[$(mark)]'; echo ${x[LANG]}", "LANG='$(mark)'; echo ${LANG@P}",
 		"LANG='$(mark)'\necho \"${LANG@P}\"", "{ LANG='a[$(mark)]'; }; echo $((LANG))", "x='a[$(mark)]'; y=x; echo ${!y}", "echo ${ mark; }", "echo ${| mark; }",
+		"time LANG=/m ls", "LANG=C time LANG=/m ls", "2>/dev/null time LANG=/m ls", "ls | time LANG=/m ls", "! time LANG=/m ls", "time time LANG=/m ls",
+		"time 2>/dev/null LANG=/m ls", "x=1 time mark", "x=1 time LANG=/m ls", "LANG=C time ls", "LANG+=/m ls", "LANG+=/m", "x+=/m ls", "x[0]=/m ls",
+		"x='a[$(mark)]'; y[x]=1", "x='a[$(mark)]'; y=([x]=1)", "ls() { mark; }; ls", "ls ( ) { mark; }; ls", "time() { mark; }; time", "time( \\\n) { mark; }; time",
 		"echo a >&'$(mark)'", "echo a >&\"\\`mark\\`\"", "echo a >&2026-12-31", "echo a >&1-2", "echo a >&2-", "echo a >&-", "echo a | uniq - 99999999999>/dev/null", "echo a | uniq - 10>/dev/null",
 	} {
 		p.check(t, line)

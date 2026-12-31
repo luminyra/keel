@@ -148,6 +148,7 @@ func TestShellSafe(t *testing.T) {
 		"test -f go.mod && cat go.mod", "date -d yesterday +%F", "go list -m -json all", "go list -mod=vendor ./...",
 		"go list -m -f '{{.Path}}' all", "go list -m", "go list -f {{.Module}} std", "go doc net/http.Client", "go doc x.example/y.Z",
 		"ls &>/dev/null", "ls &>/dev/null; pwd", "ls 2>&1 >/dev/null", "echo a 1>&2-", "LC_ALL=C grep 错误 $(git ls-files)\nls",
+		"time ls", "time (ls; pwd)", "! (ls)", "if (ls) then (pwd); fi", "ls | (cat; pwd)", "LANG=C time ls",
 		"wait", "uniq -c - ", "lsof -i :80", "make --version", "ls 2>&1 | head", "cat < in", "(ls; pwd) 2>/dev/null",
 	}
 	unsafe := []string{
@@ -220,6 +221,12 @@ func TestShellSafe(t *testing.T) {
 		"ls &>/dev/null rm x", "ls &>&2 rm x", "{ ls; } &>>/dev/null rm x",
 		// The number may be an argument, or the target a file.
 		"uniq - 99999999999>/dev/null", "echo a 10>/dev/null", "echo a >&2026-12-31", "echo a >&1-2",
+		// Not everywhere is time a keyword; else it runs LANG=/x.
+		"time LANG=/x ls", "LANG=C time LANG=/x ls", "2>/dev/null time LANG=/x ls", "ls | time LANG=/x ls", "time time LANG=/x ls",
+		// A plain sh runs LANG+=/x.
+		"LANG+=/x ls", "LC_ALL+=/x ls", "TZ+=C ls",
+		// Functions, which can stand for other commands.
+		"ls(){ ls|ls& }; ls", "ls () { ls; }", "ls()\n{ ls; }", "if ls() { pwd; }; then ls; fi", "time() { ls; time; }; time", "x=(ls)",
 		// Scripts, targets and tools of the project.
 		"make version", "python version", "node version", "bun version", "ruby version", "java version", "deno version",
 		"yarn --version", "pnpm --version", "cargo --version", "rustc --version", "dotnet --version",
@@ -250,6 +257,8 @@ func TestCommandScopeUnclear(t *testing.T) {
 		"echo ${ ls; }": true, "echo ${| ls; }": true, "echo ${\nls; }": true, `echo "${ ls; }"`: true,
 		"make &> log": false, "make &>> log && ls": false, "make 2>&1 &>/dev/null": false, "make &> log x": true, "make &>/dev/null x": true,
 		"make 2>&1": false, "make 10>&1": true, "make >& log": false, "make >&'$(ls)'": true, "make >&`ls`": true, "mkdir -p a/{b,c}": false,
+		"time ls": false, "time LANG=C ls": true, "LANG=C time make": false, "x=1 make": false, "x+=1 make": true, "x[y]=1": true,
+		"(cd x && make)": false, "time (make)": false, "if (make) then (make); fi": false, "make() { ls; }": true, "x=(a b)": true, "time() (ls)": true,
 		// Later lines and substitutions are read in the locale set before.
 		"LC_ALL=ja_JP.SJIS\necho 日本": true, "LC_ALL=; LANG=ja_JP.SJIS; echo $(echo 日本)": true, "export L'C'_ALL=zh_CN.GB18030\necho 日本": true,
 		"export LC_ALL=C.UTF-8\necho 日本": false, "LC_ALL=C sort 日本\nls": false, "LC_ALL=ja_JP.SJIS\necho a": false, "LC_ALL=ja_JP.SJIS sort 日本": false,

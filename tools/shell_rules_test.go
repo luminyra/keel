@@ -2,6 +2,7 @@ package tools
 
 import (
 	"encoding/json/v2"
+	"strings"
 	"testing"
 
 	"github.com/luminyra/keel"
@@ -59,7 +60,8 @@ func shRule(t *testing.T, effect keel.Effect, s string) keel.Rule {
 func TestShellNeedsApproval(t *testing.T) {
 	for _, line := range []string{
 		"comm\\\nand echo hi", "cat <<E\n$(touch x)\nE", `echo $'\'' ; touch x ; echo \'`, "test -v 'a[$(touch x)]'",
-		"echo ${x='a[$(touch y)]'} $((x))", "LANG=C\nls", "ls &>/dev/null touch x", "echo a >&2026-12-31", "go list -m x.example/y", "rg --hostname-bin=./x --hyperlink-format=default foo .",
+		"echo ${x='a[$(touch y)]'} $((x))", "LANG=C\nls", "ls &>/dev/null touch x", "echo a >&2026-12-31", "LANG=C time LANG=/x ls", "LANG+=/x ls", "ls() { pwd; }; ls",
+		"go list -m x.example/y", "rg --hostname-bin=./x --hyperlink-format=default foo .",
 	} {
 		for _, mode := range []keel.Mode{keel.ModeDefault, keel.ModePlan, keel.ModeDontAsk, keel.ModeAcceptEdits} {
 			if shOutcome(t, mode, line) {
@@ -82,6 +84,9 @@ func TestShellRulesSeeCommands(t *testing.T) {
 		"cat <<E\n$(touch x)\nE", "cat <<E\n`touch x`\nE", `echo $'\'' ; touch x ; echo \'`, "$(echo touch) x", "case a in a) touch x;; esac",
 		"LANG='a[$(touch x)]'; echo $((LANG))", "LANG='$(touch x)'; echo ${LANG@P}", "echo ${ touch x; }", "{touch,x}", "t{ouch,x} y",
 		"tou{ch,x} y", "env {touch,x}", "/usr/bin/{touch,x}", "echo a &>/dev/null touch x", "echo a >&'$(touch x)'",
+		"A=1 time touch x", "LANG=C time touch x", "A=1 time -p touch x", "time A=1 touch x", "A+=1 touch x",
+		"A={x,y} env {touch,x}", "A={x,y} t{ouch,x} y", "env A={x,y} {touch,x}", "env A={x,y} B={x,y} t{ouch,x} y",
+		"env" + strings.Repeat(" A=1", 17) + " touch x", "env" + strings.Repeat(" A=1", 17) + " {touch,x}", "env" + strings.Repeat(" A=1", 5000) + " touch x",
 	} {
 		for _, effect := range []keel.Effect{keel.Deny, keel.Ask} {
 			if shOutcome(t, keel.ModeBypass, line, shRule(t, effect, "Bash(touch *)")) {
@@ -112,6 +117,8 @@ func TestShellRulesSeeCommands(t *testing.T) {
 	for line, ran := range map[string]bool{
 		"git {push,origin,main}": false, "git pu{sh,x}": false, "git push{,x}": false, "sudo git {push,x}": false, "/usr/bin/git {push,x}": false,
 		"git p{u..u}sh": false, "git log{,x}": true, "echo {push,x}": true, "sudo mkdir -p a/{b,c}": true, "echo git '{push,x}'": true,
+		"A={x,y} git {push,origin,main}": false, "env A={x,y} git {push,origin,main}": false, "A={x,y} git log{,x}": true, "env A={x,y} git log": true,
+		"env echo" + strings.Repeat(" push", 100): true, "echo" + strings.Repeat(" push", 5000): true, "LANG=C time echo push": true,
 	} {
 		if shOutcome(t, keel.ModeBypass, line, push) != ran {
 			t.Errorf("%q: ran = %v, want %v", line, !ran, ran)

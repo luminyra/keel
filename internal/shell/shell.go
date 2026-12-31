@@ -23,9 +23,9 @@ type Command struct {
 	// the line does not show: a parameter, a command substitution, braces
 	// or an unquoted glob.
 	Dynamic []bool
-	// Open are the words up to the first brace expansion, such as {a,b},
-	// if there is one. The last is what its word has before the brace.
-	Open []string
+	// Braces has, for each word, the length of what is before its first
+	// brace expansion, such as {a,b}, or -1 if it has none.
+	Braces []int
 	// Assigns reports leading variable assignments that can change what a
 	// command runs: any without a command, which hold for the rest of the
 	// line, and those before one other than harmless ones such as LANG.
@@ -89,7 +89,9 @@ var closers = map[string]bool{"fi": true, "done": true, "esac": true, "}": true}
 // special are reserved words that start syntax of its own.
 var special = map[string]bool{"case": true, "function": true, "coproc": true, "[[": true}
 
-var assignment = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)(\[[^]]*\])?\+?=`)
+// assignment is the start of an assignment word. A plain sh takes one with the
+// second part, a subscript or a plus sign, for the name of a program.
+var assignment = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)((?:\[[^]]*\])?\+?)=`)
 
 // harmlessVars are variables whose assignment before a command changes
 // nothing it runs or writes. LC_* variables count too. Without a command
@@ -144,6 +146,7 @@ type frame struct {
 	words    []string
 	spans    [][2]int // the source of each word
 	dynamic  []bool
+	braces   []int
 	word     []byte // the word being read, unquoted
 	inWord   bool
 	dyn      bool // the word being read is dynamic
@@ -151,8 +154,6 @@ type frame struct {
 	braced   bool // it had one
 	braceAt  int  // where in word the first of them is
 	expands  bool // they are an expansion
-	open     int  // how many words come before the first with an expansion, or -1
-	openWord string
 	both     bool // the command had &>
 	wordAt   int  // where the word being read starts
 	redirect int  // the next word is 1 an output target, 2 an input target, 3 that of >&
@@ -176,7 +177,7 @@ func (p *parser) list(sub bool) ([]Command, error) {
 		return nil, errDepth
 	}
 	defer func() { p.depth-- }()
-	f := &frame{parser: p, redirAt: -1, open: -1}
+	f := &frame{parser: p, redirAt: -1}
 	parens := 0
 	for p.i < len(p.src) {
 		c := p.src[p.i]
@@ -248,6 +249,10 @@ func (p *parser) list(sub bool) ([]Command, error) {
 				}
 			} else if parens--; parens < 0 {
 				p.unclear, parens = true, 0
+			}
+			f.endWord()
+			if c == '(' && (f.named() || emptyParens.MatchString(p.src[p.i:])) {
+				p.unclear = true // name() defines a function, name=() an array
 			}
 			f.endCommand()
 			p.i++
@@ -352,15 +357,25 @@ func (f *frame) endWord() {
 		if f.both {
 			f.unclear = true
 		}
-		if f.expands && f.open < 0 {
-			f.open, f.openWord = len(f.words), w[:f.braceAt]
+		brace := -1
+		if f.expands {
+			brace = f.braceAt
 		}
 		f.words = append(f.words, w)
 		f.spans = append(f.spans, [2]int{f.wordAt, f.i})
 		f.dynamic = append(f.dynamic, f.dyn)
+		f.braces = append(f.braces, brace)
 		return
 	}
 	f.redirect, f.redirEnd = 0, f.i
+}
+
+// emptyParens are the parentheses of a function definition.
+var emptyParens = regexp.MustCompile(`^\((?:[ \t]|\\\n)*\)`)
+
+// named reports whether the current command has a word other than keywords.
+func (f *frame) named() bool {
+	return slices.ContainsFunc(f.spans, func(s [2]int) bool { return !keywords[f.src[s[0]:s[1]]] })
 }
 
 var fdVariable = regexp.MustCompile(`^\{\w+\}$`)
@@ -765,15 +780,22 @@ func match(s string, from int, open, close byte) (int, error) {
 // endCommand finishes the current command and its substitutions.
 func (f *frame) endCommand() {
 	f.endWord()
-	words, spans, dynamic := f.words, f.spans, f.dynamic
+	words, spans, dynamic, braces := f.words, f.spans, f.dynamic, f.braces
 	// Keywords and assignments are such only without quotes.
 	raw := func() string { return f.src[spans[0][0]:spans[0][1]] }
 	// Drop keywords and harmless leading assignments. Other assignments
 	// stay in the text.
 	from, to, assigns := -1, 0, false
 	first, last := -1, 0 // the assignments, with harmless ones
+	timed := false       // the word before is time
 	for len(words) > 0 {
-		if assignment.MatchString(raw()) {
+		if m := assignment.FindStringSubmatch(raw()); m != nil {
+			// Where time is not a keyword, as in a plain sh, after a pipe or
+			// after another assignment, it is a program that runs the next
+			// word, even one such as LANG=/x.
+			if timed || m[2] != "" {
+				f.unclear = true
+			}
 			if first < 0 {
 				first = spans[0][0]
 			}
@@ -788,7 +810,8 @@ func (f *frame) endCommand() {
 		} else if !keywords[raw()] || from >= 0 {
 			break
 		}
-		words, spans, dynamic = words[1:], spans[1:], dynamic[1:]
+		timed = raw() == "time"
+		words, spans, dynamic, braces = words[1:], spans[1:], dynamic[1:], braces[1:]
 	}
 	if len(words) == 0 && first >= 0 {
 		assigns, from, to = true, first, last
@@ -805,10 +828,7 @@ func (f *frame) endCommand() {
 		if len(spans) > 0 {
 			to = spans[len(spans)-1][1]
 		}
-		c.Words, c.Dynamic = slices.Clone(words), slices.Clone(dynamic)
-		if n := f.open - (len(f.words) - len(words)); f.open >= 0 && n >= 0 {
-			c.Open = append(slices.Clone(words[:n]), f.openWord)
-		}
+		c.Words, c.Dynamic, c.Braces = slices.Clone(words), slices.Clone(dynamic), slices.Clone(braces)
 		c.Text = strings.TrimSpace(f.src[from:to])
 		f.out = append(f.out, c)
 	case f.writes:
@@ -817,6 +837,6 @@ func (f *frame) endCommand() {
 		f.out = append(f.out, c)
 	}
 	f.out = append(f.out, f.cmds...)
-	f.words, f.spans, f.dynamic, f.cmds, f.writes, f.redirect, f.redirAt = nil, nil, nil, nil, false, 0, -1
-	f.open, f.both = -1, false
+	f.words, f.spans, f.dynamic, f.braces, f.cmds = nil, nil, nil, nil, nil
+	f.writes, f.redirect, f.redirAt, f.both = false, 0, -1, false
 }

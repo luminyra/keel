@@ -387,13 +387,19 @@ func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdic
 // wrappers are commands that run the one in their arguments.
 var wrappers = map[string]bool{
 	"command": true, "builtin": true, "exec": true, "env": true, "nohup": true, "nice": true, "timeout": true,
-	"setsid": true, "stdbuf": true, "xargs": true, "sudo": true, "doas": true,
+	"setsid": true, "stdbuf": true, "time": true, "xargs": true, "sudo": true, "doas": true,
 }
+
+// maxSpelled is about how much text spelled returns for the arguments of
+// wrappers beyond the first ones.
+const maxSpelled = 256 << 10
 
 // spelled returns commands and the other ways to spell them that deny and ask
 // rules cover. For those with a brace expansion, open has the text before it.
+// If out does not have all, open has an empty text, which may be any command.
 func spelled(commands []string) (out, open []string) {
 	out = slices.Clone(commands)
+	size := 0
 	add := func(list, words []string) []string {
 		list = append(list, strings.Join(words, " "))
 		if name := path.Base(words[0]); name != words[0] {
@@ -407,17 +413,22 @@ func spelled(commands []string) (out, open []string) {
 			continue
 		}
 		// The others are those of substitutions, which are listed already.
-		words, before := l.Commands[0].Words, l.Commands[0].Open
-		for n := 0; ; {
+		words, braces := l.Commands[0].Words, l.Commands[0].Braces
+		for n := 0; ; n++ {
 			out = add(out, words)
-			if n < len(before) {
-				open = add(open, before[n:])
+			size += len(out[len(out)-1])
+			if i := slices.IndexFunc(braces, func(b int) bool { return b >= 0 }); i >= 0 {
+				open = add(open, append(slices.Clone(words[:i]), words[i][:braces[i]]))
 			}
 			// Which argument is the command depends on the options before.
-			if n == 0 && !wrappers[path.Base(words[0])] || n == 16 || len(words) == 1 {
+			if n == 0 && !wrappers[path.Base(words[0])] || len(words) == 1 {
 				break
 			}
-			words, n = words[1:], n+1
+			if n >= 16 && size > maxSpelled {
+				open = append(open, "")
+				break
+			}
+			words, braces = words[1:], braces[1:]
 		}
 	}
 	return out, open
