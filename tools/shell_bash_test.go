@@ -23,6 +23,7 @@ var shPieces = []string{
 	";", ";", "&&", "||", "|", "&", "#", " # ", "!", ">", ">>", ">&", "&>", "<", "<>", "<<<", "2", "1", "f", "/dev/null",
 	"<<E\n", "<<'E'\n", "<<-E\n", "<<E", "<<\\E", "\nE\n", "\nE", "E", "=", "[ ", "[[ ", " ]]", "if ", "then ", "fi", "do ", "done",
 	"while ", "case x in ", "esac", "for x in a; do ", "function ", "f()", "time ", "coproc ", "exit",
+	"LANG='a[$(mark)]'", "LANG", "TZ=", "${LANG@P}", "${LANG}", "${ mark; }", "${x:", "&>/dev/null ", "10", "2-3", "uniq - ",
 }
 
 // shLine returns a random line.
@@ -37,17 +38,17 @@ func shLine(r *rand.Rand) string {
 // shProbe runs a line in an empty directory. It reports whether mark ran,
 // and what the line left in the directory.
 type shProbe struct {
-	bash, dir, log string
-	env            []string
+	shell, dir, log string
+	env             []string
 }
 
-func newShProbe(t testing.TB) *shProbe {
-	bash, err := exec.LookPath("bash")
+func newShProbe(t testing.TB, name string) *shProbe {
+	bash, err := exec.LookPath(name)
 	if err != nil {
-		t.Skip("bash is not installed")
+		t.Skip(name + " is not installed")
 	}
 	root := t.TempDir()
-	p := &shProbe{bash: bash, dir: filepath.Join(root, "work"), log: filepath.Join(root, "log")}
+	p := &shProbe{shell: bash, dir: filepath.Join(root, "work"), log: filepath.Join(root, "log")}
 	bin := filepath.Join(root, "bin")
 	if err := os.Mkdir(bin, 0o755); err != nil {
 		t.Fatal(err)
@@ -55,7 +56,7 @@ func newShProbe(t testing.TB) *shProbe {
 	if err := os.WriteFile(filepath.Join(bin, "mark"), []byte("#!"+bash+"\necho x >> '"+p.log+"'\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"ls", "cat", "comm"} {
+	for _, name := range []string{"ls", "cat", "comm", "uniq"} {
 		if from, err := exec.LookPath(name); err == nil {
 			if err := os.Symlink(from, filepath.Join(bin, name)); err != nil {
 				t.Fatal(err)
@@ -80,7 +81,7 @@ func (p *shProbe) run(t testing.TB, line string) (marked bool, left []string) {
 	_ = os.Remove(p.log)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, p.bash, "-c", line)
+	cmd := exec.CommandContext(ctx, p.shell, "-c", line)
 	cmd.Dir, cmd.Env, cmd.WaitDelay = p.dir, p.env, time.Second
 	bashGroup(cmd)
 	cmd.Cancel = func() error { return bashKill(cmd) }
@@ -96,7 +97,7 @@ func (p *shProbe) run(t testing.TB, line string) (marked bool, left []string) {
 	return err == nil, left
 }
 
-// check compares what keel says about a line with what bash does.
+// check compares what keel says about a line with what the shell does.
 func (p *shProbe) check(t testing.TB, line string) (safe, clear bool) {
 	l, err := shell.Parse(line)
 	if err != nil {
@@ -124,9 +125,14 @@ func (p *shProbe) check(t testing.TB, line string) (safe, clear bool) {
 }
 
 // The lines of the read-only shortcut and the commands listed for rules are
-// compared with a real bash.
+// compared with a real bash, and with dash as a plain sh.
 func TestShellAgainstBash(t *testing.T) {
-	p := newShProbe(t)
+	for _, name := range []string{"bash", "dash"} {
+		t.Run(name, func(t *testing.T) { shAgainst(t, newShProbe(t, name)) })
+	}
+}
+
+func shAgainst(t *testing.T, p *shProbe) {
 	for _, line := range []string{
 		"comm\\\nand mark", "ls\\\n;mark", "ls &\\\n& mark", "$\\\n(mark)", "\"$\\\n(mark)\"", "cat <\\\n<E\n$(mark)\nE",
 		"cat <<E\n$(mark)\nE", "cat <<E\n`mark`\nE", "cat <<'E'\n$(mark)\nE", "cat <<\\E\n$(mark)\nE", "cat <<'E'\nx\nE\nmark",
@@ -142,6 +148,10 @@ func TestShellAgainstBash(t *testing.T) {
 		"i\\\nf mark; then ls; fi", "if mark; then ls; fi", "for x in a; do mark; done", "x=(`mark`)", "x=1 mark", "LANG=C mark",
 		`"ma"rk`, `m\ark`, "echo `echo \\`mark\\``", "echo \"`echo \"$(mark)\"`\"", "echo <(mark)", "true | mark", "true & mark",
 		"echo $(cat <<'E'\n) ; mark ; echo '\nE\n)", "echo $(cat <<E\n$(mark)\nE\n)", "cat <<< $(mark)", "exit; mark",
+		"ls &>/dev/null mark", "ls &>&2 mark", "ls &>>/dev/null x=1 mark", "{ ls; } &>/dev/null mark", "ls &>/dev/null 2 mark", "ls &>/dev/null; mark",
+		"LANG='a[$(mark)]'; echo $((LANG))", "LANG='a[$(mark)]'; echo ${HOME:LANG}", "LANG='a[$(mark)]'; echo ${x[LANG]}", "LANG='$(mark)'; echo ${LANG@P}",
+		"LANG='$(mark)'\necho \"${LANG@P}\"", "{ LANG='a[$(mark)]'; }; echo $((LANG))", "x='a[$(mark)]'; y=x; echo ${!y}", "echo ${ mark; }", "echo ${| mark; }",
+		"echo a >&'$(mark)'", "echo a >&\"\\`mark\\`\"", "echo a >&2026-12-31", "echo a >&1-2", "echo a >&2-", "echo a >&-", "echo a | uniq - 99999999999>/dev/null", "echo a | uniq - 10>/dev/null",
 	} {
 		p.check(t, line)
 	}
@@ -168,14 +178,44 @@ func TestShellAgainstBash(t *testing.T) {
 }
 
 func FuzzShellAgainstBash(f *testing.F) {
-	p := newShProbe(f)
+	probes := []*shProbe{newShProbe(f, "bash")}
+	if _, err := exec.LookPath("dash"); err == nil {
+		probes = append(probes, newShProbe(f, "dash"))
+	}
 	for seed := range uint64(8) {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, seed uint64) {
 		r := rand.New(rand.NewPCG(seed, 0))
 		for range 50 {
-			p.check(t, shLine(r))
+			line := shLine(r)
+			for _, p := range probes {
+				p.check(t, line)
+			}
 		}
 	})
+}
+
+// Lines after a change of the locale are read in its encoding, in which the
+// end of a character may be a backslash.
+func TestShellLocale(t *testing.T) {
+	p := newShProbe(t, "bash")
+	loc := t.TempDir()
+	if def, err := exec.LookPath("localedef"); err == nil {
+		// It fails with a warning, but writes the locale.
+		_ = exec.Command(def, "-c", "-i", "ja_JP", "-f", "SHIFT_JIS", filepath.Join(loc, "ja_JP.SJIS")).Run()
+	}
+	if entries, _ := os.ReadDir(loc); len(entries) > 0 {
+		p.env = append(p.env, "LOCPATH="+loc)
+	}
+	const text = "echo Á\\\\' ; mark ; echo \\'"
+	if marked, _ := p.run(t, "LC_ALL=ja_JP.SJIS\n"+text); !marked {
+		t.Skip("no locale to test with")
+	}
+	for _, line := range []string{
+		"LC_ALL=ja_JP.SJIS\n" + text, "LC_ALL=; LC_CTYPE=ja_JP.SJIS\n" + text, "LC_ALL=ja_JP.SJIS; echo \"$(" + text + ")\"",
+		"LC_ALL=ja_JP.SJIS export LC_ALL\n" + text, "unset LC_ALL; echo ${LANG:=ja_JP.SJIS}\n" + text, "LC_ALL=ja_JP.SJIS ls\n" + text,
+	} {
+		p.check(t, line)
+	}
 }

@@ -13,12 +13,12 @@ import (
 // written, at the operators && || ; | & and newlines. Commands inside
 // $(...), backticks, <(...), subshell parentheses, here-documents and those
 // nested in ${...} and $((...)) are listed as commands of their own. Keywords
-// such as "if" and "do" are left out, and so are leading assignments of
-// harmless variables such as LANG and TZ; other assignments stay part of the
-// command, so that a rule for "git diff" does not cover
-// "GIT_EXTERNAL_DIFF=x git diff". A redirection to a file that belongs to no
-// command, or to a group of them, is listed by itself. It fails on
-// unterminated quotes and substitutions.
+// such as "if" and "do" are left out, and so are assignments of harmless
+// variables such as LANG and TZ before a command; other assignments stay part
+// of the command, so that a rule for "git diff" does not cover
+// "GIT_EXTERNAL_DIFF=x git diff". Assignments without a command are listed,
+// and so is a redirection to a file that belongs to no command, or to a group
+// of them. It fails on unterminated quotes and substitutions.
 //
 // The list may lack commands when the line has syntax that keel does not
 // follow in full. For permission rules, use [CommandScope], which says so.
@@ -231,11 +231,12 @@ var shFindValue = regexp.MustCompile(`^-([0-9]+[A-Za-z]*|[ugoa]+[=+][rwxXst]+)$`
 
 // shGoFlags are the flags of go subcommands that neither write nor run
 // anything. Not here for list: -export and -compiled, which build packages,
-// and -toolexec and -exec. Not for doc: -http, which downloads and runs a
+// and -toolexec and -exec, nor -u, -versions and -retracted, which ask the
+// module proxy. Not for doc: -http, which downloads and runs a
 // documentation server. Not for env: -w and -u.
 var shGoFlags = map[string]map[string]bool{
 	"version": shLong("m v json"),
-	"list":    shLong("json deps m u versions f test find e tags mod retracted reuse"),
+	"list":    shLong("json deps m f test find e tags mod reuse"),
 	"doc":     shLong("all c cmd short src u"),
 	"env":     shLong("json changed"),
 }
@@ -280,8 +281,10 @@ func shReadOnly(w []string, dynamic []bool) bool {
 		// -p assigns a variable.
 		return !slices.ContainsFunc(args, func(a string) bool { return strings.Trim(a, shDigits+"%") != "" })
 	case "lsof":
-		// -D writes a cache file.
-		return !slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "-") && strings.Contains(a, "D") })
+		// -D writes a cache file, and -i @host looks up the name.
+		return !slices.ContainsFunc(args, func(a string) bool {
+			return strings.HasPrefix(a, "-") && strings.Contains(a, "D") || strings.Contains(a, "@")
+		})
 	case "printf":
 		// -v and %n assign a variable, such as PATH for the next command.
 		return len(args) == 0 || !strings.HasPrefix(args[0], "-v") && !slices.ContainsFunc(args, shPrintfAssigns.MatchString)
@@ -340,20 +343,60 @@ func shReadOnly(w []string, dynamic []bool) bool {
 	return false
 }
 
-// shGoReadOnly reports whether a go command only reads.
+// shGoValued are the flags of go list whose value may be the next argument.
+var shGoValued = shLong("f tags reuse")
+
+// shGoModule finds the function of go list's templates that downloads a
+// module.
+var shGoModule = regexp.MustCompile(`(?s)\{\{.*\bmodule\b`)
+
+// shGoReadOnly reports whether a go command only reads, and does not send
+// names from its arguments to a module proxy or the host in them.
 func shGoReadOnly(args []string) bool {
 	if len(args) == 0 {
 		return false
 	}
-	known, ok := shGoFlags[args[0]]
-	return ok && !slices.ContainsFunc(args[1:], func(a string) bool {
-		if !strings.HasPrefix(a, "-") {
+	sub, args := args[0], args[1:]
+	known, ok := shGoFlags[sub]
+	if !ok {
+		return false
+	}
+	modules, names := false, []string(nil)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if shGoModule.MatchString(a) {
 			return false
 		}
+		if !strings.HasPrefix(a, "-") {
+			names = append(names, a)
+			continue
+		}
 		// Flags take one or two dashes.
-		name, value, _ := strings.Cut(strings.TrimPrefix(a[1:], "-"), "=")
+		name, value, set := strings.Cut(strings.TrimPrefix(a[1:], "-"), "=")
 		// -mod=mod updates go.mod.
-		return !known[name] || name == "mod" && value != "readonly" && value != "vendor"
+		if !known[name] || name == "mod" && value != "readonly" && value != "vendor" {
+			return false
+		}
+		modules = modules || name == "m"
+		// After the first package there are no flags with values any more.
+		if sub == "list" && !set && len(names) == 0 && shGoValued[name] && i+1 < len(args) {
+			i++
+			if shGoModule.MatchString(args[i]) {
+				return false
+			}
+		}
+	}
+	return !slices.ContainsFunc(names, func(a string) bool {
+		switch sub {
+		case "doc":
+			return strings.Contains(a, "@") // package@version
+		case "list":
+			// The path of a package that is not in the standard library starts
+			// with a host.
+			host, _, _ := strings.Cut(a, "/")
+			return modules && a != "all" || strings.Contains(a, "@") || strings.Trim(host, ".") != "" && strings.Contains(host, ".")
+		}
+		return false
 	})
 }
 

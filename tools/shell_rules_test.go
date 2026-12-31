@@ -59,7 +59,7 @@ func shRule(t *testing.T, effect keel.Effect, s string) keel.Rule {
 func TestShellNeedsApproval(t *testing.T) {
 	for _, line := range []string{
 		"comm\\\nand echo hi", "cat <<E\n$(touch x)\nE", `echo $'\'' ; touch x ; echo \'`, "test -v 'a[$(touch x)]'",
-		"echo ${x='a[$(touch y)]'} $((x))", "rg --hostname-bin=./x --hyperlink-format=default foo .",
+		"echo ${x='a[$(touch y)]'} $((x))", "LANG=C\nls", "ls &>/dev/null touch x", "echo a >&2026-12-31", "go list -m x.example/y", "rg --hostname-bin=./x --hyperlink-format=default foo .",
 	} {
 		for _, mode := range []keel.Mode{keel.ModeDefault, keel.ModePlan, keel.ModeDontAsk, keel.ModeAcceptEdits} {
 			if shOutcome(t, mode, line) {
@@ -80,6 +80,8 @@ func TestShellRulesSeeCommands(t *testing.T) {
 	for _, line := range []string{
 		"touch x", "'touch' x", `t\ouch x`, "to\\\nuch x", "/usr/bin/touch x", "A=1 touch x", "ls; touch x", "echo $(touch x)",
 		"cat <<E\n$(touch x)\nE", "cat <<E\n`touch x`\nE", `echo $'\'' ; touch x ; echo \'`, "$(echo touch) x", "case a in a) touch x;; esac",
+		"LANG='a[$(touch x)]'; echo $((LANG))", "LANG='$(touch x)'; echo ${LANG@P}", "echo ${ touch x; }", "{touch,x}", "t{ouch,x} y",
+		"tou{ch,x} y", "env {touch,x}", "/usr/bin/{touch,x}", "echo a &>/dev/null touch x", "echo a >&'$(touch x)'",
 	} {
 		for _, effect := range []keel.Effect{keel.Deny, keel.Ask} {
 			if shOutcome(t, keel.ModeBypass, line, shRule(t, effect, "Bash(touch *)")) {
@@ -98,7 +100,24 @@ func TestShellRulesSeeCommands(t *testing.T) {
 		t.Error("a rule for another command stopped the call")
 	}
 	// An allow rule covers only commands that are certain to be all.
-	if shOutcome(t, keel.ModeDefault, "echo $'\\'' ; touch x ; echo \\'", shRule(t, keel.Allow, "Bash(echo *)")) {
-		t.Error("an allow rule covers a line that is not clear")
+	for _, line := range []string{
+		"echo $'\\'' ; touch x ; echo \\'", "LANG='a[$(touch x)]'; echo $((LANG))", "echo $((LANG))", "echo ${LANG@P}", "echo ${ touch x; }",
+	} {
+		if shOutcome(t, keel.ModeDefault, line, shRule(t, keel.Allow, "Bash(echo *)")) {
+			t.Errorf("an allow rule covers %q", line)
+		}
+	}
+	// A brace expansion counts for the rules that it may match.
+	push := shRule(t, keel.Deny, "Bash(git push *)")
+	for line, ran := range map[string]bool{
+		"git {push,origin,main}": false, "git pu{sh,x}": false, "git push{,x}": false, "sudo git {push,x}": false, "/usr/bin/git {push,x}": false,
+		"git p{u..u}sh": false, "git log{,x}": true, "echo {push,x}": true, "sudo mkdir -p a/{b,c}": true, "echo git '{push,x}'": true,
+	} {
+		if shOutcome(t, keel.ModeBypass, line, push) != ran {
+			t.Errorf("%q: ran = %v, want %v", line, !ran, ran)
+		}
+	}
+	if !shOutcome(t, keel.ModeDefault, "echo {a,b} ${x:-y}", shRule(t, keel.Allow, "Bash(echo *)"), push) {
+		t.Error("an allow rule does not cover a brace expansion")
 	}
 }

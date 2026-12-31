@@ -13,8 +13,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - In the Linux `workspace-write` sandbox, processes that a command leaves behind end with it; use `run_in_background` for those. Commands fail if `.git` or `.keel` of a workspace is a symbolic link.
-- Bash runs without approval only lines that keel understands in full. Here-documents, arithmetic, `${x:-y}` and its like, `$'...'`, words continued on the next line, options that keel does not know, and shells not named `bash`, `sh` or `dash` need approval. Plain lines such as `git status`, `ls`, `grep` and `cat file | head` run as before.
-- When a line has syntax that keel does not follow, allow rules with a pattern do not cover it, and if there are deny or ask rules with a pattern for Bash, it asks in every mode; `plan` and `dontAsk` deny it.
+- Bash runs without approval only lines that keel understands in full. Here-documents, arithmetic, `${x:-y}` and its like, `$'...'`, words continued on the next line, assignments without a command, options that keel does not know, `go list` and `go doc` with modules to look up, and shells not named `bash`, `sh` or `dash` need approval. Plain lines such as `git status`, `ls`, `grep` and `cat file | head` run as before.
+- When a line has syntax that keel does not follow, allow rules with a pattern do not cover it, and if there are deny or ask rules with a pattern for Bash, it asks in every mode; `plan` and `dontAsk` deny it. Among this syntax are arithmetic with variables, `${x@P}`, `${!x}`, words after the target of `&>`, and text that is not ASCII after a change of the locale. A brace expansion such as `git {push,x}` asks if a deny or ask rule may match it.
+- `SplitCommands` lists assignments that have no command, also of harmless variables: `LANG=C; ls` is two commands.
 
 ### Fixed
 

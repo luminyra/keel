@@ -13,7 +13,8 @@ import (
 type Command struct {
 	// Text is the command as written, without keywords, harmless leading
 	// assignments and the redirections around it. That of a redirection
-	// without a command is the redirection.
+	// without a command is the redirection, and that of assignments without
+	// a command are these, harmless or not.
 	Text string
 	// Words are the command's words with quotes removed; assignments before
 	// it and redirection targets are not words.
@@ -22,8 +23,12 @@ type Command struct {
 	// the line does not show: a parameter, a command substitution, braces
 	// or an unquoted glob.
 	Dynamic []bool
-	// Assigns reports leading variable assignments other than harmless
-	// ones such as LANG, which can change what a command runs.
+	// Open are the words up to the first brace expansion, such as {a,b},
+	// if there is one. The last is what its word has before the brace.
+	Open []string
+	// Assigns reports leading variable assignments that can change what a
+	// command runs: any without a command, which hold for the rest of the
+	// line, and those before one other than harmless ones such as LANG.
 	Assigns bool
 	// Writes reports an output redirection to a file other than
 	// /dev/null.
@@ -65,6 +70,9 @@ func Parse(line string) (Line, error) {
 		// The error may be this package's own.
 		cmds = []Command{{Text: strings.TrimSpace(line)}}
 	}
+	if recodes(line) {
+		p.unclear = true
+	}
 	return Line{Commands: cmds, Unclear: p.unclear, Complex: p.complex}, nil
 }
 
@@ -84,7 +92,9 @@ var special = map[string]bool{"case": true, "function": true, "coproc": true, "[
 var assignment = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)(\[[^]]*\])?\+?=`)
 
 // harmlessVars are variables whose assignment before a command changes
-// nothing it runs or writes. LC_* variables count too.
+// nothing it runs or writes. LC_* variables count too. Without a command
+// they are not harmless: the shell itself goes by the locale, and evaluates
+// values in arithmetic.
 var harmlessVars = map[string]bool{
 	"LANG": true, "LANGUAGE": true, "TZ": true, "NO_COLOR": true, "FORCE_COLOR": true,
 	"CLICOLOR": true, "CLICOLOR_FORCE": true, "COLUMNS": true, "LINES": true,
@@ -94,6 +104,22 @@ var harmlessVars = map[string]bool{
 func harmless(word string) bool {
 	m := assignment.FindStringSubmatch(word)
 	return m != nil && m[2] == "" && (harmlessVars[m[1]] || strings.HasPrefix(m[1], "LC_"))
+}
+
+var (
+	unquote     = strings.NewReplacer("\\\n", "", `\`, "", "'", "", `"`, "")
+	localeVar   = regexp.MustCompile(`\b(?:LANG\b|LC_)`)
+	plainLocale = regexp.MustCompile(`\b(?:LANG|LC_[A-Z]+)=(?:C|POSIX|\w+\.(?i:utf-?8))(?:[\s;]|$)`)
+)
+
+// recodes reports whether the shell may read a part of the line in another
+// character encoding than the rest. It reads later lines and substitutions
+// only after it ran what is before them. In some encodings the end of a
+// character looks like a backslash or another special character.
+func recodes(line string) bool {
+	return strings.ContainsAny(line, "\n`(") &&
+		strings.ContainsFunc(line, func(r rune) bool { return r > 0x7f }) &&
+		localeVar.MatchString(plainLocale.ReplaceAllString(unquote.Replace(line), ""))
 }
 
 type flags struct{ unclear, complex bool }
@@ -123,8 +149,13 @@ type frame struct {
 	dyn      bool // the word being read is dynamic
 	brace    int  // open braces in the word being read
 	braced   bool // it had one
+	braceAt  int  // where in word the first of them is
+	expands  bool // they are an expansion
+	open     int  // how many words come before the first with an expansion, or -1
+	openWord string
+	both     bool // the command had &>
 	wordAt   int  // where the word being read starts
-	redirect int  // the next word is 1 an output target, 2 an input target
+	redirect int  // the next word is 1 an output target, 2 an input target, 3 that of >&
 	redirAt  int  // where the command's first redirection starts, or -1
 	redirEnd int
 	writes   bool
@@ -145,7 +176,7 @@ func (p *parser) list(sub bool) ([]Command, error) {
 		return nil, errDepth
 	}
 	defer func() { p.depth-- }()
-	f := &frame{parser: p, redirAt: -1}
+	f := &frame{parser: p, redirAt: -1, open: -1}
 	parens := 0
 	for p.i < len(p.src) {
 		c := p.src[p.i]
@@ -221,8 +252,10 @@ func (p *parser) list(sub bool) ([]Command, error) {
 			f.endCommand()
 			p.i++
 		case c == '&' && p.peek(1) == '>':
-			// &> and &>> redirect both outputs.
+			// &> and &>> redirect both outputs. A plain sh ends the command at
+			// the "&", so that words after the target are another one.
 			f.endWord()
+			f.both = true
 			f.redirects(p.i)
 			p.i++
 			f.redirOut()
@@ -258,7 +291,7 @@ func (p *parser) peek(n int) byte {
 // begin starts a word at the current position if none is being read.
 func (f *frame) begin() {
 	if !f.inWord {
-		f.inWord, f.wordAt, f.word, f.dyn, f.brace, f.braced = true, f.i, f.word[:0], false, 0, false
+		f.inWord, f.wordAt, f.word, f.dyn, f.brace, f.braced, f.expands = true, f.i, f.word[:0], false, 0, false, false
 	}
 }
 
@@ -271,11 +304,13 @@ func (f *frame) plain(c byte) {
 		f.dyn = true
 	case c == '{':
 		f.brace++
-		f.braced = true
+		if !f.braced {
+			f.braced, f.braceAt = true, len(f.word)
+		}
 	case c == '}':
 		f.brace = max(f.brace-1, 0)
 	case c == ',' && f.braced, c == '.' && f.brace > 0 && f.src[f.i-1] == '.':
-		f.dyn = true // {a,b} or {1..3}
+		f.dyn, f.expands = true, true // {a,b} or {1..3}
 	}
 	f.word = append(f.word, c)
 }
@@ -298,6 +333,12 @@ func (f *frame) endWord() {
 	w := string(f.word)
 	f.inWord = false
 	switch f.redirect {
+	case 3:
+		// bash up to 5.2 expands this one a second time, without its quotes.
+		if strings.ContainsAny(w, "$`") {
+			f.unclear = true
+		}
+		fallthrough
 	case 1:
 		if w != "/dev/null" && w != "/dev/stdout" && w != "/dev/stderr" {
 			f.writes = true
@@ -308,6 +349,12 @@ func (f *frame) endWord() {
 			f.complex = true
 		}
 	default:
+		if f.both {
+			f.unclear = true
+		}
+		if f.expands && f.open < 0 {
+			f.open, f.openWord = len(f.words), w[:f.braceAt]
+		}
 		f.words = append(f.words, w)
 		f.spans = append(f.spans, [2]int{f.wordAt, f.i})
 		f.dynamic = append(f.dynamic, f.dyn)
@@ -319,13 +366,17 @@ func (f *frame) endWord() {
 var fdVariable = regexp.MustCompile(`^\{\w+\}$`)
 
 // fdPrefix turns a word of digits right before a redirection into its file
-// descriptor rather than an argument, as in 2>&1.
+// descriptor rather than an argument, as in 2>&1. With more than one digit
+// that depends on the shell and on the number.
 func (f *frame) fdPrefix() {
 	at := f.i
 	if f.inWord && f.wordAt+len(f.word) == f.i {
 		switch w := string(f.word); {
 		case strings.Trim(w, "0123456789") == "" && w != "":
 			f.inWord, at = false, f.wordAt
+			if len(w) > 1 {
+				f.unclear = true
+			}
 		case fdVariable.MatchString(w):
 			f.unclear = true // {fd}>file
 		}
@@ -342,6 +393,10 @@ func (f *frame) redirects(at int) {
 	f.redirEnd = f.i + 1
 }
 
+// duplicate is what follows >& to copy, move or close a descriptor. Other
+// words, such as 1-2, are files.
+var duplicate = regexp.MustCompile(`^(?:[0-9]+-?|-)(?:[ \t\n;&|<>()]|$)`)
+
 func (f *frame) redirOut() {
 	f.i++ // '>'
 	switch f.peek(0) {
@@ -350,14 +405,13 @@ func (f *frame) redirOut() {
 	case '&':
 		// >&2 duplicates a descriptor; >&file (rare) is a file.
 		f.i++
-		j := f.i
-		for j < len(f.src) && (f.src[j] >= '0' && f.src[j] <= '9' || f.src[j] == '-') {
-			j++
-		}
-		if j > f.i && (j == len(f.src) || strings.IndexByte(" \t\n;&|<>()", f.src[j]) >= 0) {
-			f.i, f.redirEnd = j, j
+		if s := duplicate.FindString(f.src[f.i:]); s != "" {
+			f.i += len(strings.TrimRight(s, " \t\n;&|<>()"))
+			f.redirEnd = f.i
 			return
 		}
+		f.redirect = 3
+		return
 	}
 	f.redirect = 1
 }
@@ -546,9 +600,16 @@ func (f *frame) nested() error {
 }
 
 var (
-	plainParam  = regexp.MustCompile(`^\$\{[A-Za-z_]\w*\}`)
-	simpleParam = regexp.MustCompile("^\\$\\{[^'\"\\\\$`{}()<>\\n]*\\}")
-	arithmetic  = regexp.MustCompile(`^\$\(\([\w\s+*/%<>=!&|^~?:,$-]*\)\)`)
+	plainParam = regexp.MustCompile(`^\$\{[A-Za-z_]\w*\}`)
+	// simpleParam has no part that the shell evaluates: subscripts and
+	// offsets are numbers, and operators are not @, nor ! or a space at the
+	// start.
+	simpleParam = regexp.MustCompile("^\\$\\{(?:#?(?:[A-Za-z_]\\w*|[0-9]+|[@*])(?:\\[(?:[0-9]+|[@*])\\])?|" +
+		"(?:[A-Za-z_]\\w*|[0-9]+|[@*])(?:\\[(?:[0-9]+|[@*])\\])?" +
+		"(?:(?::?[-=?+]|[#%/^,])[^'\"\\\\$`{}()<>\\n]*|:[ \\t]*-?[0-9]+(?::[ \\t]*-?[0-9]+)?))\\}")
+	// arithmetic has only numbers: the value of a variable can hold a
+	// subscript with a command.
+	arithmetic = regexp.MustCompile(`^\$\(\([0-9\s+*/%<>=!&|^~?:,-]*\)\)`)
 )
 
 // dollar reads what a "$" starts.
@@ -710,8 +771,13 @@ func (f *frame) endCommand() {
 	// Drop keywords and harmless leading assignments. Other assignments
 	// stay in the text.
 	from, to, assigns := -1, 0, false
+	first, last := -1, 0 // the assignments, with harmless ones
 	for len(words) > 0 {
 		if assignment.MatchString(raw()) {
+			if first < 0 {
+				first = spans[0][0]
+			}
+			last = spans[0][1]
 			if !harmless(raw()) {
 				assigns = true
 				if from < 0 {
@@ -723,6 +789,9 @@ func (f *frame) endCommand() {
 			break
 		}
 		words, spans, dynamic = words[1:], spans[1:], dynamic[1:]
+	}
+	if len(words) == 0 && first >= 0 {
+		assigns, from, to = true, first, last
 	}
 	if len(words) > 0 && (special[raw()] || strings.HasPrefix(raw(), "-")) {
 		f.unclear = true // the latter are options of time
@@ -737,6 +806,9 @@ func (f *frame) endCommand() {
 			to = spans[len(spans)-1][1]
 		}
 		c.Words, c.Dynamic = slices.Clone(words), slices.Clone(dynamic)
+		if n := f.open - (len(f.words) - len(words)); f.open >= 0 && n >= 0 {
+			c.Open = append(slices.Clone(words[:n]), f.openWord)
+		}
 		c.Text = strings.TrimSpace(f.src[from:to])
 		f.out = append(f.out, c)
 	case f.writes:
@@ -746,4 +818,5 @@ func (f *frame) endCommand() {
 	}
 	f.out = append(f.out, f.cmds...)
 	f.words, f.spans, f.dynamic, f.cmds, f.writes, f.redirect, f.redirAt = nil, nil, nil, nil, false, 0, -1
+	f.open, f.both = -1, false
 }

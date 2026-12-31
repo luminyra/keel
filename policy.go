@@ -75,8 +75,9 @@ const (
 // the shell does: without quotes and leading assignments, and by the name of
 // a program given with its path, and look behind commands such as env, xargs
 // and sudo. They do not see commands in the arguments of other programs, as in
-// sh -c "...", nor the value of a variable among the
-// arguments.
+// sh -c "...", nor the value of a variable or the output of a substitution
+// among the arguments. Where a brace expansion such as git {push,x} may be a
+// command that such a rule matches, the call asks for approval.
 // A path pattern is a gitignore-style glob: relative to the working
 // directory, with or without a leading "/" or "./", "~/" for the home
 // directory, "//" for the file system root. A trailing "/" covers what is
@@ -180,13 +181,19 @@ func matchDomain(pattern, host string) bool {
 // text. "go test *" (or the legacy "go test:*") also matches "go test".
 func matchCommand(pattern, cmd string) bool {
 	cmd = strings.Join(strings.Fields(cmd), " ")
-	if p, ok := strings.CutSuffix(pattern, ":*"); ok {
-		pattern = p + " *"
-	}
+	pattern = legacy(pattern)
 	if p, ok := strings.CutSuffix(pattern, " *"); ok && cmd == strings.TrimSpace(p) {
 		return true
 	}
 	return wildcard(pattern, cmd)
+}
+
+// legacy turns "go test:*" into "go test *".
+func legacy(pattern string) string {
+	if p, ok := strings.CutSuffix(pattern, ":*"); ok {
+		return p + " *"
+	}
+	return pattern
 }
 
 // wildcard matches s against a pattern in which "*" matches any text,
@@ -365,11 +372,12 @@ type verdict struct {
 func (p *Policy) check(spec ToolSpec, call *Call, sc Scope, extra []Rule) verdict {
 	rules := append(p.Rules[:len(p.Rules):len(p.Rules)], extra...)
 	known := sc
-	known.Commands = spelled(sc.Commands)
-	v := p.decide(spec, call, sc, known, rules)
+	var open []string
+	known.Commands, open = spelled(sc.Commands)
+	v := p.decide(spec, call, sc, known, open, rules)
 	if len(sc.Aliases) > 0 {
 		known.Paths = sc.all()
-		if strict := p.decide(spec, call, sc, known, rules); v.effect == Allow || strict.effect == Deny {
+		if strict := p.decide(spec, call, sc, known, open, rules); v.effect == Allow || strict.effect == Deny {
 			v = strict
 		}
 	}
@@ -383,35 +391,49 @@ var wrappers = map[string]bool{
 }
 
 // spelled returns commands and the other ways to spell them that deny and ask
-// rules cover.
-func spelled(commands []string) []string {
-	out := slices.Clone(commands)
+// rules cover. For those with a brace expansion, open has the text before it.
+func spelled(commands []string) (out, open []string) {
+	out = slices.Clone(commands)
+	add := func(list, words []string) []string {
+		list = append(list, strings.Join(words, " "))
+		if name := path.Base(words[0]); name != words[0] {
+			list = append(list, strings.Join(append([]string{name}, words[1:]...), " "))
+		}
+		return list
+	}
 	for _, c := range commands {
 		l, err := shell.Parse(c)
 		if err != nil || len(l.Commands) == 0 || len(l.Commands[0].Words) == 0 {
 			continue
 		}
 		// The others are those of substitutions, which are listed already.
-		words := l.Commands[0].Words
+		words, before := l.Commands[0].Words, l.Commands[0].Open
 		for n := 0; ; {
-			name := path.Base(words[0])
-			out = append(out, strings.Join(words, " "))
-			if name != words[0] {
-				out = append(out, strings.Join(append([]string{name}, words[1:]...), " "))
+			out = add(out, words)
+			if n < len(before) {
+				open = add(open, before[n:])
 			}
 			// Which argument is the command depends on the options before.
-			if n == 0 && !wrappers[name] || n == 16 || len(words) == 1 {
+			if n == 0 && !wrappers[path.Base(words[0])] || n == 16 || len(words) == 1 {
 				break
 			}
 			words, n = words[1:], n+1
 		}
 	}
-	return out
+	return out, open
+}
+
+// mayMatch reports whether the pattern matches a command that starts with
+// the text start.
+func mayMatch(pattern, start string) bool {
+	pattern, _, _ = strings.Cut(legacy(pattern), "*")
+	return strings.HasPrefix(pattern, start) || strings.HasPrefix(start, pattern)
 }
 
 // decide is check for the paths of known in all that restricts a call, and
-// those of sc in what allows it.
-func (p *Policy) decide(spec ToolSpec, call *Call, sc, known Scope, rules []Rule) verdict {
+// those of sc in what allows it. Commands that start as one of open may be
+// among those of known.
+func (p *Policy) decide(spec ToolSpec, call *Call, sc, known Scope, open []string, rules []Rule) verdict {
 	for _, r := range rules {
 		if r.Effect == Deny && r.match(spec.Name, known, call.Dir) {
 			return verdict{Deny, "denied by rule " + r.String()}
@@ -444,9 +466,12 @@ func (p *Policy) decide(spec ToolSpec, call *Call, sc, known Scope, rules []Rule
 	if r, ok := newPathRules(rules, "Read", "", call.Dir, Ask).find(sc.Reads...); ok {
 		return verdict{Ask, "rule " + r.String() + " asks for approval"}
 	}
-	if sc.Unclear {
+	if sc.Unclear || len(open) > 0 {
+		may := func(r Rule) bool {
+			return sc.Unclear || slices.ContainsFunc(open, func(s string) bool { return mayMatch(r.Pattern, s) })
+		}
 		for _, r := range rules {
-			if r.Effect != Allow && r.Pattern != "" && r.matchTool(spec.Name) {
+			if r.Effect != Allow && r.Pattern != "" && r.matchTool(spec.Name) && may(r) {
 				if mode == ModePlan || mode == ModeDontAsk {
 					return verdict{Deny, "the command has syntax that rule " + r.String() + " cannot be checked against; write it in a simpler way"}
 				}
