@@ -6,7 +6,7 @@ require (
 	github.com/luminyra/amber v0.4.0
 	github.com/luminyra/cask v0.8.1
 	github.com/luminyra/codec v0.7.1
-	github.com/luminyra/loom v0.7.1
+	github.com/luminyra/loom v0.8.0
 	github.com/luminyra/resil v0.8.1
 	github.com/luminyra/toll v0.5.0
 	github.com/luminyra/trans v0.8.1

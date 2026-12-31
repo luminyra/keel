@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-31
+
+Released as `v0.9.0`.
+
 ### Added
 
 - `tools.CommandScope` returns the permission scope of a shell command line, for tools of your own that run them, and `Scope.Unclear` reports that a line has syntax keel does not follow in full.
@@ -36,6 +40,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `lsof` without `-n`, `terraform version`, `kubectl version`, `docker version`, `npm version` and git formats and sorting with signatures ask, as they go to the network or run gpg. So do lines beyond ASCII in a locale such as `zh_CN.GBK`.
 - Commands with options or operands that run other commands no longer count as read-only, among them some of `test`, `printf`, `rg`, `wait` and `lsof`, and version commands that run a file or target of the project.
 - Deny and ask rules for Bash also cover a command that is quoted, follows a variable assignment, is named by its path or runs through `env`, `command`, `time`, `xargs`, `sudo` and the like.
+
+### Dependencies
+
+- Requires `loom v0.8.0`.
 
 ## [0.8.1] - 2026-12-31
 

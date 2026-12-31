@@ -11,7 +11,7 @@ require (
 	github.com/luminyra/cask v0.8.1
 	github.com/luminyra/cask/mysql v0.2.3
 	github.com/luminyra/keel v0.7.1
-	github.com/luminyra/loom v0.7.1
+	github.com/luminyra/loom v0.8.0
 	modernc.org/sqlite v1.64.0
 )
 
