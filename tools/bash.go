@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"errors"
@@ -9,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -173,7 +176,7 @@ func (t *bashTool) Scope(call *keel.Call) (keel.Scope, error) {
 	}
 	sc := shScope(a.Command, l)
 	sc.Unsandboxed = t.o.unsandboxed(a)
-	sc.Safe = !sc.Unsandboxed && t.o.known() && shSafe(a.Command, l)
+	sc.Safe = !sc.Unsandboxed && t.o.safe(a.Command, l)
 	return sc, nil
 }
 
@@ -208,6 +211,33 @@ func (o BashOptions) known() bool {
 	return false
 }
 
+// safe reports whether a line only reads and so needs no approval. command
+// runs such a line with bashSafeEnv.
+func (o BashOptions) safe(line string, l shell.Line) bool {
+	return o.known() && (o.unicode() || !strings.ContainsFunc(line, func(r rune) bool { return r > 0x7f })) && shSafe(line, l)
+}
+
+var bashUnicode = regexp.MustCompile(`^(?:C|POSIX|(?i:.*utf-?8(?:@.*)?))$`)
+
+// unicode reports whether the shell reads a line as UTF-8 or as bytes. In
+// encodings such as GBK, a character can take in the backslash or operator
+// behind it.
+func (o BashOptions) unicode() bool {
+	set := map[string]string{}
+	for _, kv := range slices.Concat(os.Environ(), o.Env) {
+		if k, v, _ := strings.Cut(kv, "="); k == "LC_ALL" || k == "LC_CTYPE" || k == "LANG" {
+			set[k] = v
+		}
+	}
+	name := cmp.Or(set["LC_ALL"], set["LC_CTYPE"], set["LANG"], "C")
+	return bashUnicode.MatchString(name)
+}
+
+// bashSafeEnv is for lines that run without approval. The go command does
+// not download the modules and toolchains that go.mod names, and git does
+// not fetch objects that a partial clone lacks.
+var bashSafeEnv = []string{"GOPROXY=off", "GONOPROXY=none", "GIT_NO_LAZY_FETCH=1"}
+
 // command prepares the process for a command line.
 func (o BashOptions) command(ctx context.Context, call *keel.Call, line string, unsandboxed bool) (*exec.Cmd, error) {
 	argv := []string{o.shell(), "-c", line}
@@ -228,7 +258,12 @@ func (o BashOptions) command(ctx context.Context, call *keel.Call, line string, 
 	}
 	cmd.Env = append(base, "PAGER=cat", "GIT_PAGER=cat", "GIT_TERMINAL_PROMPT=0", "TERM=dumb")
 	cmd.Env = append(cmd.Env, o.Env...)
-	cmd.Env = gitHardened(cmd.Env)
+	cmd.Env = gitConfig(cmd.Env, "safe.bareRepository", "explicit")
+	if l, err := shell.Parse(line); err == nil && !unsandboxed && o.safe(line, l) {
+		// Hooks can be files of the project, and git status runs one when it
+		// refreshes the index.
+		cmd.Env = append(gitConfig(cmd.Env, "core.hooksPath", os.DevNull), bashSafeEnv...)
+	}
 	bashGroup(cmd)
 	cmd.Cancel = func() error { return bashKill(cmd) }
 	// Children that keep the output pipe open must not hang the call.
@@ -236,13 +271,13 @@ func (o BashOptions) command(ctx context.Context, call *keel.Call, line string, 
 	return cmd, nil
 }
 
-// gitHardened adds git configuration to env that keeps git from using a
+// gitConfig adds a git setting to env. Configuration from the environment
+// ranks as command-line configuration, the only kind besides the user's own
+// that git trusts with safe.bareRepository. That one keeps git from using a
 // bare repository it was not pointed at explicitly: one the agent wrote
 // could configure programs, such as core.fsmonitor, that read-only git
-// commands run. Configuration from the environment ranks as command-line
-// configuration, the only kind besides the user's own that git trusts with
-// this setting.
-func gitHardened(env []string) []string {
+// commands run.
+func gitConfig(env []string, key, value string) []string {
 	n := 0
 	for _, kv := range env {
 		if v, ok := strings.CutPrefix(kv, "GIT_CONFIG_COUNT="); ok {
@@ -251,8 +286,8 @@ func gitHardened(env []string) []string {
 	}
 	n = max(n, 0)
 	return append(env,
-		fmt.Sprintf("GIT_CONFIG_KEY_%d=safe.bareRepository", n),
-		fmt.Sprintf("GIT_CONFIG_VALUE_%d=explicit", n),
+		fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", n, key),
+		fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", n, value),
 		fmt.Sprintf("GIT_CONFIG_COUNT=%d", n+1))
 }
 

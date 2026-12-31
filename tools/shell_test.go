@@ -149,7 +149,9 @@ func TestShellSafe(t *testing.T) {
 		"go list -m -f '{{.Path}}' all", "go list -m", "go doc net/http.Client", "go doc x.example/y.Z",
 		"ls 2>&1 >/dev/null",
 		"grep 错误 $(git ls-files)\nls", "# what is here\nls -la\n\n# and there\nls ..", `grep "a$" f | grep "^b$|c"`, `cat a\ b`, "go list -f '{{.Module}}' std",
-		"wait", "uniq -c - ", "lsof -i :80", "make --version", "ls 2>&1 | head", "cat < in",
+		"wait", "uniq -c - ", "uniq -c -f 1 in", "uniq -- in", "lsof -n -i :80", "lsof -nP -iTCP:80", "ls; echo $?", `echo "exit $?"`,
+		"sed -n '/^a b$/,/c/p' f", "sed -n '1,50p;51q' f", "sed -ne 1,5p f", "sed -n -e 1p -e '$p' f g", "sed -n '1p\n3p' f", "sed -n 1,2p", "sed -n '/a/=' f",
+		"git branch -av", "git branch --list 'x*'", "git branch -a --list x", "git stash list", "git worktree list", "docker --version", "date -r f", "make --version", "ls 2>&1 | head", "cat < in",
 	}
 	unsafe := []string{
 		"rm -rf x", "echo hi > f", "ls && rm x", "echo $(rm x)", "git commit -m x", "git push",
@@ -209,9 +211,18 @@ func TestShellSafe(t *testing.T) {
 		"rg --hostname-bin=./x --hyperlink-format=default foo", "rg -z foo", "rg --search-zip foo", "rg --new-option foo",
 		"git log --new-option", "git tag -l -d v1", "find . -new-option", "sort --new-option a", "sort -T x a",
 		"go list -mod=mod ./...", "go list -modfile=x ./...", "go version -new", "file -z a", "date 010100002030",
-		"uniq - out", "uniq -- in -out", "lsof -Dbx",
+		"uniq - out", "uniq -- in -out", "uniq in -x", "uniq in -c out", "uniq -- -f out", "uniq -f 1 in out", "lsof -n -Dbx",
+		// The lookup of addresses, and version commands, that ask a server.
+		"lsof", "lsof -i :80", "lsof -c -n", "lsof -c n", "terraform version", "terraform --version", "kubectl version", "docker version", "npm version",
+		// Formats with signatures run gpg.
+		"git log -1 --pretty=format:%GK", "git show -s '--format=%h %+G?'", "git log --format '%G?'", "git branch '--format=%(signature)'",
+		"git tag -l '--format=%(signature:grade)'", "git tag -l --format '%(*signature)'",
+		"git branch x --contains", "git branch -v x", "git branch --contains --list x", "git branch -avd x", "git branch --list -D x", "git stash", "git stash list -p x", "git worktree list x", "git reflog -n 1 expire",
+		// A value that looks like an option leaves the next word on its own.
+		"date -d -d 01010000", "date -v -v 01010000", "date -v 01010000", "date -d x 01010000",
+		"sed -n '/[/]w out/p' f", `sed -n '/\/w out/p' f`, "sed -n '/a/w out' f", "sed -n 1p -e 'w out' f", "sed -n -e", "sed -e 1p f", "sed -n '1p w' f", "sed -n 1e f", "sed -n 1r f",
 		// Names in the arguments go to a module proxy or a name server.
-		"lsof -i @x.example.com", "lsof -iTCP@x.example.com:80", "go list -m x.example/y", "go list -m x.example/y@v1.0.0",
+		"lsof -n -i @x.example.com", "lsof -n -iTCP@x.example.com:80", "go list -m x.example/y", "go list -m x.example/y@v1.0.0",
 		"go list -m -versions", "go list -m -u all", "go list -m -retracted all", "go list x.example", "go list x.example/y",
 		"go list ./... -f x.example/y", "go list -tags a x.example/y", "go doc x.example/y@v1.0.0",
 		`go list -m -f '{{module "x.example/y@v1"}}'`, `go list -f='{{ (module "x.example/y@v1").Path }}' fmt`,
@@ -264,6 +275,7 @@ func TestCommandScopeUnclear(t *testing.T) {
 		"make 2>&1": false, "make 10>&1": true, "make >& log": false, "make >&'$(ls)'": true, "make >&`ls`": true, "mkdir -p a/{b,c}": false,
 		"time ls": false, "time LANG=C ls": true, "LANG=C time make": false, "x=1 make": false, "x+=1 make": true, "x[y]=1": true,
 		"(cd x && make)": false, "time (make)": false, "if (make) then (make); fi": false, "make() { ls; }": true, "x=(a b)": true, "time() (ls)": true,
+		"echo $(ls # a (\n)": true, "echo $(ls # it's\n)": true, "echo $(ls # a\n)": false, "ls # it's (": false,
 		// Later lines and substitutions are read in the locale set before.
 		"LC_ALL=ja_JP.SJIS\necho 日本": true, "LC_ALL=; LANG=ja_JP.SJIS; echo $(echo 日本)": true, "export L'C'_ALL=zh_CN.GB18030\necho 日本": true,
 		"export LC_ALL=C.UTF-8\necho 日本": false, "LC_ALL=C sort 日本\nls": false, "LC_ALL=ja_JP.SJIS\necho a": false, "LC_ALL=ja_JP.SJIS sort 日本": false,

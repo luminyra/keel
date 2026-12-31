@@ -7,8 +7,8 @@ import (
 
 // shPlain reports whether a line keeps to the small part of the shell's
 // language that all shells read alike: commands of plain words, joined by |,
-// &&, ||, ; or a new line. A word may have quotes, $NAME, ${NAME} and
-// $(commands). Output goes to /dev/null or another descriptor.
+// &&, ||, ; or a new line. A word may have quotes, $NAME, ${NAME}, $?
+// and $(commands). Output goes to /dev/null or another descriptor.
 //
 // It shares no code with the shell package on purpose. A line runs without
 // approval only if both agree, so that a mistake in reading the rest of the
@@ -48,9 +48,10 @@ func (p *plain) skip(set string) {
 	}
 }
 
-// blank skips space and whole lines of comment.
-func (p *plain) blank() {
-	for p.skip(" \t\n"); p.peek(0) == '#'; p.skip(" \t\n") {
+// blank skips space and whole lines of comment. In a substitution a comment
+// is not plain: bash 3.2 takes a quote or parenthesis in it for the shell's.
+func (p *plain) blank(depth int) {
+	for p.skip(" \t\n"); p.peek(0) == '#' && depth == 0; p.skip(" \t\n") {
 		for p.i < len(p.s) && p.s[p.i] != '\n' {
 			p.i++
 		}
@@ -62,7 +63,7 @@ func (p *plain) list(depth int) bool {
 	if depth > 5 {
 		return false
 	}
-	p.blank()
+	p.blank(depth)
 	for {
 		if !p.command(depth) {
 			return false
@@ -75,7 +76,7 @@ func (p *plain) list(depth int) bool {
 		default:
 			return p.i == len(p.s) || depth > 0 && p.peek(0) == ')'
 		}
-		p.blank()
+		p.blank(depth)
 		if p.i == len(p.s) || depth > 0 && p.peek(0) == ')' {
 			return !joined
 		}
@@ -206,11 +207,14 @@ func (p *plain) quoted(depth int) bool {
 	return false
 }
 
-// dollar reads $NAME, ${NAME} or $(commands), up to its last byte.
+// dollar reads $NAME, ${NAME}, $? or $(commands), up to its last byte.
 func (p *plain) dollar(depth int) bool {
 	p.i++
 	if p.take("(") {
 		return p.peek(0) != '(' && p.list(depth+1) && p.peek(0) == ')'
+	}
+	if p.peek(0) == '?' {
+		return true
 	}
 	braces := p.take("{")
 	start := p.i

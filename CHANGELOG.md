@@ -29,6 +29,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In the Linux sandbox, commands can no longer create `.git` and `.keel` in a workspace that has none, as was already so on macOS: an empty directory stands in their place while commands run. Where there is no git repository, commands get `-buildvcs=false` in `GOFLAGS`, as `go build` fails on such a directory. Programs that use `sandbox.Command` call the new `sandbox.Release` afterwards to remove it.
 - Commands in the Linux sandbox have no capabilities when keel runs as root, so they cannot undo its mounts. On macOS, a `.git` or `.keel` that is a link protects what it leads to as well.
 - Command lines are read as bash reads them: continued lines, quotes with escapes, here-documents and redirections without a command. The parser is tested against a real bash.
+- Lines that run without approval no longer run git hooks and download no modules, toolchains or git objects: `GOPROXY` is `off` for them.
+- `lsof` without `-n`, `terraform version`, `kubectl version`, `docker version`, `npm version` and git formats with signatures ask, as they go to the network or run gpg. So do lines beyond ASCII in a locale such as `zh_CN.GBK`.
 - Commands with options or operands that run other commands no longer count as read-only, among them some of `test`, `printf`, `rg`, `wait` and `lsof`, and version commands that run a file or target of the project.
 - Deny and ask rules for Bash also cover a command that is quoted, follows a variable assignment, is named by its path or runs through `env`, `command`, `time`, `xargs`, `sudo` and the like.
 

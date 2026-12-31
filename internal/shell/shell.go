@@ -225,8 +225,14 @@ func (p *parser) list(sub bool) ([]Command, error) {
 			f.endWord()
 			p.i++
 		case c == '#' && !f.inWord:
+			from := p.i
 			for p.i < len(p.src) && p.src[p.i] != '\n' {
 				p.i++
+			}
+			// In a substitution, old versions of bash read on in it for the
+			// closing parenthesis.
+			if p.depth > 1 && strings.ContainsAny(p.src[from:p.i], "()'\"`\\$") {
+				p.unclear = true
 			}
 		case c == '\n':
 			f.endCommand()

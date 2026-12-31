@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +32,24 @@ func shLine(r *rand.Rand) string {
 	var b strings.Builder
 	for range 2 + r.IntN(14) {
 		b.WriteString(shPieces[r.IntN(len(shPieces))])
+	}
+	return b.String()
+}
+
+// shPlainPieces make lines of which many are plain, with what shells may
+// take for syntax in quotes and comments.
+var shPlainPieces = []string{
+	"echo ", "echo ", "ls ", "true", "true;", "cat f ", "comm ", "mark", "mark ", " mark ", "a ", "a", "\u932f", "$x ", "${x}", "$?", "f=1 ", "-n ",
+	"\n", "\n", "; ", " ; ", ";", " && ", " || ", " | ", "&", " ", " ", "# ", "#", "\n# ", ";# ", "\n#",
+	"$(", "$(", "$(true\n", ")", ")", " )", "(", "(", "\\(", "\\)", "\\'", "\\\"", "\\\\", "\\ ", "\\;",
+	"'", "'", "\"", "\"", "'a'", "\"a\"", "'('", "')'", "'\"'", "\"'\"", "'#'", "`", "'`'", "case ", " in ", " esac", ">/dev/null ", " 2>&1 ", " <f ", "*", "?", "[a]", "{", "}", "a{",
+}
+
+func shPlainLine(r *rand.Rand) string {
+	var b strings.Builder
+	b.WriteString([]string{"echo ", "true", "ls ", "echo $(", "echo \"$(", "# "}[r.IntN(6)])
+	for range 2 + r.IntN(12) {
+		b.WriteString(shPlainPieces[r.IntN(len(shPlainPieces))])
 	}
 	return b.String()
 }
@@ -172,6 +191,7 @@ func shAgainst(t *testing.T, p *shProbe) {
 		"time LANG=/m ls", "LANG=C time LANG=/m ls", "2>/dev/null time LANG=/m ls", "ls | time LANG=/m ls", "! time LANG=/m ls", "time time LANG=/m ls",
 		"time 2>/dev/null LANG=/m ls", "x=1 time mark", "x=1 time LANG=/m ls", "LANG=C time ls", "LANG+=/m ls", "LANG+=/m", "x+=/m ls", "x[0]=/m ls",
 		"x='a[$(mark)]'; y[x]=1", "x='a[$(mark)]'; y=([x]=1)", "ls() { mark; }; ls", "ls ( ) { mark; }; ls", "time() { mark; }; time", "time( \\\n) { mark; }; time",
+		"echo $(true\n# (\ntrue;# ) ; mark\n)", "echo $(true && # \"\ntrue) ; mark ; echo \"\")", "# $( ' \"\nmark",
 		"echo a >&'$(mark)'", "echo a >&\"\\`mark\\`\"", "echo a >&2026-12-31", "echo a >&1-2", "echo a >&2-", "echo a >&-", "echo a | uniq - 99999999999>/dev/null", "echo a | uniq - 10>/dev/null",
 	} {
 		p.check(t, line)
@@ -196,6 +216,26 @@ func shAgainst(t *testing.T, p *shProbe) {
 		t.Errorf("of %d lines, %d are clear and %d read-only", n, clear, safe)
 	}
 	t.Logf("of %d lines, %d are clear and %d read-only", n, clear, safe)
+	if s := os.Getenv("KEEL_SHELL_LINES"); s != "" {
+		n, _ = strconv.Atoi(s)
+		r = rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0))
+	}
+	// Only read-only lines are worth running here.
+	safe = 0
+	for i := 0; i < n; {
+		line := shPlainLine(r)
+		if i++; !shPlain(line) {
+			continue
+		}
+		if l, err := shell.Parse(line); err == nil && shSafe(line, l) {
+			safe++
+			p.check(t, line)
+		}
+	}
+	if safe < n/100 {
+		t.Errorf("of %d plain lines, only %d are read-only", n, safe)
+	}
+	t.Logf("of %d plain lines, %d are read-only", n, safe)
 }
 
 func FuzzShellAgainstBash(f *testing.F) {

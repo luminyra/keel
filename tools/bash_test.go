@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json/v2"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -228,7 +229,7 @@ func TestBashOutputWithoutNewlines(t *testing.T) {
 }
 
 func TestBashGitHardened(t *testing.T) {
-	env := gitHardened([]string{"A=1", "GIT_CONFIG_COUNT=2"})
+	env := gitConfig([]string{"A=1", "GIT_CONFIG_COUNT=2"}, "safe.bareRepository", "explicit")
 	want := []string{"A=1", "GIT_CONFIG_COUNT=2", "GIT_CONFIG_KEY_2=safe.bareRepository", "GIT_CONFIG_VALUE_2=explicit", "GIT_CONFIG_COUNT=3"}
 	if !slices.Equal(env, want) {
 		t.Errorf("env = %q", env)
@@ -239,6 +240,115 @@ func TestBashGitHardened(t *testing.T) {
 	_, text := shRun(t, Bash(BashOptions{}), t.TempDir(), nil, shArgs{"command": "git config --get safe.bareRepository"})
 	if !strings.Contains(text, "explicit") {
 		t.Errorf("git sees:\n%s", text)
+	}
+}
+
+// Lines that run without approval run no hooks and download nothing.
+// Others run as the user would run them.
+func TestBashSafeEnv(t *testing.T) {
+	for _, v := range []string{"GOPROXY", "GONOPROXY", "GIT_NO_LAZY_FETCH"} {
+		t.Setenv(v, "0")
+	}
+	tool, dir := Bash(BashOptions{}), t.TempDir()
+	const print = "printenv GOPROXY; printenv GONOPROXY; printenv GIT_NO_LAZY_FETCH"
+	if _, text := shRun(t, tool, dir, nil, shArgs{"command": print}); !strings.Contains(text, "off\nnone\n1") {
+		t.Errorf("a line that only reads:\n%s", text)
+	}
+	if _, text := shRun(t, tool, dir, nil, shArgs{"command": print + "; true > f"}); !strings.Contains(text, "0\n0\n0") {
+		t.Errorf("another line:\n%s", text)
+	}
+
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("no git")
+	}
+	git := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-c", "user.name=a", "-c", "user.email=a@example.com", "-c", "protocol.file.allow=always"}, args...)...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %q: %v\n%s", args, err, out)
+		}
+	}
+	sub, repo := filepath.Join(dir, "sub"), filepath.Join(dir, "repo")
+	for _, d := range []string{sub, repo} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "file"), []byte("a\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		git(d, "init", "-q")
+		git(d, "add", "file")
+		git(d, "commit", "-q", "-m", "a")
+	}
+	git(repo, "submodule", "add", "-q", sub, "module")
+	git(repo, "commit", "-q", "-m", "module")
+	hooks, ran := filepath.Join(repo, "hooks"), filepath.Join(dir, "ran")
+	if err := os.Mkdir(hooks, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hooks, "post-index-change"), []byte("#!/bin/sh\necho x >> '"+ran+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// touch makes git refresh the index, which runs the hook.
+	touch := func() {
+		t.Helper()
+		_ = os.Remove(ran)
+		for i, f := range []string{"file", "module/file"} {
+			at := time.Now().Add(-time.Duration(rand.IntN(1e6)+i) * time.Second)
+			if err := os.Chtimes(filepath.Join(repo, f), at, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, at := range []string{repo, filepath.Join(repo, "module")} {
+		git(at, "config", "core.hooksPath", hooks)
+		for _, line := range []string{"git status", "git diff", "git describe --always --dirty"} {
+			touch()
+			shRun(t, tool, repo, nil, shArgs{"command": line})
+			if _, err := os.Stat(ran); err == nil {
+				t.Errorf("%s ran a hook of %s", line, at)
+			}
+		}
+	}
+	touch()
+	shRun(t, tool, repo, nil, shArgs{"command": "git status > ../out"})
+	if _, err := os.Stat(ran); err != nil {
+		t.Error("the hook does not run for other lines, so the test shows nothing")
+	}
+}
+
+// In some encodings a character takes in the byte behind it.
+func TestBashEncoding(t *testing.T) {
+	const line = "echo \u932f"
+	for _, tt := range []struct {
+		all, ctype, lang string
+		own              []string
+		safe             bool
+	}{
+		{"", "", "", nil, true},
+		{"", "", "en_US.UTF-8", nil, true},
+		{"", "UTF-8", "", nil, true},
+		{"C", "", "zh_CN.GBK", nil, true},
+		{"", "", "C.utf8", nil, true},
+		{"", "", "ca_ES.utf8@valencia", nil, true},
+		{"", "", "zh_CN.GB18030", nil, false},
+		{"", "ja_JP.SJIS", "C", nil, false},
+		{"zh_TW.Big5", "C", "C", nil, false},
+		{"", "", "zh_CN", nil, false},
+		{"", "", "C", []string{"LC_ALL=zh_CN.GBK"}, false},
+		{"zh_CN.GBK", "", "", []string{"LC_ALL=C.UTF-8"}, true},
+	} {
+		t.Setenv("LC_ALL", tt.all)
+		t.Setenv("LC_CTYPE", tt.ctype)
+		t.Setenv("LANG", tt.lang)
+		tool := Bash(BashOptions{Shell: "bash", Env: tt.own}).(*bashTool)
+		for command, safe := range map[string]bool{line: tt.safe, "echo a": true} {
+			c, _ := shCall(t, t.TempDir(), nil, shArgs{"command": command})
+			if sc, err := tool.Scope(c); err != nil || sc.Safe != safe {
+				t.Errorf("%+v: %q is safe: %v (err %v)", tt, command, sc.Safe, err)
+			}
+		}
 	}
 }
 

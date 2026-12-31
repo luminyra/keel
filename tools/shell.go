@@ -90,25 +90,38 @@ var shSimpleReaders = map[string]bool{
 }
 
 // shVersionArgs are the arguments with which tools only print their
-// version. Many take "version" for a script or target of that name. Tools
-// that a file in the project can replace with another version of themselves,
-// such as yarn, pnpm, cargo and dotnet, are not here.
+// version. Many take "version" for a script or target of that name, and
+// some, such as docker and npm, ask a server. Tools that a file in the
+// project can replace with another version of themselves, such as yarn, pnpm,
+// cargo and dotnet, are not here, nor are terraform and kubectl, which go
+// to the network.
 var shVersionArgs = map[string][]string{
-	"node": {"--version", "-v"}, "npm": {"--version", "-v", "version"},
+	"node": {"--version", "-v"}, "npm": {"--version", "-v"},
 	"bun": {"--version", "-v"}, "deno": {"--version", "-V"},
 	"python": {"--version", "-V"}, "python3": {"--version", "-V"},
 	"ruby": {"--version", "-v"}, "java": {"--version", "-version"},
 	"gcc": {"--version"}, "clang": {"--version"}, "swift": {"--version"},
 	"make": {"--version", "-v"}, "go": {"version"}, "git": {"--version", "version", "-v"},
-	"docker": {"--version", "-v", "version"}, "kubectl": {"version"},
-	"terraform": {"--version", "-version", "-v", "version"},
+	"docker": {"--version", "-v"},
 }
 
 // shSystemDirs are the directories a command named by its path may be in
 // and still count as the system's.
 var shSystemDirs = []string{"/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/"}
 
-var shSedScript = regexp.MustCompile(`^[0-9,$p;\s]+$`)
+// shSedScript matches scripts of p, q and = with addresses. In a regular
+// expression there is no backslash or bracket, as not every sed agrees on
+// where it ends then.
+var shSedScript = regexp.MustCompile(`^\s*(?:(?:[0-9]+|\$|/[^/\\\[\n]*/)(?:,(?:[0-9]+|\$|/[^/\\\[\n]*/))?\s*)?[pq=]?\s*(?:[;\n]\s*(?:(?:[0-9]+|\$|/[^/\\\[\n]*/)(?:,(?:[0-9]+|\$|/[^/\\\[\n]*/))?\s*)?[pq=]?\s*)*$`)
+
+// shLsofNumeric matches a first argument of lsof with the option n. Later
+// ones may be the value of another option.
+var shLsofNumeric = regexp.MustCompile(`^-[bltP]*n`)
+
+// shGitSignature matches the placeholders of git's formats that run gpg.
+var shGitSignature = regexp.MustCompile(`%[-+ ]?G|%\(\*?signature`)
+
+var shGitBranchFlags = regexp.MustCompile(`^-[arv]+$`)
 
 var shPrintfAssigns = regexp.MustCompile(`%[^A-Za-z%\\]*[hlLjtzq]*n`)
 
@@ -281,8 +294,9 @@ func shReadOnly(w []string, dynamic []bool) bool {
 		// -p assigns a variable.
 		return !slices.ContainsFunc(args, func(a string) bool { return strings.Trim(a, shDigits+"%") != "" })
 	case "lsof":
-		// -D writes a cache file, and -i @host looks up the name.
-		return !slices.ContainsFunc(args, func(a string) bool {
+		// -D writes a cache file, and -i @host looks up the name. Without
+		// -n, lsof asks a name server about the addresses that it lists.
+		return len(args) > 0 && shLsofNumeric.MatchString(args[0]) && !slices.ContainsFunc(args, func(a string) bool {
 			return strings.HasPrefix(a, "-") && strings.Contains(a, "D") || strings.Contains(a, "@")
 		})
 	case "printf":
@@ -295,14 +309,18 @@ func shReadOnly(w []string, dynamic []bool) bool {
 	case "sort":
 		return shSortOptions.cover(args)
 	case "uniq":
-		// The second file is the output.
-		n := 0
-		for i, a := range args {
-			if a == "-" || !strings.HasPrefix(a, "-") || slices.Contains(args[:i], "--") {
-				n++
+		// The second file is the output, also if it looks like an option.
+		for i := 0; i < len(args); i++ {
+			switch a := args[i]; {
+			case a == "--":
+				return len(args) <= i+2
+			case a == "-f" || a == "-s" || a == "-w":
+				i++
+			case a == "-" || !strings.HasPrefix(a, "-"):
+				return i == len(args)-1
 			}
 		}
-		return n <= 1
+		return true
 	case "rg":
 		return shRgOptions.cover(args)
 	case "find":
@@ -311,9 +329,11 @@ func shReadOnly(w []string, dynamic []bool) bool {
 		})
 	case "date":
 		// An argument without "+" that is no option's value sets the clock.
-		for i, a := range args {
-			if !strings.HasPrefix(a, "+") && !strings.HasPrefix(a, "-") &&
-				(i == 0 || !slices.Contains([]string{"-d", "--date", "-r", "--reference", "-v"}, args[i-1])) {
+		for i := 0; i < len(args); i++ {
+			switch a := args[i]; {
+			case a == "-d", a == "--date", a == "-r", a == "--reference":
+				i++
+			case !strings.HasPrefix(a, "+") && !strings.HasPrefix(a, "-"):
 				return false
 			}
 		}
@@ -323,18 +343,27 @@ func shReadOnly(w []string, dynamic []bool) bool {
 	case "hostname":
 		return len(args) == 0
 	case "sed":
-		n, script := false, ""
-		for _, a := range args {
-			switch {
+		n, script := false, false
+		for i := 0; i < len(args); i++ {
+			switch a := args[i]; {
 			case a == "-n":
 				n = true
+			case a == "-e", a == "-ne":
+				n = n || a == "-ne"
+				if i++; i == len(args) || !shSedScript.MatchString(args[i]) {
+					return false
+				}
+				script = true
 			case strings.HasPrefix(a, "-"):
 				return false
-			case script == "":
-				script = a
+			case !script:
+				if !shSedScript.MatchString(a) {
+					return false
+				}
+				script = true
 			}
 		}
-		return n && script != "" && shSedScript.MatchString(script)
+		return n && script
 	case "git":
 		return shGitReadOnly(args)
 	case "go":
@@ -413,7 +442,7 @@ func shGitReadOnly(args []string) bool {
 			return false // -c can set a pager or an alias that runs anything
 		}
 	}
-	if len(args) == 0 {
+	if len(args) == 0 || slices.ContainsFunc(args, shGitSignature.MatchString) {
 		return false
 	}
 	sub, rest := args[0], args[1:]
@@ -423,24 +452,30 @@ func shGitReadOnly(args []string) bool {
 		return shGitGrepOptions.cover(rest)
 	case "reflog":
 		return len(rest) == 0 || rest[0] == "show" && shGitOptions.cover(rest)
+	case "stash", "worktree":
+		return len(rest) == 1 && rest[0] == "list"
 	case "status", "diff", "log", "show", "rev-parse", "ls-files", "blame", "describe",
 		"shortlog", "ls-tree", "cat-file", "rev-list", "show-ref", "merge-base":
 		return shGitOptions.cover(rest)
 	case "branch":
-		takesValue := false
+		takesValue, list, names := false, false, false
 		for _, a := range rest {
 			switch {
 			case takesValue:
 				takesValue = false
 			case a == "--contains", a == "--no-contains", a == "--merged", a == "--no-merged", a == "--points-at":
 				takesValue = true
-			case slices.Contains([]string{"-a", "-r", "-v", "-vv", "--list", "-l", "--show-current", "--all", "--remotes", "--no-color", "--color"}, a),
+			case a == "--list":
+				list = true
+			case !strings.HasPrefix(a, "-"):
+				names = true // patterns with --list, else a branch to make
+			case shGitBranchFlags.MatchString(a), slices.Contains([]string{"-l", "--show-current", "--all", "--remotes", "--no-color", "--color"}, a),
 				strings.HasPrefix(a, "--contains="), strings.HasPrefix(a, "--merged="), strings.HasPrefix(a, "--sort="), strings.HasPrefix(a, "--format="):
 			default:
 				return false
 			}
 		}
-		return true
+		return list || !names
 	case "tag":
 		return len(rest) == 0 || (rest[0] == "-l" || rest[0] == "--list") && shGitTagOptions.cover(rest)
 	case "remote":
