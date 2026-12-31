@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -280,5 +281,39 @@ func TestWebFetchArgsAndScope(t *testing.T) {
 	// A request that cannot be built.
 	if _, _, err := webFetch(t, tool, shArgs{"url": "http://exa mple.com/"}); err == nil {
 		t.Error("bad host accepted")
+	}
+}
+
+// A server cannot make the text much longer than its pages by the length of
+// the URLs to which it redirects.
+func TestWebFetchLongURL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch n := len(r.URL.Path); {
+		case n > 100:
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, `<a href="next">more</a>`)
+		case r.URL.Path == "/far":
+			http.Redirect(w, r, "http://x.example/"+strings.Repeat("a", 9000), http.StatusFound)
+		case r.URL.Path == "/long":
+			http.Redirect(w, r, "/"+strings.Repeat("a", 9000)+"/", http.StatusFound)
+		default:
+			http.Redirect(w, r, "/"+strings.Repeat("a", 200)+"/", http.StatusFound)
+		}
+	}))
+	defer srv.Close()
+	tool := WebFetch(WebOptions{AllowInternal: local})
+	for _, path := range []string{"/long", "/far"} {
+		if _, text, err := webFetch(t, tool, shArgs{"url": srv.URL + path}); err == nil || !strings.Contains(err.Error(), "a redirect to a URL of more than") || len(err.Error()) > 1000 {
+			t.Errorf("%s: %.200q %.200v", path, text, err)
+		}
+	}
+	if _, text, err := webFetch(t, tool, shArgs{"url": srv.URL + "/short"}); err != nil || !strings.Contains(text, "a/next)") {
+		t.Errorf("short: %q %v", text, err)
+	}
+	base, _ := url.Parse("https://x.example/" + strings.Repeat("a", 8000) + "/")
+	const links = 200_000
+	text, err := webHTMLToText(t.Context(), strings.Repeat("<a href=b>c</a> ", links), base)
+	if err != nil || len(text) > webMaxGrowth+20*links || !strings.Contains(text, "aaa/b) [c]") || !strings.HasSuffix(text, "[c](b)") {
+		t.Errorf("%d bytes, %v", len(text), err)
 	}
 }

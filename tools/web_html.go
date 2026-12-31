@@ -82,11 +82,16 @@ type webRenderer struct {
 	cells  int      // cells written in the current table row
 	quotes []int    // offsets in b where open blockquotes start
 	deeper int      // open blockquotes beyond webMaxDepth
+	grown  int      // what resolving links added to them, in bytes
 }
 
 // webMaxDepth is how many levels of lists and quotes show, as each adds to
 // all lines in it.
 const webMaxDepth = 16
+
+// webMaxGrowth is how many bytes resolving links may add to a document. Its
+// links after that stay as written.
+const webMaxGrowth = 32 << 20
 
 type webLink struct {
 	href  string
@@ -403,10 +408,12 @@ func (r *webRenderer) href(raw string) string {
 	if err != nil {
 		return ""
 	}
-	if r.base != nil {
-		u = r.base.ResolveReference(u)
+	if r.base == nil || r.grown > webMaxGrowth {
+		return u.String()
 	}
-	return u.String()
+	s := r.base.ResolveReference(u).String()
+	r.grown += max(len(s)-len(raw), 0)
+	return s
 }
 
 var webBlankLines = regexp.MustCompile(`\n(?:[ \t]*\n){2,}`)

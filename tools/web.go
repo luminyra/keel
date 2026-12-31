@@ -60,7 +60,11 @@ func (o WebOptions) Validate() error {
 	return err
 }
 
-const webMaxRedirects = 5
+const (
+	webMaxRedirects = 5
+	// webMaxURL is how long a URL to which a server redirects may be.
+	webMaxURL = 8 << 10
+)
 
 const webFetchDescription = `Fetches a web page or file over HTTP(S) and returns its content as text; HTML is converted to Markdown-like text.
 
@@ -161,6 +165,8 @@ type webRedirect struct{ to string }
 
 func (e *webRedirect) Error() string { return "redirect to " + e.to }
 
+var errLongRedirect = fmt.Errorf("a redirect to a URL of more than %d bytes", webMaxURL)
+
 func (t *webTool) client() *http.Client {
 	c := &http.Client{}
 	if t.o.Client != nil {
@@ -176,6 +182,9 @@ func (t *webTool) client() *http.Client {
 	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) > webMaxRedirects {
 			return fmt.Errorf("more than %d redirects", webMaxRedirects)
+		}
+		if len(req.URL.String()) > webMaxURL {
+			return errLongRedirect
 		}
 		if !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
 			return &webRedirect{to: req.URL.String()}
@@ -208,6 +217,9 @@ func (t *webTool) Run(ctx context.Context, call *keel.Call) (keel.Result, error)
 	if err != nil {
 		if r, ok := errors.AsType[*webRedirect](err); ok {
 			return keel.Text(fmt.Sprintf("%s redirects to another host: %s\nFetch that URL to follow the redirect.", u, r.to)), nil
+		}
+		if errors.Is(err, errLongRedirect) {
+			err = errLongRedirect // without the URL, which the other has
 		}
 		return keel.Result{}, fmt.Errorf("fetch %s: %w", u, internalError(u, err))
 	}
